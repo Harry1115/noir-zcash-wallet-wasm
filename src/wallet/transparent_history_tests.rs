@@ -727,6 +727,20 @@ async fn manual_enhancement_reports_a_missing_transaction() {
         wallet.enhance_transaction(tx.txid()).await,
         Err(crate::Error::TransactionNotFound(id)) if id == tx.txid()
     ));
+
+    // The same answer for a transaction the wallet has never recorded must reach the caller as a
+    // named error too, not as a local bookkeeping failure.
+    use zcash_primitives::transaction::TxId;
+    let unrecorded = TxId::from_bytes([9; 32]);
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender.send(Err(tonic::Status::not_found("synthetic missing transaction"))).await.unwrap();
+    drop(sender);
+    assert!(matches!(
+        wallet.enhance_transaction(unrecorded).await,
+        Err(crate::Error::TransactionNotFound(id)) if id == unrecorded
+    ));
 }
 
 /// A chain data source that never answers must not hold the request queue: the lookup is bounded,

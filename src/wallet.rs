@@ -939,9 +939,15 @@ where
                 // the transaction must exist, so the answer describes the server's lagging view and
                 // the request is retried rather than dropped.
                 if let Err(error) = db.set_transaction_status(requested_txid, TransactionStatus::TxidNotRecognized) {
-                    // Recording the answer may have written part of it, so the caller must not be
-                    // told the sync completed.
-                    return Err(RequestFailure::fatal(error));
+                    let error = Error::from(error);
+                    // A transaction the wallet never recorded has no status to write. The answer
+                    // still settles the request, and a caller asking by hand is told the
+                    // transaction was not found rather than shown a local bookkeeping error.
+                    if !matches!(&error, Error::MemoryClient(zcash_client_memory::Error::TransactionNotFound(_))) {
+                        // Any other failure may have written part of the status, so the caller
+                        // must not be told the sync completed.
+                        return Err(RequestFailure::fatal(error));
+                    }
                 }
                 let still_pending = db
                     .transaction_data_requests()

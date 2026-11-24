@@ -113,12 +113,31 @@ pub enum Error {
     Decryption(String),
 }
 
+/// The JavaScript `name` a caller can match on, for the errors it is expected to handle.
+///
+/// Every other error arrives as a plain `Error` whose message carries the reason.
+fn javascript_error_name(error: &Error) -> Option<&'static str> {
+    match error {
+        Error::TransactionSubmissionUnknown { .. } => Some("TransactionSubmissionUnknown"),
+        Error::TransactionNotFound(_) => Some("TransactionNotFound"),
+        Error::TransparentHistoryIncomplete => Some("TransparentHistoryIncomplete"),
+        _ => None,
+    }
+}
+
 impl From<Error> for JsValue {
     fn from(e: Error) -> Self {
         let error = js_sys::Error::new(&e.to_string());
-        if let Error::TransactionSubmissionUnknown { txid, .. } = &e {
-            error.set_name("TransactionSubmissionUnknown");
-            let _ = js_sys::Reflect::set(error.as_ref(), &JsValue::from_str("txId"), &JsValue::from_str(txid));
+        if let Some(name) = javascript_error_name(&e) {
+            error.set_name(name);
+        }
+        let txid = match &e {
+            Error::TransactionSubmissionUnknown { txid, .. } => Some(txid.clone()),
+            Error::TransactionNotFound(txid) => Some(txid.as_hex()),
+            _ => None,
+        };
+        if let Some(txid) = txid {
+            let _ = js_sys::Reflect::set(error.as_ref(), &JsValue::from_str("txId"), &JsValue::from_str(&txid));
         }
         error.into()
     }
@@ -140,5 +159,23 @@ impl From<crate::voting::types::VotingApiError> for wasm_bindgen::JsValue {
         let error = js_sys::Error::new(&value.message);
         error.set_name(value.code.as_str());
         error.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_a_caller_must_handle_carry_a_javascript_name() {
+        assert_eq!(
+            javascript_error_name(&Error::TransparentHistoryIncomplete),
+            Some("TransparentHistoryIncomplete")
+        );
+        assert_eq!(
+            javascript_error_name(&Error::TransactionNotFound(zcash_primitives::transaction::TxId::from_bytes([7; 32]))),
+            Some("TransactionNotFound")
+        );
+        assert_eq!(javascript_error_name(&Error::Generic("boom".into())), None);
     }
 }

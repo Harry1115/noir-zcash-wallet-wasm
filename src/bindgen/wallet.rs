@@ -339,8 +339,14 @@ impl WebWallet {
     /// `transparentHistoryIncomplete` is set while the wallet knows of transparent address history
     /// it has not read yet, so an output on one of those addresses may already have been spent.
     /// It does not mean transparent payments are unavailable: a build is only refused when it
-    /// would draw on one of the addresses still being read, which surfaces as the
-    /// `TransparentHistoryIncomplete` error, and it succeeds again once that history is read.
+    /// would draw on one of the addresses still being read, and it succeeds again once that
+    /// history is read.
+    ///
+    /// That refusal is thrown as an `Error` whose `name` is `"TransparentHistoryIncomplete"`; the
+    /// message carries the reason. Only errors a caller is expected to handle carry a name this
+    /// way (`"TransparentHistoryIncomplete"`, `"TransactionNotFound"` with a `txId` property, and
+    /// `"TransactionSubmissionUnknown"`); everything else arrives as a plain `Error` whose message
+    /// describes what went wrong.
     ///
     /// A transaction that keeps failing is retried less often as `attempts` grows, so a stuck
     /// request cannot cost an attempt on every sync; it is never dropped, and
