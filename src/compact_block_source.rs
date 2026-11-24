@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt, time::Duration};
 
-use futures_util::{TryStreamExt, future::join_all};
+use futures_util::future::join_all;
 use prost::Message;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -534,6 +534,42 @@ fn range_bounds(range: &service::BlockRange) -> Result<(u64, u64), tonic::Status
     Ok((start.height, end_exclusive))
 }
 
+/// The longest silence tolerated while a block range is streaming.
+///
+/// A range is bounded by the gap between messages rather than by its total duration: a slow link
+/// that keeps delivering must be allowed to finish, since an abandoned range is downloaded again
+/// by the next sync. A server that stops sending is a different matter, and is cut here.
+const BLOCK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest span asked for in a single block range call.
+///
+/// Every call also carries a total budget (the transport's own deadline), and the scanner may ask
+/// for a batch far larger than a slow link can deliver within it. Splitting the download keeps
+/// each call well inside that budget, so the time a batch takes is bounded by the link rather than
+/// by the batch size, and a slow transfer makes progress instead of being restarted.
+const MAX_BLOCKS_PER_BLOCK_RANGE_REQUEST: u64 = 500;
+
+/// Attempts per chunk before the whole download is given up.
+///
+/// A retry keeps the chunks that already arrived and asks only for the one that failed, so a
+/// transient failure does not throw away the rest of the batch.
+const BLOCK_RANGE_CHUNK_ATTEMPTS: usize = 2;
+
+/// Builds the request for one chunk of `range`, preserving everything the caller asked for.
+fn chunk_range(range: &service::BlockRange, start: u64, end_exclusive: u64) -> service::BlockRange {
+    service::BlockRange {
+        start: Some(service::BlockId {
+            height: start,
+            hash: range.start.as_ref().map(|id| id.hash.clone()).unwrap_or_default(),
+        }),
+        end: Some(service::BlockId {
+            height: end_exclusive - 1,
+            hash: range.end.as_ref().map(|id| id.hash.clone()).unwrap_or_default(),
+        }),
+        pool_types: range.pool_types.clone(),
+    }
+}
+
 async fn fetch_lightwalletd<ChT>(client: &mut CompactTxStreamerClient<ChT>, range: service::BlockRange) -> Result<Vec<CompactBlock>, tonic::Status>
 where
     ChT: GrpcService<TonicBody>,
@@ -541,7 +577,52 @@ where
     ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
-    client.get_block_range(range).await?.into_inner().try_collect().await
+    let (start, end_exclusive) = range_bounds(&range)?;
+    let mut collected = Vec::new();
+    let mut chunk_start = start;
+    while chunk_start < end_exclusive {
+        let chunk_end = (chunk_start + MAX_BLOCKS_PER_BLOCK_RANGE_REQUEST).min(end_exclusive);
+        let mut remaining_attempts = BLOCK_RANGE_CHUNK_ATTEMPTS;
+        loop {
+            match fetch_lightwalletd_chunk(client, chunk_range(&range, chunk_start, chunk_end)).await {
+                Ok(blocks) => {
+                    collected.extend(blocks);
+                    break;
+                }
+                Err(error) => {
+                    remaining_attempts -= 1;
+                    if remaining_attempts == 0 {
+                        return Err(error);
+                    }
+                    tracing::warn!("Retrying block range {chunk_start}..{chunk_end} after: {error}");
+                }
+            }
+        }
+        chunk_start = chunk_end;
+    }
+    Ok(collected)
+}
+
+async fn fetch_lightwalletd_chunk<ChT>(client: &mut CompactTxStreamerClient<ChT>, range: service::BlockRange) -> Result<Vec<CompactBlock>, tonic::Status>
+where
+    ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    let mut blocks = client.get_block_range(range).await?.into_inner();
+    let mut collected = Vec::new();
+    loop {
+        match tokio_with_wasm::alias::time::timeout(BLOCK_STREAM_IDLE_TIMEOUT, blocks.message()).await {
+            Ok(Ok(Some(block))) => collected.push(block),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(tonic::Status::deadline_exceeded("block range stream went silent"));
+            }
+        }
+    }
+    Ok(collected)
 }
 
 async fn fetch_lightwalletd_bounds<ChT>(client: &mut CompactTxStreamerClient<ChT>, start: u64, end_exclusive: u64) -> Result<Vec<CompactBlock>, tonic::Status>
@@ -778,6 +859,12 @@ async fn fetch_bytes(_url: &str, _timeout: Duration, _max_bytes: usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tonic::{body::Body, codec::EncodeBody, codegen::BoxFuture};
 
     fn block(height: u64, hash_byte: u8, prev_hash_byte: u8) -> CompactBlock {
         CompactBlock {
@@ -785,6 +872,114 @@ mod tests {
             hash: vec![hash_byte; 32],
             prev_hash: vec![prev_hash_byte; 32],
             ..Default::default()
+        }
+    }
+
+    /// A block range is downloaded in chunks, so no single stream has to fit inside the
+    /// transport's total budget. The test counts the requests rather than waiting for one.
+    #[tokio::test]
+    async fn downloads_a_large_block_range_in_chunks() {
+        let rpc = ChunkRpc::default();
+        let calls = rpc.calls.clone();
+        let mut client = CompactTxStreamerClient::new(rpc);
+
+        let blocks = fetch_lightwalletd(&mut client, range(1_000, 2_200))
+            .await
+            .expect("an empty stream is a complete download");
+
+        assert!(blocks.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "a 1200 block range must not be requested in one stream");
+    }
+
+    /// A chunk that fails is retried on its own: the chunks that already arrived are kept, and the
+    /// download does not start over.
+    #[tokio::test]
+    async fn a_failed_chunk_is_retried_without_restarting_the_download() {
+        let rpc = ChunkRpc {
+            fail_on_call: 2,
+            ..Default::default()
+        };
+        let calls = rpc.calls.clone();
+        let mut client = CompactTxStreamerClient::new(rpc);
+
+        let blocks = fetch_lightwalletd(&mut client, range(1_000, 2_200))
+            .await
+            .expect("a chunk that fails once must be retried");
+
+        assert!(blocks.is_empty());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            4,
+            "the failed chunk is retried and the first chunk is not requested again"
+        );
+    }
+
+    /// Splitting a download must keep every field of the request the caller made.
+    #[test]
+    fn a_chunk_preserves_the_callers_request() {
+        let mut original = range(1_000, 5_000);
+        original.pool_types = vec![service::PoolType::Sapling as i32];
+
+        let chunk = chunk_range(&original, 1_500, 2_000);
+
+        assert_eq!(chunk.start.as_ref().map(|id| id.height), Some(1_500));
+        assert_eq!(chunk.end.as_ref().map(|id| id.height), Some(1_999));
+        assert_eq!(chunk.pool_types, original.pool_types);
+    }
+
+    fn range(start: u64, end_exclusive: u64) -> service::BlockRange {
+        service::BlockRange {
+            start: Some(service::BlockId { height: start, hash: vec![] }),
+            end: Some(service::BlockId {
+                height: end_exclusive - 1,
+                hash: vec![],
+            }),
+            pool_types: vec![],
+        }
+    }
+
+    /// Answers block range calls with an empty stream, counting them, and failing the call given by
+    /// `fail_on_call` (1-based).
+    #[derive(Clone, Default)]
+    struct ChunkRpc {
+        calls: Arc<AtomicUsize>,
+        fail_on_call: usize,
+    }
+
+    struct BlockEncoder;
+
+    impl tonic::codec::Encoder for BlockEncoder {
+        type Item = CompactBlock;
+        type Error = tonic::Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut tonic::codec::EncodeBuf<'_>) -> Result<(), Self::Error> {
+            prost::Message::encode(&item, dst).map_err(|error| tonic::Status::internal(error.to_string()))
+        }
+    }
+
+    impl tonic::client::GrpcService<Body> for ChunkRpc {
+        type ResponseBody = Body;
+        type Error = std::io::Error;
+        type Future = BoxFuture<tonic::codegen::http::Response<Body>, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _request: tonic::codegen::http::Request<Body>) -> Self::Future {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let blocks: futures_util::stream::BoxStream<'static, Result<CompactBlock, tonic::Status>> = if call == self.fail_on_call {
+                futures_util::stream::once(async { Err(tonic::Status::unavailable("synthetic chunk failure")) }).boxed()
+            } else {
+                futures_util::stream::empty().boxed()
+            };
+            let body = Body::new(EncodeBody::new_server(BlockEncoder, blocks, None, Default::default(), None));
+            Box::pin(async move {
+                Ok(tonic::codegen::http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(body)
+                    .unwrap())
+            })
         }
     }
 

@@ -1595,6 +1595,17 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         // insert a new tx into the transactions table for the one that spent this output. If there is already one then do an update
         self.tx_table
             .put_tx_partial(&txid, &block, output.mined_height());
+        // A transaction discovered this way has no data of its own yet, so its enhancement is
+        // queued here rather than derived from "raw data is missing" at read time: a request that
+        // only exists as a derivation disappears the moment a half-finished store writes the raw
+        // data, and then nothing retries it.
+        if self
+            .tx_table
+            .get(&txid)
+            .is_none_or(|entry| entry.raw().is_none())
+        {
+            self.transaction_data_request_queue.queue_enhancement(&txid);
+        }
 
         // look for a spent_height for this output by querying transparent_received_output_spends.
         // If there isn't one then return None (this is an unspent output)
@@ -1972,16 +1983,10 @@ mod tests {
         );
 
         let history = wallet.get_transaction_history(account_id);
-        let requests = wallet.transaction_data_requests().unwrap();
 
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].kind, "send");
         assert_eq!(history[0].memo.as_deref(), Some("ZNS:CLAIM:test"));
-        assert!(
-            requests.contains(
-                &zcash_client_backend::data_api::TransactionDataRequest::Enhancement(txid)
-            )
-        );
     }
 
     #[test]

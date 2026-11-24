@@ -31,6 +31,7 @@ use tonic::{
     client::GrpcService,
     codegen::{Body, Bytes, StdError},
 };
+use transparent::address::TransparentAddress;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::error::Error as WalletError;
 use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
@@ -210,6 +211,28 @@ fn requires_zero_indexer(transaction: &Transaction) -> bool {
     transaction.orchard_bundle().is_some()
 }
 
+/// Whether a failed fetch is worth retrying before deferring its request.
+///
+/// These codes describe a transport that did not answer, not an answer about the transaction:
+/// retrying costs one round-trip, while deferring would cost a whole sync cycle.
+/// The answer given when a chain data call did not answer within its bound.
+///
+/// Chain data sources can take a long time to answer, or never: a call without a bound holds the
+/// sync that precedes building a transaction. ZODL gives single calls 10 s (Android) or 30 s (iOS)
+/// and streams 90 s (Android) or 10 min (iOS); these follow the looser single-call value, and the
+/// streaming budget lives in the client (see `STREAM_CALL_TIMEOUT`).
+fn chain_data_call_timed_out(what: &str) -> Error {
+    Error::Generic(format!("Timed out waiting for {what}"))
+}
+
+fn is_retryable_transport_error(status: &tonic::Status) -> bool {
+    // Deliberately excludes the codes that describe a call which already ran to its timeout
+    // (`DeadlineExceeded`, `Aborted`): retrying those spends a second full timeout budget, often
+    // against every endpoint in the fallback chain, and the request is retried by a later sync
+    // in any case.
+    matches!(status.code(), tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::ResourceExhausted)
+}
+
 async fn submit_to_first_accepting_endpoint<F, Fut>(
     endpoint_count: usize,
     raw: service::RawTransaction,
@@ -322,7 +345,18 @@ where
             }
         }
     }
-    get_from_lightwalletd(filter).await
+    match tokio_with_wasm::alias::time::timeout(request_timeout, get_from_lightwalletd(filter)).await {
+        Ok(result) => result,
+        Err(_) => Err(transaction_lookup_timed_out()),
+    }
+}
+
+/// The answer a lookup gives when the chain data source never answered in time.
+///
+/// It is reported like any other transport failure, so the request is deferred and backed off
+/// instead of holding the queue: a server that keeps a request open must not stall a sync.
+fn transaction_lookup_timed_out() -> tonic::Status {
+    tonic::Status::deadline_exceeded("timed out waiting for transaction data")
 }
 
 async fn submit_transfer_transactions_with<F, Fut>(transactions: NonEmpty<TransactionToSubmit>, mut submit: F) -> TransferResult
@@ -488,6 +522,83 @@ fn ensure_chain_revision<W: WalletChainRevision>(db: &W, expected: &W::Revision)
     }
 }
 
+/// Why a transaction's enhancement has not completed, in the coarsest terms a caller needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EnhancementFailureKind {
+    /// The transaction could not be fetched from the chain data source.
+    Fetch,
+    /// The transaction bytes could not be decoded, or did not match the requested txid.
+    Decode,
+}
+
+/// A transaction whose enhancement has not completed yet.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeferredEnhancement {
+    /// The transaction id, in the canonical (byte-reversed) hexadecimal form.
+    pub txid: String,
+    /// Why the most recent attempt failed, absent when the request has not been attempted by this
+    /// instance yet (for example immediately after a snapshot restore).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EnhancementFailureKind>,
+    /// How many attempts this instance has made and seen fail.
+    pub attempts: u32,
+}
+
+/// The transactions that still need enhancement, as of the latest sync.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDiagnostics {
+    pub deferred_enhancements: Vec<DeferredEnhancement>,
+    /// Whether the transparent history is known to be incomplete.
+    ///
+    /// Transparent outputs that were spent while the wallet was not looking are only discovered by
+    /// the address history query, so while it is unfinished the wallet may still treat a spent
+    /// output as spendable. Transparent inputs are therefore refused until it completes; callers
+    /// can use this to explain why.
+    pub transparent_history_incomplete: bool,
+}
+
+/// Bookkeeping for a request this instance has seen fail.
+#[derive(Clone)]
+struct TrackedEnhancementFailure {
+    kind: EnhancementFailureKind,
+    attempts: u32,
+}
+
+/// What a request achieved when it completed without a failure.
+enum RequestOutcome {
+    /// The request's data was fetched and applied, or its status was recorded.
+    Applied,
+    /// The chain data source could not provide the transaction and the wallet has no mined
+    /// observation of it, so the request was settled without any data.
+    NotFound,
+}
+
+/// The outcome of attempting one transaction request.
+enum RequestFailure {
+    /// The chain moved underneath the snapshot the request came from: every request in the batch
+    /// is unusable, not just this one.
+    Stale,
+    /// The request's data could not be fetched or decoded. Nothing was written to the wallet, so
+    /// the request stays queued and a later sync retries it.
+    Deferred { kind: EnhancementFailureKind, error: Error },
+    /// Applying the request failed while writing to the wallet. The wallet may hold a partial
+    /// update, so this must reach the caller instead of being reported as a deferred request.
+    Fatal(Error),
+}
+
+impl RequestFailure {
+    fn deferred(kind: EnhancementFailureKind, error: impl Into<Error>) -> Self {
+        Self::Deferred { kind, error: error.into() }
+    }
+
+    fn fatal(error: impl Into<Error>) -> Self {
+        Self::Fatal(error.into())
+    }
+}
+
 pub struct Wallet<W, T> {
     /// Internal database used to maintain wallet data (e.g. accounts, transactions, cached blocks)
     pub(crate) db: Arc<RwLock<W>>,
@@ -504,9 +615,64 @@ pub struct Wallet<W, T> {
     pub(crate) target_note_count: usize,
     /// Note management: the minimum allowed value for split change amounts
     pub(crate) min_split_output_value: u64,
+    /// Enhancement requests this instance has seen fail. This is presentation state only: the
+    /// requests themselves live in the wallet database, which is what drives retries.
+    enhancement_failures: std::sync::Mutex<BTreeMap<TxId, TrackedEnhancementFailure>>,
+    /// How many times this instance has processed its request queue. Used to space out requests
+    /// that keep failing, so a broken transaction costs one attempt every few syncs instead of one
+    /// per sync.
+    request_cycles: std::sync::atomic::AtomicU64,
 }
 
 impl<W, T> Wallet<W, T> {
+    /// Records that enhancing `txid` failed, keeping the attempt count for reporting.
+    fn record_enhancement_failure(&self, txid: TxId, kind: EnhancementFailureKind) {
+        let mut failures = self.lock_enhancement_failures();
+        let entry = failures.entry(txid).or_insert(TrackedEnhancementFailure { kind, attempts: 0 });
+        entry.kind = kind;
+        entry.attempts = entry.attempts.saturating_add(1);
+    }
+
+    /// Forgets the recorded failure for `txid`, once its enhancement has completed.
+    fn clear_enhancement_failure(&self, txid: TxId) {
+        self.lock_enhancement_failures().remove(&txid);
+    }
+
+    fn lock_enhancement_failures(&self) -> std::sync::MutexGuard<'_, BTreeMap<TxId, TrackedEnhancementFailure>> {
+        // The map is presentation state updated from a single critical section, so a poisoned
+        // lock carries no corrupted wallet data behind it.
+        self.enhancement_failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Counts one pass over the request queue.
+    fn begin_request_cycle(&self) -> u64 {
+        self.request_cycles.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Whether a request that keeps failing should be left for a later cycle.
+    ///
+    /// A transaction whose data cannot be obtained yet would otherwise cost an attempt on every
+    /// sync, including the sync that precedes building a transaction. The request is never
+    /// dropped; it is only spaced out, and the spacing doubles with each failure up to a cap.
+    /// The state driving it lives with the failure report, so it resets with the wallet instance
+    /// and the next cycle tries again rather than skipping.
+    fn request_backoff_hit(&self, txid: TxId, cycle: u64) -> bool {
+        /// Attempts are made freely up to this count, so an intermittent failure still recovers
+        /// within a sync or two.
+        const ATTEMPTS_BEFORE_BACKOFF: u32 = 2;
+        /// The spacing between attempts doubles with each further failure, up to this exponent
+        /// (a window of eight request cycles).
+        const MAX_BACKOFF_EXPONENT: u32 = 3;
+
+        match self.lock_enhancement_failures().get(&txid) {
+            Some(failure) if failure.attempts >= ATTEMPTS_BEFORE_BACKOFF => {
+                let window = 1u64 << u32::min(failure.attempts - 1, MAX_BACKOFF_EXPONENT);
+                cycle % window != 0
+            }
+            _ => false,
+        }
+    }
+
     fn query_confirmations_policy(&self) -> ConfirmationsPolicy {
         self.confirmations_policy
     }
@@ -530,6 +696,8 @@ impl<W, T: Clone> Clone for Wallet<W, T> {
             compact_block_cdn: self.compact_block_cdn.clone(),
             target_note_count: self.target_note_count,
             min_split_output_value: self.min_split_output_value,
+            enhancement_failures: std::sync::Mutex::new(self.lock_enhancement_failures().clone()),
+            request_cycles: std::sync::atomic::AtomicU64::new(self.request_cycles.load(std::sync::atomic::Ordering::Relaxed)),
         }
     }
 }
@@ -631,6 +799,8 @@ where
             compact_block_cdn,
             target_note_count: 4,
             min_split_output_value: 10000000,
+            enhancement_failures: std::sync::Mutex::new(BTreeMap::new()),
+            request_cycles: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -728,7 +898,127 @@ where
             )
             .await
         } else {
-            lightwalletd.get_transaction(filter).await.map(tonic::Response::into_inner)
+            // Without this bound a server that never answers keeps the request - and with it the
+            // whole queue, including the sync that precedes building a transaction - waiting.
+            match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, lightwalletd.get_transaction(filter)).await {
+                Ok(result) => result.map(tonic::Response::into_inner),
+                Err(_) => Err(transaction_lookup_timed_out()),
+            }
+        }
+    }
+
+    /// Fetches the raw data for one transaction request and applies it to the wallet.
+    ///
+    /// A failure is classified before it reaches the caller: only [`RequestFailure::Stale`]
+    /// invalidates the batch the request came from, because every other failure is about this
+    /// transaction's own data and leaves its request queued for a later attempt.
+    async fn process_transaction_request(&self, requested_txid: TxId, needs_enhancement: bool, revision: &W::Revision) -> Result<RequestOutcome, RequestFailure>
+    where
+        W: WalletChainRevision,
+    {
+        let prefer_zero_indexer = if needs_enhancement {
+            false
+        } else {
+            let db = self.db.read().await;
+            matches!(db.get_transaction(requested_txid), Ok(Some(tx)) if requires_zero_indexer(&tx))
+        };
+        let response = self.fetch_transaction_for_request(requested_txid, prefer_zero_indexer).await;
+        let mut db = self.checked_history_write(revision).await.map_err(|error| match error {
+            // The chain moved underneath the snapshot: nothing in this batch can be trusted.
+            Error::HistoryQueryStale => RequestFailure::Stale,
+            // The wallet could not even be opened for writing.
+            other => RequestFailure::fatal(other),
+        })?;
+        let raw = match response {
+            Ok(raw) => raw,
+            Err(status) if status.code() == tonic::Code::NotFound => {
+                // The chain data source cannot provide this transaction. Recording the answer ends
+                // enhancement, which is right for a transaction no wallet observation vouches for.
+                // For one the wallet has seen mined, the backend keeps the mined status instead:
+                // the transaction must exist, so the answer describes the server's lagging view and
+                // the request is retried rather than dropped.
+                if let Err(error) = db.set_transaction_status(requested_txid, TransactionStatus::TxidNotRecognized) {
+                    // Recording the answer may have written part of it, so the caller must not be
+                    // told the sync completed.
+                    return Err(RequestFailure::fatal(error));
+                }
+                let still_pending = db
+                    .transaction_data_requests()
+                    .map_err(RequestFailure::fatal)?
+                    .into_iter()
+                    .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if id == requested_txid));
+                if still_pending {
+                    return Err(RequestFailure::deferred(
+                        EnhancementFailureKind::Fetch,
+                        Error::Generic(format!(
+                            "The chain data source cannot provide transaction {requested_txid}, which the wallet has seen mined"
+                        )),
+                    ));
+                }
+                return Ok(RequestOutcome::NotFound);
+            }
+            Err(status) => return Err(RequestFailure::deferred(EnhancementFailureKind::Fetch, status)),
+        };
+
+        let status =
+            transaction_status_from_raw_height(requested_txid, raw.height).map_err(|error| RequestFailure::deferred(EnhancementFailureKind::Decode, error))?;
+        if !needs_enhancement {
+            // A status write is this request's only effect, and it can fail part-way through.
+            db.set_transaction_status(requested_txid, status).map_err(RequestFailure::fatal)?;
+            return Ok(RequestOutcome::Applied);
+        }
+
+        let mined_height = match status {
+            TransactionStatus::Mined(height) => Some(height),
+            TransactionStatus::NotInMainChain => None,
+            TransactionStatus::TxidNotRecognized => unreachable!(),
+        };
+        let parse_height = match mined_height {
+            Some(height) => height,
+            None => db
+                .chain_height()
+                .map_err(|error| RequestFailure::deferred(EnhancementFailureKind::Decode, error))?
+                .map(|height| height + 1)
+                .or_else(|| self.network.activation_height(NetworkUpgrade::Sapling))
+                .ok_or_else(|| {
+                    RequestFailure::deferred(
+                        EnhancementFailureKind::Decode,
+                        Error::Generic(format!("Unable to determine consensus branch for transaction {requested_txid}")),
+                    )
+                })?,
+        };
+        let tx = zcash_primitives::transaction::Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, parse_height))
+            .map_err(|error| RequestFailure::deferred(EnhancementFailureKind::Decode, error))?;
+        if tx.txid() != requested_txid {
+            return Err(RequestFailure::deferred(
+                EnhancementFailureKind::Decode,
+                Error::Generic(format!("Transaction data mismatch: requested {requested_txid}, received {}", tx.txid())),
+            ));
+        }
+
+        // Storing is not atomic in this backend: the transaction row and its status are written
+        // before the outputs are. A failure here therefore leaves a partial update, which must be
+        // reported rather than deferred, so that no caller builds on a half-applied transaction.
+        decrypt_and_store_transaction(&self.network, &mut *db, &tx, mined_height).map_err(RequestFailure::fatal)?;
+        Ok(RequestOutcome::Applied)
+    }
+
+    /// Fetches the raw data for a request, retrying once when the transport itself failed.
+    ///
+    /// A single failed round-trip is not evidence that the transaction cannot be enhanced, and
+    /// deferring the request for it would cost a whole sync cycle.
+    async fn fetch_transaction_for_request(&self, requested_txid: TxId, prefer_zero_indexer: bool) -> Result<service::RawTransaction, tonic::Status> {
+        let filter = || service::TxFilter {
+            block: None,
+            index: 0,
+            hash: requested_txid.as_ref().to_vec(),
+        };
+        match self.get_transaction_with_fallback(filter(), prefer_zero_indexer).await {
+            Err(error) if is_retryable_transport_error(&error) => {
+                tracing::warn!("Retrying transaction fetch for {requested_txid} after transport error: {error}");
+                self.get_transaction_with_fallback(filter(), prefer_zero_indexer).await
+            }
+            other => other,
         }
     }
 
@@ -756,64 +1046,35 @@ where
             (db.chain_state_revision(), requests)
         };
 
-        let mut client = self.client.clone();
+        // One transaction must not be able to stall the rest of the queue: a request whose data
+        // the wallet cannot fetch, decode or store stays queued for a later sync, while the
+        // requests after it are still handled. Only a chain that moved underneath the snapshot
+        // invalidates the batch, since then no reply can be trusted.
+        let cycle = self.begin_request_cycle();
         for (requested_txid, needs_enhancement) in transaction_requests {
-            let prefer_zero_indexer = if needs_enhancement {
-                false
-            } else {
-                let db = self.db.read().await;
-                matches!(db.get_transaction(requested_txid), Ok(Some(tx)) if requires_zero_indexer(&tx))
-            };
-            let response = self
-                .get_transaction_with_fallback(
-                    service::TxFilter {
-                        block: None,
-                        index: 0,
-                        hash: requested_txid.as_ref().to_vec(),
-                    },
-                    prefer_zero_indexer,
-                )
-                .await;
-            let mut db = self.checked_history_write(&revision).await?;
-            let raw = match response {
-                Ok(raw) => raw,
-                Err(status) if !needs_enhancement && status.code() == tonic::Code::NotFound => {
-                    db.set_transaction_status(requested_txid, TransactionStatus::TxidNotRecognized)?;
-                    continue;
-                }
-                Err(status) => return Err(status.into()),
-            };
-
-            let status = transaction_status_from_raw_height(requested_txid, raw.height)?;
-            if !needs_enhancement {
-                db.set_transaction_status(requested_txid, status)?;
+            if self.request_backoff_hit(requested_txid, cycle) {
+                tracing::debug!("Leaving transaction request {requested_txid} for a later sync");
                 continue;
             }
-
-            let mined_height = match status {
-                TransactionStatus::Mined(height) => Some(height),
-                TransactionStatus::NotInMainChain => None,
-                TransactionStatus::TxidNotRecognized => unreachable!(),
-            };
-            let parse_height = match mined_height {
-                Some(height) => height,
-                None => db
-                    .chain_height()?
-                    .map(|height| height + 1)
-                    .or_else(|| self.network.activation_height(NetworkUpgrade::Sapling))
-                    .ok_or_else(|| Error::Generic(format!("Unable to determine consensus branch for transaction {requested_txid}")))?,
-            };
-            let tx = zcash_primitives::transaction::Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, parse_height))?;
-            if tx.txid() != requested_txid {
-                return Err(Error::Generic(format!(
-                    "Transaction data mismatch: requested {requested_txid}, received {}",
-                    tx.txid()
-                )));
+            match self.process_transaction_request(requested_txid, needs_enhancement, &revision).await {
+                Ok(_) => {
+                    if needs_enhancement {
+                        self.clear_enhancement_failure(requested_txid);
+                    }
+                }
+                Err(RequestFailure::Stale) => return Err(Error::HistoryQueryStale),
+                Err(RequestFailure::Fatal(error)) => return Err(error),
+                Err(RequestFailure::Deferred { kind, error }) => {
+                    tracing::warn!("Deferring transaction request {requested_txid}: {error}");
+                    // A status query that keeps failing is spaced out like any other request; only
+                    // enhancement failures are reported, since that is what leaves a transaction
+                    // short of data.
+                    self.record_enhancement_failure(requested_txid, kind);
+                }
             }
-
-            decrypt_and_store_transaction(&self.network, &mut *db, &tx, mined_height)?;
         }
 
+        let mut client = self.client.clone();
         // Processing change history may advance the recovery gap and discover
         // another window. Drain those windows before reporting sync complete.
         let mut completed_address_requests = BTreeSet::new();
@@ -855,8 +1116,9 @@ where
                 let as_of_height = block_range_end - 1;
                 consume_transparent_history_budget(&mut remaining_address_requests)?;
 
-                let mut transactions = client
-                    .get_taddress_txids(service::TransparentAddressBlockFilter {
+                let mut transactions = match tokio_with_wasm::alias::time::timeout(
+                    self.zero_indexer_send_timeout,
+                    client.get_taddress_txids(service::TransparentAddressBlockFilter {
                         address: request.address().encode(&self.network),
                         range: Some(service::BlockRange {
                             start: Some(service::BlockId {
@@ -869,11 +1131,31 @@ where
                             }),
                             pool_types: vec![],
                         }),
-                    })
-                    .await?
-                    .into_inner();
+                    }),
+                )
+                .await
+                {
+                    Ok(response) => response?.into_inner(),
+                    Err(_) => {
+                        // The chain data source is not answering; leave the remaining history for a
+                        // later sync instead of failing every request in this round.
+                        tracing::warn!("Transparent history query timed out; deferring the remaining requests");
+                        break;
+                    }
+                };
 
-                while let Some(raw) = transactions.try_next().await? {
+                let mut read_to_end = true;
+                loop {
+                    let raw = match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, transactions.try_next()).await {
+                        Ok(Ok(Some(raw))) => raw,
+                        Ok(Ok(None)) => break,
+                        Ok(Err(error)) => return Err(error.into()),
+                        Err(_) => {
+                            tracing::warn!("Transparent history stream timed out; deferring the remaining requests");
+                            read_to_end = false;
+                            break;
+                        }
+                    };
                     let mut db = self.checked_history_write(&revision).await?;
                     let mined_height = match raw.height {
                         0 | u64::MAX => {
@@ -891,6 +1173,13 @@ where
                     decrypt_and_store_transaction(&self.network, &mut *db, &tx, Some(mined_height))?;
                 }
 
+                if !read_to_end {
+                    // Only a range that was read to its end may advance the cursor: moving it past
+                    // the unread remainder would hide any receives or spends left in it. The range
+                    // is queried again by a later sync, and the remaining requests wait with it.
+                    break;
+                }
+
                 let mut db = self.checked_history_write(&revision).await?;
                 db.notify_address_checked(request.clone(), as_of_height)?;
                 completed_address_requests.insert(request);
@@ -902,6 +1191,125 @@ where
         }
 
         Ok(())
+    }
+
+    /// Refuses to fund a transaction from transparent inputs whose address history is unread.
+    ///
+    /// A transparent output spent in an unread part of its address's history still looks unspent
+    /// to the wallet, so selecting it produces a transaction the network rejects. The answer comes
+    /// from the database rather than from this instance, so it holds for every handle on the same
+    /// wallet and survives a snapshot restore. Only the addresses this transaction draws on are
+    /// consulted: another account's unread history has no bearing on these inputs.
+    fn ensure_transparent_addresses_checked(&self, db: &W, addresses: &[TransparentAddress]) -> Result<(), Error> {
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let history_pending = db.transaction_data_requests()?.into_iter().any(|request| match request {
+            TransactionDataRequest::TransactionsInvolvingAddress(request) => addresses.contains(&request.address()),
+            _ => false,
+        });
+        if history_pending { Err(Error::TransparentHistoryIncomplete) } else { Ok(()) }
+    }
+
+    /// Applies [`Self::ensure_transparent_addresses_checked`] to the inputs a proposal selected.
+    fn ensure_transparent_proposal_allowed<FeeRuleT, ProposalNoteRef>(
+        &self,
+        db: &W,
+        proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, ProposalNoteRef>,
+    ) -> Result<(), Error> {
+        let selected = proposal
+            .steps()
+            .iter()
+            .flat_map(|step| step.transparent_inputs().iter())
+            .map(|input| *input.recipient_address())
+            .collect::<Vec<_>>();
+        self.ensure_transparent_addresses_checked(db, &selected)
+    }
+
+    /// Reports the transactions whose enhancement has not completed.
+    ///
+    /// The persistent request queue is the source of truth, so this list survives a snapshot
+    /// restore even though the failure details recorded here do not; the next sync repopulates
+    /// them. Requests are retried by this queue, not by this report.
+    pub async fn sync_diagnostics(&self) -> Result<SyncDiagnostics, Error>
+    where
+        W: WalletChainRevision,
+    {
+        let requests = {
+            let db = self.db.read().await;
+            db.transaction_data_requests()?
+        };
+        let pending = requests
+            .iter()
+            .filter_map(|request| match request {
+                TransactionDataRequest::Enhancement(txid) => Some(*txid),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+
+        let transparent_history_incomplete = requests
+            .iter()
+            .any(|request| matches!(request, TransactionDataRequest::TransactionsInvolvingAddress(_)));
+
+        let mut failures = self.lock_enhancement_failures();
+        // Only what is still queued is still deferred: a request also disappears from here when it
+        // was resolved through another path, such as a manual retry or a snapshot restore. Both
+        // kinds count here, because both are backed off using these attempt counts.
+        let pending_any = requests
+            .iter()
+            .filter_map(|request| match request {
+                TransactionDataRequest::Enhancement(txid) | TransactionDataRequest::GetStatus(txid) => Some(*txid),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        failures.retain(|txid, _| pending_any.contains(txid));
+
+        Ok(SyncDiagnostics {
+            deferred_enhancements: pending
+                .into_iter()
+                .map(|txid| {
+                    let failure = failures.get(&txid);
+                    DeferredEnhancement {
+                        txid: txid.as_hex(),
+                        kind: failure.map(|failure| failure.kind),
+                        attempts: failure.map_or(0, |failure| failure.attempts),
+                    }
+                })
+                .collect(),
+            transparent_history_incomplete,
+        })
+    }
+
+    /// Attempts to enhance `txid` immediately and reports the outcome to the caller.
+    ///
+    /// This is the manual counterpart of the automatic retry a later sync performs, for a user
+    /// who knows about a transaction the wallet has not picked up yet.
+    pub async fn enhance_transaction(&self, txid: TxId) -> Result<(), Error>
+    where
+        W: WalletChainRevision,
+    {
+        let revision = {
+            let db = self.db.read().await;
+            db.chain_state_revision()
+        };
+        match self.process_transaction_request(txid, true, &revision).await {
+            // A caller asking by hand is told when the transaction could not be found, rather than
+            // being told the call succeeded with nothing to show for it.
+            Ok(RequestOutcome::NotFound) => {
+                self.clear_enhancement_failure(txid);
+                Err(Error::TransactionNotFound(txid))
+            }
+            Ok(RequestOutcome::Applied) => {
+                self.clear_enhancement_failure(txid);
+                Ok(())
+            }
+            Err(RequestFailure::Stale) => Err(Error::HistoryQueryStale),
+            Err(RequestFailure::Fatal(error)) => Err(error),
+            Err(RequestFailure::Deferred { kind, error }) => {
+                self.record_enhancement_failure(txid, kind);
+                Err(error)
+            }
+        }
     }
 
     /// Benchmark helper: download a contiguous block range over gRPC-web and
@@ -997,14 +1405,16 @@ where
         let mut client = self.client.clone();
         let mut db = self.db.write().await;
 
-        let tip_height: zcash_protocol::consensus::BlockHeight = client
-            .get_latest_block(service::ChainSpec::default())
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-            .get_ref()
-            .height
-            .try_into()
-            .map_err(|_| Error::Generic("Invalid tip height".into()))?;
+        let tip_height: zcash_protocol::consensus::BlockHeight =
+            match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, client.get_latest_block(service::ChainSpec::default())).await {
+                Ok(response) => response
+                    .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+                    .get_ref()
+                    .height
+                    .try_into()
+                    .map_err(|_| Error::Generic("Invalid tip height".into()))?,
+                Err(_) => return Err(chain_data_call_timed_out("the chain tip")),
+            };
         db.update_chain_tip(tip_height).map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
         self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
@@ -1067,16 +1477,17 @@ where
         let t_stage0 = js_sys::Date::now();
 
         let tip_height = if refresh {
-            Some(
-                client
-                    .get_latest_block(service::ChainSpec::default())
-                    .await
-                    .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-                    .get_ref()
-                    .height
-                    .try_into()
-                    .map_err(|_| Error::Generic("Invalid tip height".into()))?,
-            )
+            match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, client.get_latest_block(service::ChainSpec::default())).await {
+                Ok(response) => Some(
+                    response
+                        .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+                        .get_ref()
+                        .height
+                        .try_into()
+                        .map_err(|_| Error::Generic("Invalid tip height".into()))?,
+                ),
+                Err(_) => return Err(chain_data_call_timed_out("the chain tip")),
+            }
         } else {
             None
         };
@@ -1108,7 +1519,7 @@ where
                 let scan_ranges = db.suggest_scan_ranges().map_err(|e| Error::Generic(format!("{e}")))?;
                 match scan_ranges.first() {
                     Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
-                        let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1).await?;
+                        let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1, self.zero_indexer_send_timeout).await?;
                         Self::download_and_insert_blocks(&mut client, &mut block_source, &db_cache, scan_range, chain_state.block_hash()).await?;
                         let rewound = Self::scan_with_reorg_handling(
                             &self.network,
@@ -1163,14 +1574,18 @@ where
 
         // 5. Download tree state for range.start - 1. This anchors CDN data to
         // lightwalletd before the blocks are inserted or scanned.
-        let tree_state_proto = client
-            .get_tree_state(BlockId {
+        let tree_state_proto = match tokio_with_wasm::alias::time::timeout(
+            self.zero_indexer_send_timeout,
+            client.get_tree_state(BlockId {
                 height: (scan_range.block_range().start - 1).into(),
                 hash: vec![],
-            })
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-            .into_inner();
+            }),
+        )
+        .await
+        {
+            Ok(response) => response.map_err(|e| Error::Generic(format!("gRPC error: {e}")))?.into_inner(),
+            Err(_) => return Err(chain_data_call_timed_out("the tree state")),
+        };
         let chain_state = tree_state_proto
             .to_chain_state()
             .map_err(|e| Error::Generic(format!("Failed to parse ChainState: {e}")))?;
@@ -1360,15 +1775,21 @@ where
     async fn fetch_chain_state(
         client: &mut CompactTxStreamerClient<T>,
         height: zcash_protocol::consensus::BlockHeight,
+        call_timeout: Duration,
     ) -> Result<zcash_client_backend::data_api::chain::ChainState, Error> {
         use zcash_client_backend::proto::service::BlockId;
-        let tree_state = client
-            .get_tree_state(BlockId {
+        let tree_state = match tokio_with_wasm::alias::time::timeout(
+            call_timeout,
+            client.get_tree_state(BlockId {
                 height: height.into(),
                 hash: vec![],
-            })
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?;
+            }),
+        )
+        .await
+        {
+            Ok(response) => response.map_err(|e| Error::Generic(format!("gRPC error: {e}")))?,
+            Err(_) => return Err(chain_data_call_timed_out("the tree state")),
+        };
         tree_state
             .into_inner()
             .to_chain_state()
@@ -1383,10 +1804,11 @@ where
 
         let mut request = service::GetSubtreeRootsArg::default();
         request.set_shielded_protocol(service::ShieldedProtocol::Sapling);
-        let sapling_roots: Vec<CommitmentTreeRoot<sapling::Node>> = client
-            .get_subtree_roots(request)
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+        let sapling_roots: Vec<CommitmentTreeRoot<sapling::Node>> =
+            match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, client.get_subtree_roots(request)).await {
+                Ok(response) => response.map_err(|e| Error::Generic(format!("gRPC error: {e}")))?,
+                Err(_) => return Err(chain_data_call_timed_out("the Sapling subtree roots")),
+            }
             .into_inner()
             .and_then(|root| async move {
                 let root_hash = sapling::Node::read(&root.root_hash[..])?;
@@ -1403,10 +1825,11 @@ where
 
         let mut request = service::GetSubtreeRootsArg::default();
         request.set_shielded_protocol(service::ShieldedProtocol::Orchard);
-        let orchard_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> = client
-            .get_subtree_roots(request)
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+        let orchard_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> =
+            match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, client.get_subtree_roots(request)).await {
+                Ok(response) => response.map_err(|e| Error::Generic(format!("gRPC error: {e}")))?,
+                Err(_) => return Err(chain_data_call_timed_out("the Orchard subtree roots")),
+            }
             .into_inner()
             .and_then(|root| async move {
                 let root_hash = orchard::tree::MerkleHashOrchard::read(&root.root_hash[..])?;
@@ -1424,10 +1847,11 @@ where
         if self.network.is_nu_active(NetworkUpgrade::Nu6_3, tip_height) {
             let mut request = service::GetSubtreeRootsArg::default();
             request.set_shielded_protocol(service::ShieldedProtocol::Ironwood);
-            let ironwood_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> = client
-                .get_subtree_roots(request)
-                .await
-                .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+            let ironwood_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> =
+                match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, client.get_subtree_roots(request)).await {
+                    Ok(response) => response.map_err(|e| Error::Generic(format!("gRPC error: {e}")))?,
+                    Err(_) => return Err(chain_data_call_timed_out("the Ironwood subtree roots")),
+                }
                 .into_inner()
                 .and_then(|root| async move {
                     let root_hash = orchard::tree::MerkleHashOrchard::read(&root.root_hash[..])?;
@@ -1938,6 +2362,8 @@ mod tests {
             compact_block_cdn: None,
             target_note_count: 4,
             min_split_output_value: 10_000_000,
+            enhancement_failures: Default::default(),
+            request_cycles: Default::default(),
         };
         let zero_request_started = Arc::new(tokio::sync::Notify::new());
         wallet.set_zero_indexer_options(vec![PendingHistory(zero_request_started.clone())], std::time::Duration::from_millis(50));

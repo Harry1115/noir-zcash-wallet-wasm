@@ -842,6 +842,20 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         d_tx: DecryptedTransaction<Transaction, AccountId>,
     ) -> Result<(), Error> {
         tracing::debug!("store_decrypted_tx");
+        // Storing is not atomic: the raw transaction is written before its outputs, and a request
+        // for a transaction without raw data is otherwise only derived at read time. Writing the
+        // raw data first would therefore hide a half-finished store from the next round, so the
+        // request is made durable here - before anything is written - and removed again by the
+        // successful path below. A transaction whose data is already known needs nothing: its
+        // queue entry, if any, may be a status observation this store has no business clearing.
+        if self
+            .tx_table
+            .get(&d_tx.tx().txid())
+            .is_none_or(|entry| entry.raw().is_none())
+        {
+            self.transaction_data_request_queue
+                .queue_enhancement(&d_tx.tx().txid());
+        }
         let fee = d_tx.tx().fee_paid(|outpoint| {
             Ok::<_, Error>(
                 self.transparent_received_outputs
@@ -1564,11 +1578,41 @@ Instead derive the ufvk in the calling code and import it using `import_account_
         status: TransactionStatus,
     ) -> Result<(), Error> {
         tracing::debug!("set_transaction_status");
+        // These statuses describe the chain data source's own view, which can lag what scanning
+        // observed. An observation from a block wins, as it does in the sqlite backend, whose
+        // update carries the same `mined_height IS NULL` guard. Keeping it also keeps the
+        // transaction's notes spendable, since spendability counts confirmations from its height.
+        if matches!(
+            status,
+            TransactionStatus::TxidNotRecognized | TransactionStatus::NotInMainChain
+        ) && matches!(
+            self.tx_table.tx_status(&txid),
+            Some(TransactionStatus::Mined(_))
+        ) {
+            tracing::warn!(
+                "Ignoring {status:?} for {txid:?}, which the wallet has seen mined"
+            );
+            return Ok(());
+        }
+        // A transaction the server cannot provide, or reports as no longer on the main chain, is
+        // terminal for enhancement: retrying cannot succeed. The request is dropped even when no
+        // row matches, matching the sqlite backend, whose deletion does not depend on the update.
+        if matches!(
+            status,
+            TransactionStatus::TxidNotRecognized | TransactionStatus::NotInMainChain
+        ) {
+            self.transaction_data_request_queue
+                .remove_enhancement(&txid);
+        }
         self.tx_table.set_transaction_status(&txid, status)?;
         #[cfg(feature = "transparent-inputs")]
         self.ensure_internal_address_gaps()?;
         let request_resolved = match status {
-            TransactionStatus::Mined(_) => true,
+            // A mined height came from a block, so the observation has its answer, but the request
+            // stays queued: the request query does not offer it while the height is known, and a
+            // rewind that unmines the transaction makes it active again. The sqlite backend keeps
+            // the same intent for the same reason.
+            TransactionStatus::Mined(_) => false,
             TransactionStatus::TxidNotRecognized | TransactionStatus::NotInMainChain => {
                 match (
                     self.tx_table.get(&txid).and_then(|tx| tx.expiry_height()),
@@ -2000,6 +2044,430 @@ mod tests {
                 .nullifiers
                 .get(&Nullifier::Sapling(orphaned_nullifier))
                 .is_none()
+        );
+    }
+
+    /// A snapshot written before requests were queued at discovery carries transactions whose
+    /// data is missing but no request for them. Loading it must recover those requests, or the
+    /// upgrade would silently stop enhancing them.
+    #[test]
+    fn a_snapshot_without_queued_enhancements_recovers_them() {
+        use zcash_client_backend::data_api::{TransactionDataRequest, TransactionStatus, WalletRead};
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+
+        let params = consensus::Network::TestNetwork;
+        let mut wallet = MemoryWalletDb::new(params, 100);
+        let tx = TransactionData::from_parts(
+            TxVersion::V5,
+            consensus::BranchId::Nu6,
+            0,
+            BlockHeight::from_u32(1_000),
+            None,
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .unwrap();
+        let pending_txid = tx.txid();
+        // The shape an older snapshot has: a transaction row without raw data, and no queue entry.
+        wallet.tx_table.put_tx_partial(&pending_txid, &None, None);
+        let settled_txid = TxId::from_bytes([6; 32]);
+        wallet.tx_table.put_tx_partial(&settled_txid, &None, None);
+        wallet
+            .tx_table
+            .set_transaction_status(&settled_txid, TransactionStatus::TxidNotRecognized)
+            .unwrap();
+        assert!(
+            wallet.transaction_data_request_queue.is_empty(),
+            "the fixture must carry the shape of an older snapshot: no queue entry at all"
+        );
+
+        let mut snapshot = Vec::new();
+        wallet.encode(&mut snapshot).unwrap();
+        let restored = MemoryWalletDb::decode_new(snapshot.as_slice(), params, 100).unwrap();
+
+        let requests = restored.transaction_data_requests().unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == pending_txid)),
+            "loading must recover the request for a transaction without data"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == settled_txid)),
+            "a terminal answer must still end the request"
+        );
+    }
+
+    /// A status observation is offered only while the transaction is unmined, and it survives
+    /// both the write that records a mined height and a rewind that unmines it. The test drives
+    /// the real entry points: `set_transaction_status` for the observation and `truncate_to_height`
+    /// for the rewind.
+    #[test]
+    fn a_mined_transaction_keeps_its_status_observation_dormant() {
+        use zcash_client_backend::data_api::{
+            TransactionDataRequest, TransactionStatus, WalletRead, WalletWrite,
+        };
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+
+        let params = consensus::Network::TestNetwork;
+        let mut wallet = MemoryWalletDb::new(params, 100);
+        let activation = params
+            .activation_height(NetworkUpgrade::Sapling)
+            .expect("testnet has a Sapling activation height");
+        let height = activation + 100;
+        for checkpoint_height in [activation, height - 1, height] {
+            wallet
+                .sapling_tree
+                .store_mut()
+                .add_checkpoint(checkpoint_height, Checkpoint::tree_empty())
+                .expect("Sapling checkpoint insertion succeeds");
+            #[cfg(feature = "orchard")]
+            wallet
+                .orchard_tree
+                .store_mut()
+                .add_checkpoint(checkpoint_height, Checkpoint::tree_empty())
+                .expect("Orchard checkpoint insertion succeeds");
+            #[cfg(feature = "orchard")]
+            wallet
+                .ironwood_tree
+                .store_mut()
+                .add_checkpoint(checkpoint_height, Checkpoint::tree_empty())
+                .expect("Ironwood checkpoint insertion succeeds");
+            wallet.blocks.insert(checkpoint_height, empty_block(checkpoint_height));
+        }
+
+        let tx = TransactionData::from_parts(
+            TxVersion::V5,
+            consensus::BranchId::Nu6,
+            0,
+            height + 10,
+            None,
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .unwrap();
+        let txid = tx.txid();
+        wallet.tx_table.put_tx_data(&tx, None, None);
+        wallet
+            .transaction_data_request_queue
+            .queue_status_retrieval(&txid);
+
+        let offered = |wallet: &MemoryWalletDb<consensus::Network>| {
+            wallet
+                .transaction_data_requests()
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::GetStatus(id) if *id == txid))
+        };
+        assert!(offered(&wallet), "an unmined transaction is polled for its status");
+
+        wallet
+            .set_transaction_status(txid, TransactionStatus::Mined(height))
+            .unwrap();
+        assert!(
+            !offered(&wallet),
+            "a mined transaction must not be polled for its status"
+        );
+
+        // The real rewind entry point: it unmines the transaction, which must reactivate the
+        // observation rather than require a new one to be queued.
+        wallet.truncate_to_height(height - 1).unwrap();
+        assert!(
+            matches!(
+                wallet.tx_table.tx_status(&txid),
+                Some(TransactionStatus::NotInMainChain)
+            ),
+            "the rewind must un-mine the transaction"
+        );
+        assert!(
+            offered(&wallet),
+            "the observation must survive the mined write and come back after a rewind"
+        );
+    }
+
+    /// Storing a decrypted transaction is not atomic: the transaction row and its status are
+    /// written before its outputs are. A caller therefore cannot treat a failed store as "nothing
+    /// happened", which is why the wallet reports those failures instead of deferring them.
+    ///
+    /// The transaction here starts in the shape an older snapshot has: a row without raw data and
+    /// no queue entry, so its request exists only by derivation. The store must make that request
+    /// durable before it writes anything, or the failure would hide it from the next round.
+    #[test]
+    fn a_failed_store_keeps_a_request_that_only_existed_by_derivation() {
+        use ::transparent::{
+            bundle::{Authorized, Bundle, TxIn, TxOut},
+            keys::TransparentKeyScope,
+        };
+        use zcash_client_backend::{
+            DecryptedOutput, TransferType,
+            data_api::{TransactionDataRequest, WalletWrite},
+            wallet::WalletTransparentOutput,
+        };
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+        use zcash_protocol::memo::MemoBytes;
+
+        let params = consensus::Network::TestNetwork;
+        let mut wallet = MemoryWalletDb::new(params, 100);
+        let ufvk = UnifiedSpendingKey::from_seed(&params, &[42; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let birthday = AccountBirthday::from_sapling_activation(
+            &params,
+            zcash_primitives::block::BlockHash::from_slice(&[0; 32]),
+        );
+        let account_id = wallet
+            .import_account_ufvk(
+                "store",
+                &ufvk,
+                &birthday,
+                AccountPurpose::Spending { derivation: None },
+                None,
+            )
+            .expect("importing the account")
+            .account_id();
+
+        let height = params
+            .activation_height(NetworkUpgrade::Sapling)
+            .expect("Sapling activation")
+            + 100;
+        let internal_ivk = {
+            use ::transparent::keys::IncomingViewingKey as _;
+            ufvk.transparent()
+                .expect("the fixture account has a transparent key")
+                .derive_internal_ivk()
+                .expect("internal ivk")
+        };
+        let internal_address = {
+            use ::transparent::keys::IncomingViewingKey as _;
+            internal_ivk
+                .derive_address(::transparent::keys::NonHardenedChildIndex::from_index(0).unwrap())
+                .expect("internal address")
+        };
+        let tx = TransactionData::from_parts(
+            TxVersion::V5,
+            consensus::BranchId::Nu6,
+            0,
+            height + 10,
+            Some(Bundle {
+                vin: vec![TxIn::from_parts(
+                    transparent::bundle::OutPoint::new([7; 32], 0),
+                    transparent::address::Script::default(),
+                    u32::MAX,
+                )],
+                vout: vec![TxOut::new(
+                    Zatoshis::const_from_u64(70_000),
+                    internal_address.script().into(),
+                )],
+                authorization: Authorized,
+            }),
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .unwrap();
+        let txid = tx.txid();
+
+        // Discovery recorded the transaction row and the transparent output, but this snapshot
+        // predates requests being queued at discovery: no queue entry, and the request is only
+        // visible through the read-side backstop.
+        wallet.put_transparent_output(
+            &WalletTransparentOutput::from_parts(
+                transparent::bundle::OutPoint::new(txid.into(), 0),
+                tx.transparent_bundle().unwrap().vout[0].clone(),
+                Some(height),
+                Some(account_id),
+                Some(TransparentKeyScope::INTERNAL),
+                None,
+            )
+            .unwrap(),
+            &account_id,
+            false,
+        )
+        .unwrap();
+        wallet.transaction_data_request_queue = crate::TransactionDataRequestQueue::new();
+        let offered = |wallet: &MemoryWalletDb<consensus::Network>| {
+            wallet
+                .transaction_data_requests()
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == txid))
+        };
+        assert!(offered(&wallet), "the legacy snapshot shape offers the request");
+        assert!(
+            wallet.transaction_data_request_queue.is_empty(),
+            "but it is not durable yet"
+        );
+
+        let note = sapling::Note::from_parts(
+            sapling::PaymentAddress::from_bytes(&[
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x8e, 0x11, 0x9d, 0x72, 0x99, 0x2b, 0x56, 0x0d, 0x26, 0x50, 0xff, 0xe0,
+                0xbe, 0x7f, 0x35, 0x42, 0xfd, 0x97, 0x00, 0x3c, 0xb7, 0xcc, 0x3a, 0xbf, 0xf8, 0x1a, 0x7f, 0x90, 0x37, 0xf3, 0xea,
+            ])
+            .unwrap(),
+            sapling::value::NoteValue::from_raw(10_000),
+            sapling::Rseed::AfterZip212([0; 32]),
+        );
+        let result = wallet.store_decrypted_tx(DecryptedTransaction::new(
+            Some(height),
+            &tx,
+            // An output index that does not fit a note id fails after the raw data was written.
+            vec![DecryptedOutput::new(
+                usize::from(u16::MAX) + 1,
+                note,
+                ShieldedPool::Sapling,
+                account_id,
+                MemoBytes::empty(),
+                TransferType::Incoming,
+            )],
+            vec![],
+            vec![],
+        ));
+
+        assert!(result.is_err(), "the fixture must fail to store");
+        assert!(
+            wallet
+                .tx_table
+                .get(&txid)
+                .and_then(|entry| entry.raw())
+                .is_some(),
+            "the raw data was written before the failure"
+        );
+        assert!(
+            wallet
+                .transaction_data_request_queue
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == txid)),
+            "the request must be durable before the write, or the failure would hide it"
+        );
+        assert!(offered(&wallet), "so the next sync retries the store");
+    }
+
+    /// A status derived from the chain data source's view must not replace an observation from a
+    /// block: doing so would unmine the transaction, and its notes would look unspendable.
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
+    fn unrecognized_status_does_not_unmine_a_scanned_transaction() {
+        use zcash_client_backend::data_api::testing::{
+            TestBuilder, pool::dsl::TestDsl, sapling::SaplingPoolTester,
+        };
+        use zcash_client_backend::data_api::{
+            Account as _, TransactionDataRequest, TransactionStatus, WalletRead,
+            wallet::ConfirmationsPolicy,
+        };
+        use zcash_primitives::block::BlockHash;
+        use zcash_protocol::value::Zatoshis;
+
+        use crate::{MemBlockCache, testing::TestMemDbFactory};
+
+        let mut st = TestDsl::from(
+            TestBuilder::new()
+                .with_data_store_factory(TestMemDbFactory::new())
+                .with_block_cache(MemBlockCache::new())
+                .with_account_from_sapling_activation(BlockHash([0; 32])),
+        )
+        .build::<SaplingPoolTester>();
+        let account_id = st.get_account().account().id();
+        st.add_a_single_note_checking_balance(Zatoshis::const_from_u64(100_000));
+        st.add_empty_blocks(3);
+
+        let spendable_before = st
+            .wallet()
+            .get_wallet_summary(ConfirmationsPolicy::MIN)
+            .unwrap()
+            .expect("the scanned wallet has a summary")
+            .account_balances()
+            .get(&account_id)
+            .expect("the account has a balance")
+            .spendable_value();
+        assert!(
+            spendable_before > Zatoshis::ZERO,
+            "the fixture note must be spendable"
+        );
+
+        let txid = *st
+            .wallet()
+            .tx_table
+            .iter()
+            .find(|(_, entry)| {
+                entry.raw().is_none() && matches!(entry.status(), TransactionStatus::Mined(_))
+            })
+            .expect("the scanned note has a mined transaction without raw data")
+            .0;
+
+        st.wallet_mut()
+            .set_transaction_status(txid, TransactionStatus::TxidNotRecognized)
+            .unwrap();
+
+        assert!(
+            matches!(
+                st.wallet().tx_table.tx_status(&txid),
+                Some(TransactionStatus::Mined(_))
+            ),
+            "a scanned mined transaction must keep its height"
+        );
+        assert!(
+            st.wallet()
+                .transaction_data_requests()
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == txid)),
+            "the transaction's data is still missing, so its request stays"
+        );
+        assert_eq!(
+            st.wallet()
+                .get_wallet_summary(ConfirmationsPolicy::MIN)
+                .unwrap()
+                .expect("the scanned wallet has a summary")
+                .account_balances()
+                .get(&account_id)
+                .expect("the account has a balance")
+                .spendable_value(),
+            spendable_before,
+            "the note must stay spendable"
+        );
+    }
+
+    /// Recording a status that says the transaction cannot be provided ends its enhancement
+    /// request, so the request is not retried forever (the sqlite backend does the same).
+    #[test]
+    fn unrecognized_transaction_ends_its_enhancement_request() {
+        use zcash_client_backend::data_api::{TransactionDataRequest, TransactionStatus, WalletWrite};
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+
+        let params = consensus::Network::TestNetwork;
+        let mut wallet = MemoryWalletDb::new(params, 100);
+        let tx = TransactionData::from_parts(
+            TxVersion::V5,
+            consensus::BranchId::Nu6,
+            0,
+            BlockHeight::from_u32(1_000),
+            None,
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .unwrap();
+        let txid = tx.txid();
+
+        wallet.transaction_data_request_queue.queue_enhancement(&txid);
+        wallet.tx_table.put_tx_data(&tx, None, None);
+        wallet.set_transaction_status(txid, TransactionStatus::TxidNotRecognized).unwrap();
+
+        assert!(
+            !wallet
+                .transaction_data_requests()
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == txid)),
+            "a transaction the server cannot provide must not keep its enhancement request"
         );
     }
 

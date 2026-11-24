@@ -454,6 +454,7 @@ where
         let expiry = transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
         let txids = {
             let mut db = self.db.write().await;
+            self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
             create_and_store_transfer(&mut *db, &self.network, usk, &proposal, expiry)?
         };
         self.submit_stored_transfer_transactions(&txids).await
@@ -523,6 +524,7 @@ where
                 Error::Generic(message)
             }
         })?;
+        self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
         let pczt = create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <StandardFeeRule as FeeRule>::Error, _>(
             &mut *db,
             &self.network,
@@ -682,6 +684,7 @@ where
         } else {
             OvkPolicy::Sender
         };
+        self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
         let pczt = match expiry_delta_blocks {
             Some(expiry_delta_blocks) => {
                 create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
@@ -846,6 +849,7 @@ where
         .map_err(|e| Error::Generic(format!("Failed to propose Orchard migration: {e:?}")))?
         .with_proposed_version(Some(TxVersion::V6));
 
+        self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
         create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
             &mut *db,
             &self.network,
@@ -907,6 +911,8 @@ where
             None,
         )
         .map_err(|e| Error::Generic(format!("Error when shielding: {e:?}")))?;
+
+        self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
 
         let pczt = create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <StandardFeeRule as FeeRule>::Error, _>(
             &mut *db,
@@ -996,6 +1002,7 @@ where
         )
         .map_err(|e| Error::Generic(format!("Error when shielding: {e:?}")))?;
 
+        self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
         let pczt = match expiry_delta_blocks {
             Some(expiry_delta_blocks) => {
                 create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(

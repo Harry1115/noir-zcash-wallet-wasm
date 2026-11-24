@@ -978,9 +978,26 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             .iter()
             .cloned()
             .collect::<Vec<_>>();
+        // A status observation for a transaction the wallet has already seen mined needs no
+        // answer: the height came from a block, and the chain data source's view cannot improve on
+        // it. The request itself stays queued so that a rewind, which unmines the transaction,
+        // makes it active again.
+        requests.retain(|request| match request {
+            TransactionDataRequest::GetStatus(txid) => !matches!(
+                self.tx_table.tx_status(txid),
+                Some(TransactionStatus::Mined(_))
+            ),
+            _ => true,
+        });
 
+        // Enhancement requests are queued when a transaction is discovered, so this is only a
+        // backstop: it recovers the request for a transaction row that has no raw data and no
+        // queue entry, which an older snapshot (whose reader derived the request) can contain.
+        // A terminal answer still ends the request, and a transaction whose data has been stored
+        // is not offered.
         for (txid, entry) in self.tx_table.iter() {
             if entry.raw().is_none()
+                && !matches!(entry.status(), TransactionStatus::TxidNotRecognized)
                 && !requests.iter().any(
                     |request| matches!(request, TransactionDataRequest::Enhancement(id) if id == txid),
                 )

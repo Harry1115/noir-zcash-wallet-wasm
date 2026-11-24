@@ -16,7 +16,7 @@ use crate::{Error, Network, PRUNING_DEPTH, Wallet};
 
 use nonempty::NonEmpty;
 use serde::{Deserialize, Serialize};
-use tonic_web_wasm_client::Client;
+use tonic_web_wasm_client::{Client, options::FetchOptions};
 use wasm_bindgen::prelude::*;
 
 mod fund_core;
@@ -32,6 +32,20 @@ use zcash_client_backend::{
 };
 use zcash_client_memory::MemoryWalletDb;
 use zcash_primitives::transaction::TxId;
+
+/// The backstop deadline on every call to a chain data source.
+///
+/// It follows the streaming budget ZODL gives its own streaming calls (10 min on iOS), and exists
+/// only so that no call can wait forever: a stream that goes silent is detected much sooner by the
+/// message loops, which bound the gap between messages rather than the total duration, so a slow
+/// transfer that keeps delivering is never cut short and then downloaded again.
+const STREAM_CALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Fetch options applied to the wasm gRPC-web client, which is the only deadline layer that
+/// covers every RPC, including those issued from the vendored sync code.
+fn wasm_client_options() -> FetchOptions {
+    FetchOptions::default().timeout(STREAM_CALL_TIMEOUT)
+}
 
 pub type MemoryWallet<T> = Wallet<MemoryWalletDb<Network>, T>;
 pub type AccountId = <MemoryWalletDb<Network> as WalletRead>::AccountId;
@@ -112,7 +126,11 @@ export interface CompactBlockCdnOptions {
 export interface ZeroIndexerOptions {
     /** Ordered endpoints for Orchard transaction broadcast and status lookup. */
     urls: string[];
-    /** Positive per-endpoint timeout for send and GetTransaction, in milliseconds. Defaults to 30000. */
+    /**
+     * Positive per-endpoint timeout for send and GetTransaction, in milliseconds. Defaults to 30000.
+     * It also bounds transaction lookups that go straight to lightwalletd, so a server that never
+     * answers cannot hold a sync.
+     */
     sendTimeoutMs?: number;
 }
 "#;
@@ -181,7 +199,8 @@ impl WebWallet {
             .send_timeout_ms
             .map(|value| Duration::from_millis(u64::from(value.get())))
             .unwrap_or(DEFAULT_ZERO_INDEXER_SEND_TIMEOUT);
-        Ok((urls.into_iter().map(Client::new).collect(), timeout))
+        let options = wasm_client_options();
+        Ok((urls.into_iter().map(|url| Client::new_with_options(url, options.clone())).collect(), timeout))
     }
 
     #[cfg(feature = "voting")]
@@ -245,7 +264,7 @@ impl WebWallet {
             let options: ConfirmationsPolicyOptions = serde_wasm_bindgen::from_value(confirmations_policy)?;
             options.try_into()?
         };
-        let client = Client::new(lightwalletd_url.to_string());
+        let client = Client::new_with_options(lightwalletd_url.to_string(), wasm_client_options());
         let compact_block_cdn = if compact_block_cdn.is_null_or_undefined() {
             None
         } else {
@@ -300,6 +319,47 @@ impl WebWallet {
             )
             .await
             .map(|id| *id)
+    }
+
+    /// Reports the transactions whose enhancement has not completed, so that a caller can tell the
+    /// user that some transaction data still needs refreshing instead of showing a stale history.
+    ///
+    /// The list is derived from the wallet's persistent request queue, so it survives a snapshot
+    /// restore; the per-transaction failure details are remembered only for this instance.
+    ///
+    /// # Returns
+    ///
+    /// `{ deferredEnhancements: [{ txid, kind?, attempts }] }`, where `txid` is canonical
+    /// (byte-reversed) hexadecimal and `kind` is `"fetch"` when the transaction could not be
+    /// downloaded or `"decode"` when its bytes were unusable.
+    ///
+    /// A failure while writing the wallet is reported by the sync itself, not here, because the
+    /// wallet may hold a partial update that a caller must not build on.
+    ///
+    /// `transparentHistoryIncomplete` is set while the wallet cannot vouch for its transparent
+    /// outputs having been spent: the address history has not been read to its end, so building a
+    /// transaction from transparent inputs is refused until a later sync completes it.
+    ///
+    /// A transaction that keeps failing is retried less often as `attempts` grows, so a stuck
+    /// request cannot cost an attempt on every sync; it is never dropped, and
+    /// `enhance_transaction` retries it immediately on request.
+    pub async fn get_sync_diagnostics(&self) -> Result<JsValue, Error> {
+        let diagnostics = self.inner.sync_diagnostics().await?;
+        serde_wasm_bindgen::to_value(&diagnostics).map_err(|error| Error::Generic(format!("Unable to serialize sync diagnostics: {error}")))
+    }
+
+    /// Attempts to enhance the given transaction immediately, and reports any failure to the
+    /// caller.
+    ///
+    /// Ordinary syncing retries a queued request by itself; this is for a user who knows about a
+    /// transaction (for example from an exchange) that the wallet has not picked up yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `txid` - The transaction id in canonical (byte-reversed) hexadecimal.
+    pub async fn enhance_transaction(&self, txid: String) -> Result<(), Error> {
+        let txid = TxId::from_hex(&txid).ok_or_else(|| Error::InvalidTransactionId(txid.clone()))?;
+        self.inner.enhance_transaction(txid).await
     }
 
     pub async fn sync(&self) -> Result<(), Error> {

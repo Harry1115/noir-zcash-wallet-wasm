@@ -97,6 +97,12 @@ pub enum Error {
     #[error("An generic error occurred: {0}")]
     Generic(String),
 
+    #[error("Invalid transaction id: {0}")]
+    InvalidTransactionId(String),
+
+    #[error("Transparent history is not complete yet; retry after the next sync")]
+    TransparentHistoryIncomplete,
+
     #[error("Failed to sign Pczt: {0}")]
     PcztSign(String),
     #[error("Error attempting to get seed fingerprint.")]
