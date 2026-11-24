@@ -336,9 +336,11 @@ impl WebWallet {
     /// A failure while writing the wallet is reported by the sync itself, not here, because the
     /// wallet may hold a partial update that a caller must not build on.
     ///
-    /// `transparentHistoryIncomplete` is set while the wallet cannot vouch for its transparent
-    /// outputs having been spent: the address history has not been read to its end, so building a
-    /// transaction from transparent inputs is refused until a later sync completes it.
+    /// `transparentHistoryIncomplete` is set while the wallet knows of transparent address history
+    /// it has not read yet, so an output on one of those addresses may already have been spent.
+    /// It does not mean transparent payments are unavailable: a build is only refused when it
+    /// would draw on one of the addresses still being read, which surfaces as the
+    /// `TransparentHistoryIncomplete` error, and it succeeds again once that history is read.
     ///
     /// A transaction that keeps failing is retried less often as `attempts` grows, so a stuck
     /// request cannot cost an attempt on every sync; it is never dropped, and

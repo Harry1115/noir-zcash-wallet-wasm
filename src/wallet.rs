@@ -551,12 +551,13 @@ pub struct DeferredEnhancement {
 #[serde(rename_all = "camelCase")]
 pub struct SyncDiagnostics {
     pub deferred_enhancements: Vec<DeferredEnhancement>,
-    /// Whether the transparent history is known to be incomplete.
+    /// Whether the wallet knows of transparent address history it has not read yet.
     ///
     /// Transparent outputs that were spent while the wallet was not looking are only discovered by
-    /// the address history query, so while it is unfinished the wallet may still treat a spent
-    /// output as spendable. Transparent inputs are therefore refused until it completes; callers
-    /// can use this to explain why.
+    /// the address history query, so an output on an unread address may still look spendable. This
+    /// is a statement about the wallet, not about any one payment: only a transaction that draws
+    /// on such an address is refused, while one funded entirely from addresses whose history is
+    /// current, or from shielded funds, is built as usual.
     pub transparent_history_incomplete: bool,
 }
 

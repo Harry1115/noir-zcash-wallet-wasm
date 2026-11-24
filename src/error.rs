@@ -100,7 +100,7 @@ pub enum Error {
     #[error("Invalid transaction id: {0}")]
     InvalidTransactionId(String),
 
-    #[error("Transparent history is not complete yet; retry after the next sync")]
+    #[error("The history of the transparent addresses this transaction draws on has not been read yet; retry after the next sync")]
     TransparentHistoryIncomplete,
 
     #[error("Failed to sign Pczt: {0}")]
