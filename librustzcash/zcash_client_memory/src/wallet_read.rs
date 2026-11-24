@@ -551,15 +551,12 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
 
     fn get_memo(&self, id_note: NoteId) -> Result<Option<Memo>, Self::Error> {
         tracing::debug!("get_memo: {:?}", id_note);
-        // look in both the received and sent notes
-        Ok(self
-            .get_received_note(id_note)
-            .map(|note| note.memo.clone())
-            .or_else(|| {
-                self.sent_notes
-                    .get_sent_note(&id_note)
-                    .map(|note| note.memo.clone())
-            }))
+        // Memos are stored exactly as received, as the sqlite backend does, so decoding belongs
+        // here. A sender can write a text memo whose body is not UTF-8; that is a reason for this
+        // read to fail, not for storing the note to fail.
+        self.get_stored_memo(id_note)
+            .map(|memo| Memo::try_from(&memo).map_err(Error::from))
+            .transpose()
     }
 
     fn get_transaction(&self, txid: TxId) -> Result<Option<Transaction>, Self::Error> {

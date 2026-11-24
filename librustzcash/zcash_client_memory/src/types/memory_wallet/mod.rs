@@ -526,6 +526,21 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         &self.received_notes
     }
 
+    /// Returns the memo bytes stored for `note_id`, exactly as they were received.
+    ///
+    /// Nothing here decodes the memo: ZIP 302 tags the leading byte, but a sender can still
+    /// write a "text" memo whose body is not valid UTF-8, and such a memo must cost its display
+    /// text and nothing more.
+    pub(crate) fn get_stored_memo(&self, note_id: NoteId) -> Option<zcash_protocol::memo::MemoBytes> {
+        self.get_received_note(note_id)
+            .map(|note| note.memo.clone())
+            .or_else(|| {
+                self.sent_notes
+                    .get_sent_note(&note_id)
+                    .map(|note| note.memo.clone())
+            })
+    }
+
     // TODO: Update this if we switch from using a vec to store received notes to
     // someething with more efficient lookups
     pub(crate) fn get_received_note(&self, note_id: NoteId) -> Option<&ReceivedNote> {
@@ -1737,20 +1752,14 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 .received_notes
                 .iter()
                 .filter(|n| n.txid() == *txid && n.account_id() == account_id && !n.is_change)
-                .find_map(|n| match &n.memo {
-                    zcash_protocol::memo::Memo::Text(t) => Some(t.to_string()),
-                    _ => None,
-                })
+                .find_map(|n| crate::memo::memo_text(&n.memo))
                 .or_else(|| {
                     self.sent_notes
                         .iter()
                         .filter(|(note_id, note)| {
                             note_id.txid() == txid && note.from_account_id == account_id
                         })
-                        .find_map(|(_, note)| match &note.memo {
-                            zcash_protocol::memo::Memo::Text(t) => Some(t.to_string()),
-                            _ => None,
-                        })
+                        .find_map(|(_, note)| crate::memo::memo_text(&note.memo))
                 });
 
             entries.push(TransactionHistoryEntry {
@@ -1958,7 +1967,7 @@ mod tests {
                     output_pool: PoolType::Shielded(ShieldedPool::Sapling),
                 },
                 value: Zatoshis::from_u64(260_000).unwrap(),
-                memo: "ZNS:CLAIM:test".parse::<Memo>().unwrap(),
+                memo: "ZNS:CLAIM:test".parse::<Memo>().unwrap().into(),
             },
         );
 

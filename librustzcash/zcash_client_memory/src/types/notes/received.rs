@@ -8,7 +8,7 @@ use std::{
 use zip32::Scope;
 
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::{PoolType, ShieldedPool, consensus::BlockHeight, memo::Memo};
+use zcash_protocol::{PoolType, ShieldedPool, consensus::BlockHeight, memo::MemoBytes};
 
 use zcash_client_backend::{
     data_api::{ReceivedNotes, SentTransactionOutput},
@@ -63,7 +63,7 @@ pub(crate) struct ReceivedNote {
     pub(crate) note: Note,
     pub(crate) nf: Option<Nullifier>,
     pub(crate) is_change: bool,
-    pub(crate) memo: Memo,
+    pub(crate) memo: MemoBytes,
     pub(crate) commitment_tree_position: Option<Position>,
     pub(crate) recipient_key_scope: Option<Scope>,
 }
@@ -103,8 +103,7 @@ impl ReceivedNote {
                     is_change: true,
                     memo: output
                         .memo()
-                        .map(Memo::try_from)
-                        .transpose()?
+                        .cloned()
                         .expect("expected a memo for a non-transparent output"),
                     commitment_tree_position: None,
                     recipient_key_scope: Some(Scope::Internal),
@@ -130,8 +129,7 @@ impl ReceivedNote {
                     is_change: true,
                     memo: output
                         .memo()
-                        .map(Memo::try_from)
-                        .transpose()?
+                        .cloned()
                         .expect("expected a memo for a non-transparent output"),
                     commitment_tree_position: None,
                     recipient_key_scope: Some(Scope::Internal),
@@ -154,7 +152,7 @@ impl ReceivedNote {
             note: Note::Sapling(output.note().clone()),
             nf: output.nf().map(|nf| Nullifier::Sapling(*nf)),
             is_change: output.is_change(),
-            memo: Memo::Empty,
+            memo: MemoBytes::empty(),
             commitment_tree_position: Some(output.note_commitment_tree_position()),
             recipient_key_scope: output.recipient_key_scope(),
         }
@@ -175,7 +173,7 @@ impl ReceivedNote {
             },
             nf: output.nf().map(|nf| Nullifier::Orchard(*nf)),
             is_change: output.is_change(),
-            memo: Memo::Empty,
+            memo: MemoBytes::empty(),
             commitment_tree_position: Some(output.note_commitment_tree_position()),
             recipient_key_scope: output.recipient_key_scope(),
         }
@@ -197,7 +195,7 @@ impl ReceivedNote {
             },
             nf: output.nf().map(|nf| Nullifier::Ironwood(*nf)),
             is_change: output.is_change(),
-            memo: Memo::Empty,
+            memo: MemoBytes::empty(),
             commitment_tree_position: Some(output.note_commitment_tree_position()),
             recipient_key_scope: output.recipient_key_scope(),
         }
@@ -271,7 +269,7 @@ impl ReceivedNoteTable {
                 .or(existing.commitment_tree_position);
             existing.recipient_key_scope =
                 note.recipient_key_scope.or(existing.recipient_key_scope);
-            if !matches!(note.memo, Memo::Empty) {
+            if note.memo != MemoBytes::empty() {
                 existing.memo = note.memo;
             }
         } else {
@@ -437,7 +435,7 @@ mod serialization {
                 note: Some(value.note.into()),
                 nullifier: value.nf.map(|nf| nf.into()),
                 is_change: value.is_change,
-                memo: value.memo.encode().as_array().to_vec(),
+                memo: value.memo.as_array().to_vec(),
                 commitment_tree_position: value.commitment_tree_position.map(|pos| pos.into()),
                 recipient_key_scope: match value.recipient_key_scope {
                     Some(Scope::Internal) => Some(proto::Scope::Internal as i32),
@@ -479,7 +477,7 @@ mod serialization {
                 note,
                 nf,
                 is_change: value.is_change,
-                memo: Memo::from_bytes(&value.memo)?,
+                memo: MemoBytes::from_bytes(&value.memo)?,
                 commitment_tree_position: value.commitment_tree_position.map(|pos| pos.into()),
                 recipient_key_scope: match value.recipient_key_scope {
                     Some(0) => Some(Scope::Internal),

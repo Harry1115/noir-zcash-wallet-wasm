@@ -459,8 +459,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                         u16::try_from(output.index())
                             .expect("output indices are representable as u16"),
                     );
-                    if let Ok(Some(memo)) = self.get_memo(note_id) {
-                        memos.insert(note_id, memo.encode());
+                    if let Some(memo) = self.get_stored_memo(note_id) {
+                        memos.insert(note_id, memo);
                     }
                     // Check whether this note was spent in a later block range that
                     // we previously scanned.
@@ -482,8 +482,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                         u16::try_from(output.index())
                             .expect("output indices are representable as u16"),
                     );
-                    if let Ok(Some(memo)) = self.get_memo(note_id) {
-                        memos.insert(note_id, memo.encode());
+                    if let Some(memo) = self.get_stored_memo(note_id) {
+                        memos.insert(note_id, memo);
                     }
                     // Check whether this note was spent in a later block range that
                     // we previously scanned.
@@ -504,8 +504,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                         u16::try_from(output.index())
                             .expect("output indices are representable as u16"),
                     );
-                    if let Ok(Some(memo)) = self.get_memo(note_id) {
-                        memos.insert(note_id, memo.encode());
+                    if let Some(memo) = self.get_stored_memo(note_id) {
+                        memos.insert(note_id, memo);
                     }
                     let spent_in = output
                         .nf()
@@ -949,7 +949,9 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                         note: Note::Sapling(output.note().clone()),
                         nf: None,
                         is_change: false,
-                        memo: zcash_protocol::memo::Memo::try_from(output.memo())?,
+                        // Stored as received: a memo the wallet cannot decode is a display
+                        // concern (see `get_memo`), never a reason to lose the note.
+                        memo: output.memo().clone(),
                         commitment_tree_position: None,
                         recipient_key_scope: Some(zip32::Scope::External),
                     });
@@ -1043,7 +1045,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                         },
                         nf: None,
                         is_change: false,
-                        memo: zcash_protocol::memo::Memo::try_from(output.memo())?,
+                        memo: output.memo().clone(),
                         commitment_tree_position: None,
                         recipient_key_scope: Some(zip32::Scope::External),
                     });
@@ -1999,5 +2001,154 @@ mod tests {
                 .get(&Nullifier::Sapling(orphaned_nullifier))
                 .is_none()
         );
+    }
+
+    /// A shielded output whose memo bytes are not valid UTF-8 must not cost the wallet the note,
+    /// nor leave the transaction permanently waiting for enhancement.
+    #[test]
+    fn an_undecodable_memo_does_not_block_note_storage() {
+        use zcash_client_backend::{
+            DecryptedOutput, TransferType,
+            data_api::{TransactionDataRequest, wallet::ConfirmationsPolicy},
+            wallet::NoteId,
+        };
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+        use zcash_protocol::memo::{Memo, MemoBytes};
+
+        let params = consensus::Network::TestNetwork;
+        let mut wallet = MemoryWalletDb::new(params, 100);
+        let ufvk = UnifiedSpendingKey::from_seed(&params, &[42; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let birthday = AccountBirthday::from_sapling_activation(
+            &params,
+            zcash_primitives::block::BlockHash::from_slice(&[0; 32]),
+        );
+        let account_id = wallet
+            .import_account_ufvk(
+                "memo",
+                &ufvk,
+                &birthday,
+                AccountPurpose::Spending { derivation: None },
+                None,
+            )
+            .expect("importing the account")
+            .account_id();
+
+        // A mined note is only counted once the chain tip is past Sapling activation.
+        let height = params
+            .activation_height(NetworkUpgrade::Sapling)
+            .expect("the test network activates Sapling")
+            + 100;
+        let tx = TransactionData::from_parts(
+            TxVersion::V5,
+            consensus::BranchId::Nu6,
+            0,
+            height + 10,
+            None,
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .unwrap();
+
+        // A "text" memo (`0x00` tag) whose body is not valid UTF-8, as any sender may write.
+        let memo = MemoBytes::from_bytes(&[0x00, 0xff, 0xfe, 0x41]).unwrap();
+        assert!(
+            Memo::try_from(&memo).is_err(),
+            "the fixture must be one that plain ZIP 302 decoding rejects"
+        );
+        let note = sapling::Note::from_parts(
+            sapling::PaymentAddress::from_bytes(&[
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x8e,
+                0x11, 0x9d, 0x72, 0x99, 0x2b, 0x56, 0x0d, 0x26, 0x50, 0xff, 0xe0, 0xbe, 0x7f,
+                0x35, 0x42, 0xfd, 0x97, 0x00, 0x3c, 0xb7, 0xcc, 0x3a, 0xbf, 0xf8, 0x1a, 0x7f,
+                0x90, 0x37, 0xf3, 0xea,
+            ])
+            .unwrap(),
+            sapling::value::NoteValue::from_raw(10_000),
+            sapling::Rseed::AfterZip212([0; 32]),
+        );
+
+        wallet
+            .transaction_data_request_queue
+            .queue_enhancement(&tx.txid());
+        wallet
+            .store_decrypted_tx(DecryptedTransaction::new(
+                Some(height),
+                &tx,
+                vec![DecryptedOutput::new(
+                    0,
+                    note,
+                    ShieldedPool::Sapling,
+                    account_id,
+                    memo.clone(),
+                    TransferType::Incoming,
+                )],
+                vec![],
+                vec![],
+            ))
+            .expect("a memo the wallet cannot decode must not fail note storage");
+
+        let note_id = NoteId::new(tx.txid(), ShieldedPool::Sapling, 0);
+        let stored = wallet
+            .received_notes
+            .iter()
+            .find(|note| note.note_id == note_id)
+            .expect("the note must be recorded despite its memo");
+        assert_eq!(stored.memo, memo, "the raw memo bytes must be preserved");
+        assert!(
+            !wallet
+                .transaction_data_requests()
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == tx.txid())),
+            "a stored note must clear its enhancement request"
+        );
+
+        // The note's value, its history entry and the stored memo must all be independent of
+        // whether the memo text could be decoded.
+        wallet.update_chain_tip(height).unwrap();
+        let summary = wallet
+            .get_wallet_summary(ConfirmationsPolicy::MIN)
+            .unwrap()
+            .expect("the wallet has a chain tip");
+        let balance = summary
+            .account_balances()
+            .get(&account_id)
+            .expect("the account has a balance");
+        assert_eq!(
+            balance.total(),
+            Zatoshis::const_from_u64(10_000),
+            "the note's value must reach the balance"
+        );
+        let entry = wallet
+            .get_transaction_history(account_id)
+            .into_iter()
+            .find(|entry| entry.txid == tx.txid().as_ref().to_vec())
+            .expect("the transaction must appear in the history");
+        assert_eq!(entry.amount_zatoshis, 10_000);
+        assert!(
+            entry.memo.is_none(),
+            "undecodable memo bytes are not a history memo string"
+        );
+        // Reading the memo is where decoding happens, so this is the one place that reports the
+        // malformed text - like the sqlite backend - and it costs nothing else.
+        assert!(matches!(
+            wallet.get_memo(note_id),
+            Err(Error::MemoDecryption(zcash_protocol::memo::Error::InvalidUtf8(_)))
+        ));
+
+        let mut snapshot = Vec::new();
+        wallet.encode(&mut snapshot).unwrap();
+        let reopened = MemoryWalletDb::decode_new(snapshot.as_slice(), params, 100)
+            .expect("a snapshot holding the note must still load");
+        let stored = reopened
+            .received_notes
+            .iter()
+            .find(|note| note.note_id == note_id)
+            .expect("the note must survive the snapshot");
+        assert_eq!(stored.memo, memo, "the raw memo bytes must survive the snapshot");
     }
 }

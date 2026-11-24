@@ -5,7 +5,7 @@ use zcash_client_backend::{
     data_api::{SentTransaction, SentTransactionOutput},
     wallet::{NoteId, Recipient},
 };
-use zcash_protocol::{PoolType, ShieldedPool, TxId, memo::Memo, value::Zatoshis};
+use zcash_protocol::{PoolType, ShieldedPool, TxId, memo::MemoBytes, value::Zatoshis};
 
 use crate::AccountId;
 
@@ -71,7 +71,7 @@ impl SentNoteTable {
                         from_account_id: *tx.funding_account(),
                         to: output.recipient().clone(),
                         value: output.value(),
-                        memo: Memo::Empty, // transparent notes don't have memos
+                        memo: MemoBytes::empty(), // transparent notes don't have memos
                     },
                 );
             }
@@ -87,7 +87,7 @@ impl SentNoteTable {
                         from_account_id: *tx.funding_account(),
                         to: output.recipient().clone(),
                         value: output.value(),
-                        memo: output.memo().map(|m| Memo::try_from(m).unwrap()).unwrap(),
+                        memo: output.memo().cloned().unwrap_or_else(MemoBytes::empty),
                     },
                 );
             }
@@ -122,7 +122,7 @@ impl SentNoteTable {
                         from_account_id,
                         to: output.recipient().clone(),
                         value: output.value(),
-                        memo: Memo::Empty, // transparent notes don't have memos
+                        memo: MemoBytes::empty(), // transparent notes don't have memos
                     },
                 );
             }
@@ -135,7 +135,7 @@ impl SentNoteTable {
                         from_account_id,
                         to: output.recipient().clone(),
                         value: output.value(),
-                        memo: output.memo().map(|m| Memo::try_from(m).unwrap()).unwrap(),
+                        memo: output.memo().cloned().unwrap_or_else(MemoBytes::empty),
                     },
                 );
             }
@@ -160,7 +160,7 @@ pub(crate) struct SentNote {
     pub(crate) from_account_id: AccountId,
     pub(crate) to: Recipient<AccountId>,
     pub(crate) value: Zatoshis,
-    pub(crate) memo: Memo,
+    pub(crate) memo: MemoBytes,
 }
 
 mod serialization {
@@ -179,7 +179,7 @@ mod serialization {
                 from_account_id: *note.from_account_id,
                 to: Some(note.to.into()),
                 value: note.value.into(),
-                memo: note.memo.encode().as_array().to_vec(),
+                memo: note.memo.as_array().to_vec(),
             }
         }
     }
@@ -192,7 +192,7 @@ mod serialization {
                 from_account_id: note.from_account_id.into(),
                 to: read_optional!(note, to)?.try_into()?,
                 value: Zatoshis::from_u64(note.value)?,
-                memo: Memo::from_bytes(&note.memo)?,
+                memo: MemoBytes::from_bytes(&note.memo)?,
             })
         }
     }
