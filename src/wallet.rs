@@ -78,6 +78,9 @@ mod confirmations_tests;
 #[cfg(test)]
 mod fee_tests;
 const BATCH_SIZE: u32 = 10000;
+
+/// How many blocks a re-scan of a caller-chosen range reads in one pass.
+const RESCAN_CHUNK_BLOCKS: u32 = 500;
 pub(crate) const DEFAULT_ZERO_INDEXER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const STANDARD_FEE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -1200,27 +1203,103 @@ where
         Ok(())
     }
 
-    /// Re-queues a block range to be scanned again, without touching anything else.
+    /// Re-reads a block range, without touching anything else.
     ///
-    /// The range is half-open: `start` is scanned, `end` is not. Nothing is removed - no block,
-    /// note, witness or transaction - so this is the safe way to re-read a window of history, for
-    /// example the days after a gap. The range is clamped to the wallet's birthday and to the
-    /// chain tip, and an empty range queues nothing.
+    /// The range is half-open: `start` is read, `end` is not. Nothing is queued and no coverage
+    /// changes: the blocks are downloaded and applied now, in chunks, so a failure leaves the
+    /// wallet exactly as it was and a note in the range stays spendable throughout. The range is
+    /// clamped to the wallet's birthday and the chain tip; an empty range does nothing.
     pub async fn rescan_range(&self, start: BlockHeight, end: BlockHeight) -> Result<(), Error>
     where
         W: WalletChainRevision,
     {
-        let mut db = self.db.write().await;
-        let birthday = db.get_wallet_birthday()?;
-        let chain_tip = db.chain_height()?;
-        let start = birthday.map_or(start, |birthday| start.max(birthday));
-        let end = chain_tip.map_or(end, |tip| end.min(tip + 1));
-        if end <= start {
-            tracing::info!("Rescan range {start}..{end} is empty; nothing queued");
-            return Ok(());
+        use zcash_client_backend::proto::service::BlockId;
+
+        let (start, end) = {
+            let db = self.db.read().await;
+            let birthday = db
+                .get_wallet_birthday()?
+                .ok_or_else(|| Error::Generic("Re-scanning needs an account; this wallet has none yet".to_owned()))?;
+            let chain_tip = db
+                .chain_height()?
+                .ok_or_else(|| Error::Generic("Sync the wallet once before re-scanning a range".to_owned()))?;
+            let start = start.max(birthday);
+            let end = end.min(chain_tip + 1);
+            if end <= start {
+                tracing::info!("Re-scan range {start}..{end} is empty; nothing to do");
+                return Ok(());
+            }
+            (start, end)
+        };
+
+        let mut client = self.client.clone();
+        let mut block_source = CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone());
+        let db_cache = MemBlockCache::new();
+        let mut chunk_start = start;
+        while chunk_start < end {
+            let chunk_end = (chunk_start + RESCAN_CHUNK_BLOCKS).min(end);
+            tracing::info!("Re-scanning {chunk_start}..{chunk_end}");
+
+            // Anchor the chunk to the chain state just before it, as a queued scan would.
+            let tree_state = match tokio_with_wasm::alias::time::timeout(
+                self.zero_indexer_send_timeout,
+                client.get_tree_state(BlockId {
+                    height: u64::from(chunk_start - 1),
+                    hash: vec![],
+                }),
+            )
+            .await
+            {
+                Ok(response) => response.map_err(|e| Error::Generic(format!("gRPC error: {e}")))?.into_inner(),
+                Err(_) => return Err(chain_data_call_timed_out("the tree state")),
+            };
+            let chain_state = tree_state
+                .to_chain_state()
+                .map_err(|e| Error::Generic(format!("Failed to parse ChainState: {e}")))?;
+
+            let range = service::BlockRange {
+                start: Some(service::BlockId {
+                    height: u64::from(chunk_start),
+                    hash: vec![],
+                }),
+                end: Some(service::BlockId {
+                    height: u64::from(chunk_end - 1),
+                    hash: vec![],
+                }),
+                pool_types: vec![],
+            };
+            let compact_blocks = block_source
+                .get_block_range(&mut client, range.clone(), Some(chain_state.block_hash()))
+                .await
+                .map_err(|e| Error::Generic(format!("Block download error: {e}")))?;
+            db_cache.insert(compact_blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
+
+            let rewound = {
+                let mut db = self.db.write().await;
+                Self::scan_with_reorg_handling(
+                    &self.network,
+                    &db_cache,
+                    &mut *db,
+                    chunk_start,
+                    &chain_state,
+                    usize::try_from(u32::from(chunk_end - chunk_start)).unwrap_or(usize::MAX),
+                    false,
+                )?
+            };
+            db_cache
+                .delete(zcash_client_backend::data_api::scanning::ScanRange::from_parts(
+                    chunk_start..chunk_end,
+                    zcash_client_backend::data_api::scanning::ScanPriority::Historic,
+                ))
+                .await
+                .map_err(|e| Error::Generic(format!("{e}")))?;
+            if rewound {
+                // The chain moved underneath the range; what is left of it no longer exists.
+                tracing::warn!("Re-scan of {chunk_start}..{chunk_end} stopped after a rewind");
+                return Ok(());
+            }
+            chunk_start = chunk_end;
         }
-        tracing::info!("Rescanning {start}..{end}");
-        db.queue_rescan(start..end)?;
         Ok(())
     }
 

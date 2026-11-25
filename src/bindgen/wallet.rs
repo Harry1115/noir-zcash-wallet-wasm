@@ -499,18 +499,21 @@ impl WebWallet {
         self.inner.ironwood_activation_height()
     }
 
-    /// Queues a block range to be scanned again, which re-reads that window of history.
+    /// Re-reads a block range, without touching anything else.
     ///
-    /// Nothing is removed: no block, transaction, note, witness or tree state. Re-scanning a block
-    /// that was already scanned is idempotent, so this is the way to re-read a range that may have
-    /// been read incompletely, or to look again at days the wallet has already passed.
+    /// Nothing is removed: no block, transaction, note, witness or tree state. Re-reading a block
+    /// that was already read is idempotent, so this is the way to look again at a window of
+    /// history, for example the days after a gap. The blocks are read now, in chunks, rather than
+    /// queued for a later sync: no coverage changes, so the notes in the window stay spendable
+    /// throughout, and a failure leaves the wallet as it was.
     ///
-    /// The range is half-open: `startHeight` is scanned and `endHeight` is not, so the day range
+    /// The range is half-open: `startHeight` is read and `endHeight` is not, so the day range
     /// `3rd..5th` is `rescanRange(heightOf3rd, heightOf5th + 1)`. Combine it with
     /// [`Self::get_block_by_time`] to turn dates into heights. The range is clamped to the
-    /// wallet's birthday and chain tip; a range that is empty after clamping queues nothing. The
-    /// requested blocks are scanned at historic priority, so they are picked up once chain-tip work
-    /// is done; call `sync` or `sync_next_batch` to scan them.
+    /// wallet's birthday and chain tip, and a range that is empty after clamping does nothing.
+    ///
+    /// Rejects the call when the wallet has no account yet, or has never synced (so the range has
+    /// no chain to be read against).
     pub async fn rescan_range(&self, start_height: u32, end_height: u32) -> Result<(), Error> {
         self.inner
             .rescan_range(

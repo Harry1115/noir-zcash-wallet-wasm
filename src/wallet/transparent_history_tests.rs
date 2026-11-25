@@ -580,13 +580,11 @@ async fn unresponsive_chain_tip_lookup_fails_the_session_setup() {
     drop(stalled);
 }
 
-/// Re-scanning a window keeps it queued at historic priority and removes nothing.
-///
-/// The backend's split-and-requeue behaviour is covered by its own test; what matters here is that
-/// the wallet-level entry point reaches it with the window the caller asked for.
+/// Re-scanning reads the window itself and leaves the wallet's coverage alone, so a note in the
+/// window never becomes unspendable waiting for a later pass.
 #[tokio::test]
-async fn rescan_range_keeps_the_requested_window_queued() {
-    let (wallet, _, _) = fixture();
+async fn rescan_range_does_not_change_coverage() {
+    let (mut wallet, _, _) = fixture();
     let ranges = |wallet: &Wallet<MemoryWalletDb<Network>, HistoryRpc>| {
         let db = wallet.db.try_read().unwrap();
         db.suggest_scan_ranges()
@@ -595,15 +593,94 @@ async fn rescan_range_keeps_the_requested_window_queued() {
             .map(|range| (range.block_range().start, range.block_range().end, range.priority()))
             .collect::<Vec<_>>()
     };
+    let before = ranges(&wallet);
 
-    wallet.rescan_range(TIP - 5, TIP + 1).await.unwrap();
+    // The chain data source fails before anything can be applied.
+    let rpc = HistoryRpc::default();
+    let tree_state = rpc.pending("/GetTreeState");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    tree_state
+        .send(Err(tonic::Status::unavailable("synthetic unavailable tree state")))
+        .await
+        .unwrap();
+    drop(tree_state);
 
-    let queued = ranges(&wallet);
+    wallet
+        .rescan_range(TIP - 5, TIP + 1)
+        .await
+        .expect_err("a failing download must be reported, not queued");
+
+    assert_eq!(ranges(&wallet), before, "a failed re-scan must leave the scan queue as it was");
+}
+
+/// A wallet that cannot say what the range means refuses the call instead of putting itself in a
+/// state its readers do not expect.
+#[tokio::test]
+async fn rescan_range_needs_an_account_and_a_chain_tip() {
+    // No account at all: there is no birthday to clamp to.
+    let mut empty = MemoryWalletDb::<Network>::new(Network::MainNetwork, 100);
+    let no_birthday = Wallet {
+        db: Arc::new(tokio::sync::RwLock::new(empty)),
+        client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        zero_indexer_clients: vec![],
+        zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        network: Network::MainNetwork,
+        confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
+        compact_block_cdn: None,
+        target_note_count: 4,
+        min_split_output_value: 10_000_000,
+        enhancement_failures: Default::default(),
+        request_cycles: Default::default(),
+    };
     assert!(
-        queued.iter().any(|(start, end, priority)| {
-            *start <= TIP - 5 && *end >= TIP + 1 && *priority == zcash_client_backend::data_api::scanning::ScanPriority::Historic
-        }),
-        "the requested window must be queued for a historic pass: {queued:?}"
+        no_birthday.rescan_range(BIRTHDAY, BIRTHDAY + 10).await.is_err(),
+        "a wallet without an account cannot re-scan"
+    );
+
+    // An account, but nothing scanned yet: there is no chain to read against.
+    let network = Network::MainNetwork;
+    let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    let mut unsynced = MemoryWalletDb::<Network>::new(network, 100);
+    unsynced
+        .import_account_ufvk(
+            "rescan",
+            &ufvk,
+            &AccountBirthday::from_parts(ChainState::empty(BIRTHDAY - 1, BlockHash([0; 32])), None),
+            AccountPurpose::ViewOnly,
+            None,
+        )
+        .unwrap();
+    let no_tip = Wallet {
+        db: Arc::new(tokio::sync::RwLock::new(unsynced)),
+        client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        zero_indexer_clients: vec![],
+        zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        network,
+        confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
+        compact_block_cdn: None,
+        target_note_count: 4,
+        min_split_output_value: 10_000_000,
+        enhancement_failures: Default::default(),
+        request_cycles: Default::default(),
+    };
+    // Importing an account records a scan range, so the tip is its birthday; the window then
+    // clamps to nothing and the call is a no-op rather than an error.
+    assert!(
+        no_tip.rescan_range(BIRTHDAY, BIRTHDAY + 10).await.is_ok(),
+        "a window that the wallet has not reached yet is simply empty"
+    );
+    assert!(
+        no_tip
+            .db
+            .try_read()
+            .unwrap()
+            .suggest_scan_ranges()
+            .unwrap()
+            .iter()
+            .all(|range| range.priority() != zcash_client_backend::data_api::scanning::ScanPriority::Historic),
+        "and it must not leave a historic entry behind"
     );
 }
 

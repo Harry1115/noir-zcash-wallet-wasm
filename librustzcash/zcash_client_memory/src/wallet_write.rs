@@ -41,6 +41,18 @@ use crate::{
     VERIFY_LOOKAHEAD, error::Error,
 };
 
+/// Carries a block's earlier transaction and memo associations into the record being written.
+///
+/// A re-scan of a block does not necessarily report everything the first scan did, so whatever an
+/// earlier pass associated with the block is kept unless the new pass provides a better answer.
+fn merge_block_associations(existing: &MemoryWalletBlock, mut refreshed: MemoryWalletBlock) -> MemoryWalletBlock {
+    refreshed._transactions.extend(existing._transactions.iter().copied());
+    for (note_id, memo) in &existing._memos {
+        refreshed._memos.entry(*note_id).or_insert_with(|| memo.clone());
+    }
+    refreshed
+}
+
 fn checkpoint_can_be_truncated<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
     tree: &ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
     height: BlockHeight,
@@ -571,7 +583,13 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 .into_iter()
                 .for_each(|(_id, tx)| self.tx_table.put_tx_meta(tx, block.height()));
 
-            // Insert the block into the block map
+            // Insert the block into the block map, keeping the associations an earlier scan
+            // recorded: re-scanning a block whose only wallet relevance is a spend may not report
+            // that transaction again, and the block must not forget it.
+            let memory_block = match self.blocks.get(&block.height()) {
+                Some(existing) => merge_block_associations(existing, memory_block),
+                None => memory_block,
+            };
             self.blocks.insert(block.height(), memory_block);
             last_scanned_height = Some(block.height());
 
@@ -2045,6 +2063,42 @@ mod tests {
                 .get(&Nullifier::Sapling(orphaned_nullifier))
                 .is_none()
         );
+    }
+
+    /// Re-saving a block keeps the transactions and memos an earlier scan associated with it: a
+    /// re-scan of a block whose only wallet relevance is a spend may report fewer of them.
+    #[test]
+    fn a_re_saved_block_keeps_its_transactions_and_memos() {
+        use zcash_protocol::memo::MemoBytes;
+
+        let height = BlockHeight::from_u32(10);
+        let block = |transactions: Vec<TxId>, memos: Vec<(NoteId, MemoBytes)>| MemoryWalletBlock {
+            height,
+            hash: zcash_primitives::block::BlockHash([1; 32]),
+            block_time: 0,
+            _transactions: transactions.into_iter().collect(),
+            _memos: memos.into_iter().collect(),
+            sapling_commitment_tree_size: Some(1),
+            sapling_output_count: Some(1),
+            #[cfg(feature = "orchard")]
+            orchard_commitment_tree_size: Some(0),
+            #[cfg(feature = "orchard")]
+            orchard_action_count: Some(0),
+            #[cfg(feature = "orchard")]
+            ironwood_commitment_tree_size: Some(0),
+            #[cfg(feature = "orchard")]
+            ironwood_action_count: Some(0),
+        };
+        let spend_only = TxId::from_bytes([1; 32]);
+        let known_note = NoteId::new(TxId::from_bytes([2; 32]), ShieldedPool::Sapling, 0);
+        let memo = MemoBytes::from_bytes(&[0x00, 0x41]).unwrap();
+        let existing = block(vec![spend_only], vec![(known_note, memo.clone())]);
+
+        // The re-scan reports nothing about this block.
+        let merged = merge_block_associations(&existing, block(vec![], vec![]));
+
+        assert!(merged._transactions.contains(&spend_only));
+        assert_eq!(merged._memos.get(&known_note), Some(&memo));
     }
 
     /// A snapshot written before requests were queued at discovery carries transactions whose
