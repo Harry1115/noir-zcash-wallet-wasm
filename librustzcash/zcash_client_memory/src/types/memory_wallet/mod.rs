@@ -544,7 +544,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     // TODO: Update this if we switch from using a vec to store received notes to
     // someething with more efficient lookups
     pub(crate) fn get_received_note(&self, note_id: NoteId) -> Option<&ReceivedNote> {
-        self.received_notes.iter().find(|v| v.note_id() == note_id)
+        self.received_notes.get(&note_id)
     }
 
     pub(crate) fn mark_sapling_note_spent(
@@ -1864,7 +1864,7 @@ mod tests {
         let target_height = TargetHeight::from(wallet.chain_height().unwrap().unwrap() + 1);
         let birthday_height = wallet.get_wallet_birthday().unwrap().unwrap();
         let policy = ConfirmationsPolicy::default();
-        wallet.received_notes.0[0].commitment_tree_position = None;
+        wallet.received_notes.notes[0].commitment_tree_position = None;
         assert_eq!(
             wallet
                 .spendability_diagnostics(account_id, policy)
@@ -1875,7 +1875,7 @@ mod tests {
         assert!(
             !wallet
                 .note_is_spendable(
-                    &wallet.received_notes.0[0],
+                    &wallet.received_notes.notes[0],
                     birthday_height,
                     target_height,
                     policy,
@@ -1886,7 +1886,7 @@ mod tests {
         assert!(
             wallet
                 .note_is_spendable(
-                    &wallet.received_notes.0[1],
+                    &wallet.received_notes.notes[1],
                     birthday_height,
                     target_height,
                     policy,
@@ -1912,10 +1912,10 @@ mod tests {
             selected
                 .orchard()
                 .iter()
-                .all(|note| *note.txid() != wallet.received_notes.0[0].txid())
+                .all(|note| *note.txid() != wallet.received_notes.notes[0].txid())
         );
 
-        let txid = wallet.received_notes.0[0].txid;
+        let txid = wallet.received_notes.notes[0].txid;
         let mut transaction: crate::proto::memwallet::TransactionEntry =
             wallet.tx_table.0[&txid].clone().into();
         transaction.tx_status = crate::proto::memwallet::TransactionStatus::NotInMainChain as i32;
@@ -1935,7 +1935,7 @@ mod tests {
         assert!(
             !wallet
                 .note_is_spendable(
-                    &wallet.received_notes.0[0],
+                    &wallet.received_notes.notes[0],
                     birthday_height,
                     target_height,
                     policy,

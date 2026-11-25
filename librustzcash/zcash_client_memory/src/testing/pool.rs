@@ -327,7 +327,7 @@ pub(crate) fn incomplete_note_metadata_is_not_reported_as_spendable() {
     let note = st
         .wallet_mut()
         .received_notes
-        .0
+        .notes_mut()
         .first_mut()
         .expect("test note exists");
     note.nf = None;
