@@ -1200,6 +1200,30 @@ where
         Ok(())
     }
 
+    /// Re-queues a block range to be scanned again, without touching anything else.
+    ///
+    /// The range is half-open: `start` is scanned, `end` is not. Nothing is removed - no block,
+    /// note, witness or transaction - so this is the safe way to re-read a window of history, for
+    /// example the days after a gap. The range is clamped to the wallet's birthday and to the
+    /// chain tip, and an empty range queues nothing.
+    pub async fn rescan_range(&self, start: BlockHeight, end: BlockHeight) -> Result<(), Error>
+    where
+        W: WalletChainRevision,
+    {
+        let mut db = self.db.write().await;
+        let birthday = db.get_wallet_birthday()?;
+        let chain_tip = db.chain_height()?;
+        let start = birthday.map_or(start, |birthday| start.max(birthday));
+        let end = chain_tip.map_or(end, |tip| end.min(tip + 1));
+        if end <= start {
+            tracing::info!("Rescan range {start}..{end} is empty; nothing queued");
+            return Ok(());
+        }
+        tracing::info!("Rescanning {start}..{end}");
+        db.queue_rescan(start..end)?;
+        Ok(())
+    }
+
     /// Refuses to fund a transaction from transparent inputs whose address history is unread.
     ///
     /// A transparent output spent in an unread part of its address's history still looks unspent

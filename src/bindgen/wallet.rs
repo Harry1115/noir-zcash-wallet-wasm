@@ -499,6 +499,27 @@ impl WebWallet {
         self.inner.ironwood_activation_height()
     }
 
+    /// Queues a block range to be scanned again, which re-reads that window of history.
+    ///
+    /// Nothing is removed: no block, transaction, note, witness or tree state. Re-scanning a block
+    /// that was already scanned is idempotent, so this is the way to re-read a range that may have
+    /// been read incompletely, or to look again at days the wallet has already passed.
+    ///
+    /// The range is half-open: `startHeight` is scanned and `endHeight` is not, so the day range
+    /// `3rd..5th` is `rescanRange(heightOf3rd, heightOf5th + 1)`. Combine it with
+    /// [`Self::get_block_by_time`] to turn dates into heights. The range is clamped to the
+    /// wallet's birthday and chain tip; a range that is empty after clamping queues nothing. The
+    /// requested blocks are scanned at historic priority, so they are picked up once chain-tip work
+    /// is done; call `sync` or `sync_next_batch` to scan them.
+    pub async fn rescan_range(&self, start_height: u32, end_height: u32) -> Result<(), Error> {
+        self.inner
+            .rescan_range(
+                zcash_protocol::consensus::BlockHeight::from_u32(start_height),
+                zcash_protocol::consensus::BlockHeight::from_u32(end_height),
+            )
+            .await
+    }
+
     /// Find the block height closest to a given Unix timestamp
     ///
     /// Uses binary search to efficiently locate the block height corresponding

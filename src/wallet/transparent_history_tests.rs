@@ -580,6 +580,55 @@ async fn unresponsive_chain_tip_lookup_fails_the_session_setup() {
     drop(stalled);
 }
 
+/// Re-scanning a window keeps it queued at historic priority and removes nothing.
+///
+/// The backend's split-and-requeue behaviour is covered by its own test; what matters here is that
+/// the wallet-level entry point reaches it with the window the caller asked for.
+#[tokio::test]
+async fn rescan_range_keeps_the_requested_window_queued() {
+    let (wallet, _, _) = fixture();
+    let ranges = |wallet: &Wallet<MemoryWalletDb<Network>, HistoryRpc>| {
+        let db = wallet.db.try_read().unwrap();
+        db.suggest_scan_ranges()
+            .unwrap()
+            .into_iter()
+            .map(|range| (range.block_range().start, range.block_range().end, range.priority()))
+            .collect::<Vec<_>>()
+    };
+
+    wallet.rescan_range(TIP - 5, TIP + 1).await.unwrap();
+
+    let queued = ranges(&wallet);
+    assert!(
+        queued.iter().any(|(start, end, priority)| {
+            *start <= TIP - 5 && *end >= TIP + 1 && *priority == zcash_client_backend::data_api::scanning::ScanPriority::Historic
+        }),
+        "the requested window must be queued for a historic pass: {queued:?}"
+    );
+}
+
+/// The requested window is clamped to what the wallet can scan, and a window that survives that
+/// clamping as nothing queues nothing.
+#[tokio::test]
+async fn rescan_range_is_clamped_to_the_wallet() {
+    let (wallet, _, _) = fixture();
+    let ranges = |wallet: &Wallet<MemoryWalletDb<Network>, HistoryRpc>| {
+        let db = wallet.db.try_read().unwrap();
+        db.suggest_scan_ranges()
+            .unwrap()
+            .into_iter()
+            .map(|range| (range.block_range().start, range.block_range().end, range.priority()))
+            .collect::<Vec<_>>()
+    };
+    let before = ranges(&wallet);
+
+    // Above the chain tip, and below the wallet birthday.
+    wallet.rescan_range(TIP + 5, TIP + 10).await.unwrap();
+    wallet.rescan_range(BlockHeight::from_u32(0), BIRTHDAY).await.unwrap();
+
+    assert_eq!(ranges(&wallet), before, "a window that is empty after clamping queues nothing");
+}
+
 /// A history stream that stops answering part-way through must not mark the range as checked:
 /// the cursor may only advance over blocks that were actually read.
 #[tokio::test]
