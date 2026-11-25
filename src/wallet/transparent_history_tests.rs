@@ -2,6 +2,7 @@
 
 use std::{
     collections::VecDeque,
+    marker::PhantomData,
     sync::{Arc, Mutex},
 };
 
@@ -19,7 +20,10 @@ use transparent::{
 };
 use zcash_client_backend::{
     data_api::{AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletWrite, chain::ChainState},
-    proto::service,
+    proto::{
+        compact_formats::{ChainMetadata, CompactBlock},
+        service,
+    },
 };
 use zcash_client_memory::MemoryWalletDb;
 use zcash_keys::keys::UnifiedSpendingKey;
@@ -38,10 +42,10 @@ use crate::Network;
 const BIRTHDAY: BlockHeight = BlockHeight::from_u32(3_000_000);
 const TIP: BlockHeight = BlockHeight::from_u32(3_000_010);
 
-struct RawEncoder;
+struct MessageEncoder<M>(PhantomData<M>);
 
-impl Encoder for RawEncoder {
-    type Item = service::RawTransaction;
+impl<M: Message + Send + 'static> Encoder for MessageEncoder<M> {
+    type Item = M;
     type Error = tonic::Status;
 
     fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
@@ -54,11 +58,16 @@ type Replies = Arc<Mutex<VecDeque<(&'static str, Body)>>>;
 #[derive(Clone, Default)]
 struct HistoryRpc(Replies);
 
-fn response_body(stream: impl futures_util::Stream<Item = Result<service::RawTransaction, tonic::Status>> + Send + 'static) -> Body {
-    Body::new(EncodeBody::new_server(RawEncoder, stream, None, Default::default(), None))
+fn response_body<M: Message + Send + 'static>(stream: impl futures_util::Stream<Item = Result<M, tonic::Status>> + Send + 'static) -> Body {
+    Body::new(EncodeBody::new_server(MessageEncoder(PhantomData), stream, None, Default::default(), None))
 }
 
 impl HistoryRpc {
+    fn reply<M: Message + Send + 'static>(&self, path: &'static str, messages: Vec<M>) {
+        let body = response_body(futures_util::stream::iter(messages.into_iter().map(Ok)));
+        self.0.lock().unwrap().push_back((path, body));
+    }
+
     fn pending(&self, path: &'static str) -> tokio::sync::mpsc::Sender<Result<service::RawTransaction, tonic::Status>> {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         self.0
@@ -84,7 +93,7 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| ("/GetTaddressTxids", response_body(futures_util::stream::empty())));
+            .unwrap_or_else(|| ("/GetTaddressTxids", response_body::<service::RawTransaction>(futures_util::stream::empty())));
         assert!(request.uri().path().ends_with(path), "unexpected RPC: {}", request.uri());
         Box::pin(async move { Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap()) })
     }
@@ -580,37 +589,74 @@ async fn unresponsive_chain_tip_lookup_fails_the_session_setup() {
     drop(stalled);
 }
 
-/// Re-scanning reads the window itself and leaves the wallet's coverage alone, so a note in the
-/// window never becomes unspendable waiting for a later pass.
-#[tokio::test]
-async fn rescan_range_does_not_change_coverage() {
-    let (mut wallet, _, _) = fixture();
-    let ranges = |wallet: &Wallet<MemoryWalletDb<Network>, HistoryRpc>| {
-        let db = wallet.db.try_read().unwrap();
-        db.suggest_scan_ranges()
-            .unwrap()
-            .into_iter()
-            .map(|range| (range.block_range().start, range.block_range().end, range.priority()))
-            .collect::<Vec<_>>()
-    };
-    let before = ranges(&wallet);
+fn empty_range_block(height: BlockHeight, hash: u8, prev_hash: u8) -> CompactBlock {
+    CompactBlock {
+        height: height.into(),
+        hash: vec![hash; 32],
+        prev_hash: vec![prev_hash; 32],
+        chain_metadata: Some(ChainMetadata::default()),
+        ..Default::default()
+    }
+}
 
-    // The chain data source fails before anything can be applied.
+fn empty_range_anchor(height: BlockHeight, hash: u8) -> service::TreeState {
+    service::TreeState {
+        height: height.into(),
+        hash: hex::encode([hash; 32]),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn range_sync_commits_only_complete_ranges_and_skips_covered_blocks() {
+    let (mut wallet, _, _) = fixture();
     let rpc = HistoryRpc::default();
-    let tree_state = rpc.pending("/GetTreeState");
-    wallet.client = super::CompactTxStreamerClient::new(rpc);
-    tree_state
-        .send(Err(tonic::Status::unavailable("synthetic unavailable tree state")))
-        .await
-        .unwrap();
-    drop(tree_state);
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let middle = empty_range_block(BIRTHDAY + 1, 2, 1);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY, 1)]);
+    rpc.reply("/GetBlockRange", vec![middle.clone()]);
+    wallet.rescan_range(BIRTHDAY + 1, BIRTHDAY + 2).await.unwrap();
+    let before = wallet.db_to_bytes().await.unwrap();
+
+    let first = empty_range_block(BIRTHDAY, 1, 0);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", vec![first.clone(), middle.clone()]);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY + 1, 2)]);
+    rpc.reply("/GetBlockRange", Vec::<CompactBlock>::new());
 
     wallet
-        .rescan_range(TIP - 5, TIP + 1)
+        .rescan_range(BIRTHDAY, BIRTHDAY + 3)
         .await
-        .expect_err("a failing download must be reported, not queued");
+        .expect_err("a short download must fail the range sync");
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
 
-    assert_eq!(ranges(&wallet), before, "a failed re-scan must leave the scan queue as it was");
+    // Full downloads can still fail during scanning. The first gap must stay uncommitted.
+    let mut inconsistent = empty_range_block(BIRTHDAY + 2, 3, 2);
+    inconsistent.chain_metadata.as_mut().unwrap().sapling_commitment_tree_size = 1;
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", vec![first.clone(), middle.clone()]);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY + 1, 2)]);
+    rpc.reply("/GetBlockRange", vec![inconsistent]);
+    let error = wallet.rescan_range(BIRTHDAY, BIRTHDAY + 3).await.expect_err("scan must fail");
+    assert!(error.to_string().contains("Sapling note commitment tree size"), "{error}");
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
+
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", vec![first, middle]);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY + 1, 2)]);
+    rpc.reply("/GetBlockRange", vec![empty_range_block(BIRTHDAY + 2, 3, 2)]);
+    wallet.rescan_range(BIRTHDAY, BIRTHDAY + 3).await.unwrap();
+    let after = wallet.db_to_bytes().await.unwrap();
+    {
+        let db = wallet.db.read().await;
+        assert_eq!(db.block_fully_scanned().unwrap().unwrap().block_height(), BIRTHDAY + 2);
+        assert!(db.block_metadata(BIRTHDAY + 3).unwrap().is_none());
+    }
+
+    // The mock rejects any further range RPC.
+    wallet.rescan_range(BIRTHDAY, BIRTHDAY + 3).await.unwrap();
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), after);
 }
 
 /// A wallet that cannot say what the range means refuses the call instead of putting itself in a
@@ -618,7 +664,7 @@ async fn rescan_range_does_not_change_coverage() {
 #[tokio::test]
 async fn rescan_range_needs_an_account_and_a_chain_tip() {
     // No account at all: there is no birthday to clamp to.
-    let mut empty = MemoryWalletDb::<Network>::new(Network::MainNetwork, 100);
+    let empty = MemoryWalletDb::<Network>::new(Network::MainNetwork, 100);
     let no_birthday = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(empty)),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),

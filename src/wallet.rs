@@ -2,7 +2,7 @@
 // Copyright 2024 ChainSafe Systems
 // Modified by NoirWallet; see THIRD_PARTY_NOTICES.md for licensing.
 
-use crate::compact_block_source::{CdnFallbackBlockSource, CompactBlockCdnConfig};
+use crate::compact_block_source::{CdnFallbackBlockSource, CompactBlockCdnConfig, validate_sequence};
 use crate::*;
 
 use bip0039::{English, Mnemonic};
@@ -21,6 +21,7 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -53,6 +54,7 @@ use zcash_client_backend::{
     data_api::{InputSource, WalletCommitmentTrees, WalletRead, WalletWrite},
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
 };
+use zcash_primitives::block::BlockHash;
 use zcash_primitives::transaction::fees::{FeeRule, zip317 as prim_zip317};
 use zcash_primitives::transaction::{Transaction, TxId, TxVersion};
 use zcash_proofs::prover::LocalTxProver;
@@ -1203,104 +1205,124 @@ where
         Ok(())
     }
 
-    /// Re-reads a block range, without touching anything else.
-    ///
-    /// The range is half-open: `start` is read, `end` is not. Nothing is queued and no coverage
-    /// changes: the blocks are downloaded and applied now, in chunks, so a failure leaves the
-    /// wallet exactly as it was and a note in the range stays spendable throughout. The range is
-    /// clamped to the wallet's birthday and the chain tip; an empty range does nothing.
+    /// Fills pending scan ranges within `start..end` and commits them together on success.
     pub async fn rescan_range(&self, start: BlockHeight, end: BlockHeight) -> Result<(), Error>
     where
-        W: WalletChainRevision,
+        W: WalletChainRevision + Clone,
     {
-        use zcash_client_backend::proto::service::BlockId;
-
-        let (start, end) = {
+        let (bounds, revision, ranges) = {
             let db = self.db.read().await;
             let birthday = db
                 .get_wallet_birthday()?
-                .ok_or_else(|| Error::Generic("Re-scanning needs an account; this wallet has none yet".to_owned()))?;
+                .ok_or_else(|| Error::Generic("Range sync needs an account".to_owned()))?;
             let chain_tip = db
                 .chain_height()?
-                .ok_or_else(|| Error::Generic("Sync the wallet once before re-scanning a range".to_owned()))?;
-            let start = start.max(birthday);
-            let end = end.min(chain_tip + 1);
-            if end <= start {
-                tracing::info!("Re-scan range {start}..{end} is empty; nothing to do");
-                return Ok(());
-            }
-            (start, end)
+                .ok_or_else(|| Error::Generic("Sync the wallet once before requesting a range".to_owned()))?;
+            let bounds = start.max(birthday)..end.min(chain_tip + 1);
+            let ranges = Self::pending_ranges_with_successors(&*db, &bounds)?;
+            (bounds, db.chain_state_revision(), ranges)
         };
+        if ranges.is_empty() {
+            return Ok(());
+        }
 
         let mut client = self.client.clone();
         let mut block_source = CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone());
-        let db_cache = MemBlockCache::new();
-        let mut chunk_start = start;
-        while chunk_start < end {
-            let chunk_end = (chunk_start + RESCAN_CHUNK_BLOCKS).min(end);
-            tracing::info!("Re-scanning {chunk_start}..{chunk_end}");
+        let mut downloaded = Vec::new();
+        for (range, successor_hash) in &ranges {
+            let mut chunk_start = range.start;
+            while chunk_start < range.end {
+                let chunk_end = chunk_start + (range.end - chunk_start).min(RESCAN_CHUNK_BLOCKS);
+                let anchor_height = chunk_start - 1;
+                let chain_state = Self::fetch_chain_state(&mut client, anchor_height, self.zero_indexer_send_timeout).await?;
+                if chain_state.block_height() != anchor_height {
+                    return Err(Error::Generic(format!(
+                        "Expected tree state at {anchor_height}, received {}",
+                        chain_state.block_height()
+                    )));
+                }
 
-            // Anchor the chunk to the chain state just before it, as a queued scan would.
-            let tree_state = match tokio_with_wasm::alias::time::timeout(
-                self.zero_indexer_send_timeout,
-                client.get_tree_state(BlockId {
-                    height: u64::from(chunk_start - 1),
-                    hash: vec![],
-                }),
-            )
-            .await
-            {
-                Ok(response) => response.map_err(|e| Error::Generic(format!("gRPC error: {e}")))?.into_inner(),
-                Err(_) => return Err(chain_data_call_timed_out("the tree state")),
-            };
-            let chain_state = tree_state
-                .to_chain_state()
-                .map_err(|e| Error::Generic(format!("Failed to parse ChainState: {e}")))?;
-
-            let range = service::BlockRange {
-                start: Some(service::BlockId {
-                    height: u64::from(chunk_start),
-                    hash: vec![],
-                }),
-                end: Some(service::BlockId {
-                    height: u64::from(chunk_end - 1),
-                    hash: vec![],
-                }),
-                pool_types: vec![],
-            };
-            let compact_blocks = block_source
-                .get_block_range(&mut client, range.clone(), Some(chain_state.block_hash()))
-                .await
-                .map_err(|e| Error::Generic(format!("Block download error: {e}")))?;
-            db_cache.insert(compact_blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
-
-            let rewound = {
-                let mut db = self.db.write().await;
-                Self::scan_with_reorg_handling(
-                    &self.network,
-                    &db_cache,
-                    &mut *db,
-                    chunk_start,
-                    &chain_state,
-                    usize::try_from(u32::from(chunk_end - chunk_start)).unwrap_or(usize::MAX),
-                    false,
-                )?
-            };
-            db_cache
-                .delete(zcash_client_backend::data_api::scanning::ScanRange::from_parts(
-                    chunk_start..chunk_end,
-                    zcash_client_backend::data_api::scanning::ScanPriority::Historic,
-                ))
-                .await
-                .map_err(|e| Error::Generic(format!("{e}")))?;
-            if rewound {
-                // The chain moved underneath the range; what is left of it no longer exists.
-                tracing::warn!("Re-scan of {chunk_start}..{chunk_end} stopped after a rewind");
-                return Ok(());
+                // A stored successor anchors the other side of a gap. Fetch it for verification
+                // and exclude it from the scan.
+                let expected_successor = successor_hash.filter(|_| chunk_end == range.end);
+                let download_end = u64::from(chunk_end) + u64::from(expected_successor.is_some());
+                let request = service::BlockRange {
+                    start: Some(service::BlockId {
+                        height: chunk_start.into(),
+                        hash: vec![],
+                    }),
+                    end: Some(service::BlockId {
+                        height: download_end - 1,
+                        hash: vec![],
+                    }),
+                    pool_types: vec![],
+                };
+                let mut blocks = block_source
+                    .get_block_range(&mut client, request, Some(chain_state.block_hash()))
+                    .await
+                    .map_err(|e| Error::Generic(format!("Block download error: {e}")))?;
+                validate_sequence(&blocks, chunk_start.into(), download_end, Some(chain_state.block_hash()))
+                    .map_err(|e| Error::Generic(format!("Invalid block range: {e}")))?;
+                if let Some(expected_hash) = expected_successor
+                    && blocks.pop().is_none_or(|block| block.hash() != expected_hash)
+                {
+                    return Err(Error::Generic(format!("Downloaded range does not match the stored block at {chunk_end}")));
+                }
+                downloaded.push((chunk_start..chunk_end, chain_state, blocks));
+                chunk_start = chunk_end;
             }
-            chunk_start = chunk_end;
         }
+
+        let mut db = self.checked_history_write(&revision).await?;
+        if Self::pending_ranges_with_successors(&*db, &bounds)? != ranges {
+            return Err(Error::HistoryQueryStale);
+        }
+
+        // The scanner can write before reporting a tree or storage error. Stage the changes on
+        // the current wallet under the write lock so concurrent wallet updates are preserved.
+        let mut staged = db.clone();
+        for (chunk, chain_state, blocks) in downloaded {
+            if staged
+                .block_metadata(chain_state.block_height())?
+                .is_some_and(|anchor| anchor.block_hash() != chain_state.block_hash())
+            {
+                return Err(Error::Generic(format!(
+                    "Downloaded range does not match the stored block at {}",
+                    chain_state.block_height()
+                )));
+            }
+            for block in &blocks {
+                if staged.block_metadata(block.height())?.is_some_and(|stored| stored.block_hash() != block.hash()) {
+                    return Err(Error::Generic(format!(
+                        "Downloaded block does not match the stored block at {}",
+                        block.height()
+                    )));
+                }
+            }
+            let block_count = blocks.len();
+            let cache = MemBlockCache::new();
+            cache.insert(blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
+            let scanned = zcash_client_backend::data_api::chain::scan_cached_blocks(&self.network, &cache, &mut staged, chunk.start, &chain_state, block_count)
+                .map_err(|e| Error::Generic(format!("Scan error: {e}")))?;
+            if scanned.scanned_range() != chunk {
+                return Err(Error::Generic(format!("Could not scan the full range {}..{}", chunk.start, chunk.end)));
+            }
+        }
+        *db = staged;
         Ok(())
+    }
+
+    fn pending_ranges_with_successors(db: &W, bounds: &Range<BlockHeight>) -> Result<Vec<(Range<BlockHeight>, Option<BlockHash>)>, Error> {
+        let mut ranges = Vec::new();
+        for pending in db.suggest_scan_ranges()? {
+            let range = pending.block_range().start.max(bounds.start)..pending.block_range().end.min(bounds.end);
+            if !range.is_empty() {
+                let successor_hash = db.block_metadata(range.end)?.map(|block| block.block_hash());
+                ranges.push((range, successor_hash));
+            }
+        }
+        ranges.sort_unstable_by_key(|(range, _)| range.start);
+        Ok(ranges)
     }
 
     /// Refuses to fund a transaction from transparent inputs whose address history is unread.

@@ -41,14 +41,16 @@ use crate::{
     VERIFY_LOOKAHEAD, error::Error,
 };
 
-/// Carries a block's earlier transaction and memo associations into the record being written.
+/// Carries earlier transaction and memo associations for the same block into the new record.
 ///
 /// A re-scan of a block does not necessarily report everything the first scan did, so whatever an
 /// earlier pass associated with the block is kept unless the new pass provides a better answer.
 fn merge_block_associations(existing: &MemoryWalletBlock, mut refreshed: MemoryWalletBlock) -> MemoryWalletBlock {
-    refreshed._transactions.extend(existing._transactions.iter().copied());
-    for (note_id, memo) in &existing._memos {
-        refreshed._memos.entry(*note_id).or_insert_with(|| memo.clone());
+    if existing.hash == refreshed.hash {
+        refreshed._transactions.extend(existing._transactions.iter().copied());
+        for (note_id, memo) in &existing._memos {
+            refreshed._memos.entry(*note_id).or_insert_with(|| memo.clone());
+        }
     }
     refreshed
 }
@@ -583,9 +585,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 .into_iter()
                 .for_each(|(_id, tx)| self.tx_table.put_tx_meta(tx, block.height()));
 
-            // Insert the block into the block map, keeping the associations an earlier scan
-            // recorded: re-scanning a block whose only wallet relevance is a spend may not report
-            // that transaction again, and the block must not forget it.
+            // Preserve associations an earlier pass recorded for the same block.
             let memory_block = match self.blocks.get(&block.height()) {
                 Some(existing) => merge_block_associations(existing, memory_block),
                 None => memory_block,
@@ -2099,6 +2099,10 @@ mod tests {
 
         assert!(merged._transactions.contains(&spend_only));
         assert_eq!(merged._memos.get(&known_note), Some(&memo));
+
+        let mut replacement = block(vec![], vec![]);
+        replacement.hash = zcash_primitives::block::BlockHash([2; 32]);
+        assert_eq!(merge_block_associations(&existing, replacement.clone()), replacement);
     }
 
     /// A snapshot written before requests were queued at discovery carries transactions whose

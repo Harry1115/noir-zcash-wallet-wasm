@@ -155,7 +155,7 @@ enum SourceSegment {
 }
 
 #[derive(Debug)]
-enum CdnError {
+pub(crate) enum CdnError {
     Http(String),
     Invalid(String),
     Unsupported(String),
@@ -728,7 +728,7 @@ fn validate_chunk(chunk: &CompactBlockChunk, chunk_ref: &ChunkRef, network: &str
     Ok(())
 }
 
-fn validate_sequence(blocks: &[CompactBlock], start: u64, end_exclusive: u64, expected_prev_hash: Option<BlockHash>) -> Result<(), CdnError> {
+pub(crate) fn validate_sequence(blocks: &[CompactBlock], start: u64, end_exclusive: u64, expected_prev_hash: Option<BlockHash>) -> Result<(), CdnError> {
     let expected_len = end_exclusive
         .checked_sub(start)
         .ok_or_else(|| CdnError::Invalid("descending block range".to_owned()))?;

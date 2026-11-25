@@ -145,6 +145,61 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     pub(crate) output_locks: BTreeMap<OutputRef, crate::output_locks::OutputLock>,
 }
 
+impl<P: consensus::Parameters> Clone for MemoryWalletDb<P> {
+    fn clone(&self) -> Self {
+        Self {
+            chain_state_revision: self.chain_state_revision.clone(),
+            params: self.params.clone(),
+            accounts: self.accounts.clone(),
+            blocks: self.blocks.clone(),
+            tx_table: self.tx_table.clone(),
+            received_notes: self.received_notes.clone(),
+            received_note_spends: self.received_note_spends.clone(),
+            nullifiers: self.nullifiers.clone(),
+            sent_notes: self.sent_notes.clone(),
+            tx_locator: self.tx_locator.clone(),
+            sapling_tree: clone_tree(&self.sapling_tree),
+            sapling_tree_shard_end_heights: self.sapling_tree_shard_end_heights.clone(),
+            #[cfg(feature = "orchard")]
+            orchard_tree: clone_tree(&self.orchard_tree),
+            #[cfg(feature = "orchard")]
+            orchard_tree_shard_end_heights: self.orchard_tree_shard_end_heights.clone(),
+            #[cfg(feature = "orchard")]
+            ironwood_tree: clone_tree(&self.ironwood_tree),
+            #[cfg(feature = "orchard")]
+            ironwood_tree_shard_end_heights: self.ironwood_tree_shard_end_heights.clone(),
+            transparent_received_outputs: self.transparent_received_outputs.clone(),
+            transparent_received_output_spends: self.transparent_received_output_spends.clone(),
+            transparent_spend_map: self.transparent_spend_map.clone(),
+            transaction_data_request_queue: self.transaction_data_request_queue.clone(),
+            scan_queue: self.scan_queue.clone(),
+            output_locks: self.output_locks.clone(),
+        }
+    }
+}
+
+fn clone_tree<H: incrementalmerkletree::Hashable + Clone + PartialEq, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
+) -> ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT> {
+    let source = tree.store();
+    let mut store = MemoryShardStore::empty();
+    store.put_cap(source.get_cap().unwrap()).unwrap();
+    for address in source.get_shard_roots().unwrap() {
+        if let Some(shard) = source.get_shard(address).unwrap() {
+            store.put_shard(shard).unwrap();
+        }
+    }
+    source
+        .for_each_checkpoint(usize::MAX, |height, checkpoint| {
+            store.add_checkpoint(*height, checkpoint.clone())
+        })
+        .unwrap();
+    for height in source.retained_checkpoints().unwrap() {
+        store.add_retained_checkpoint(height).unwrap();
+    }
+    ShardTree::new(store, tree.max_checkpoints())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpendabilityDiagnostics {
     incomplete_note_count: usize,
