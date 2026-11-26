@@ -89,3 +89,55 @@ node tests/browser-session/run.mjs
 Install the Chromium version required by the checked-in Playwright dependency
 before running the browser smoke test. Set `CHROME` to a compatible Chromium
 executable when using a system browser.
+
+## Building the native wallet SDK
+
+Run the command for the App's platform from the repository root. Each command
+includes wallet, PCZT, and voting support. The script uses the Rust toolchain in
+`rust-toolchain.toml` and installs the required Rust targets. Packages land in
+`target/wallet-sdk/<platform>/` or beneath `CARGO_TARGET_DIR` if set.
+
+| Platform | Command | Toolchain and artifact |
+| --- | --- | --- |
+| Windows | `py -3 scripts/build-wallet.py windows` | Python 3 and Visual Studio C++ Build Tools with Windows SDK. Produces the MSVC DLL, import library, and C header for the host architecture. |
+| macOS | `python3 scripts/build-wallet.py macos` | Python 3 and Xcode. Produces the Apple Silicon and Intel universal dylib and C header. Defaults to macOS 11.0. |
+| Linux | `python3 scripts/build-wallet.py linux` | Python 3, C compiler, and system linker. Produces the GNU shared library and C header for the host architecture. Build on the oldest glibc baseline the App supports. |
+| iOS | `python3 scripts/build-wallet.py ios` | Python 3 and Xcode. Produces `ZcashWallet.xcframework` for ARM64 devices and ARM64 and Intel simulators. Defaults to iOS 15.0. |
+| Android | `python3 scripts/build-wallet.py android` | Python 3, JDK 17, and `ANDROID_NDK_HOME` pointing to NDK r28 or later. Produces an AAR for `arm64-v8a` and `x86_64`. The default minimum API is 24. |
+
+For the browser plugin, use the Docker build above to produce the release
+`pkg/`. `make build-voting-wasm` is the corresponding local WASM build command.
+For release builds, use the checked-in protobuf bindings by leaving `PROTOC`
+unset and `protoc` off the build PATH.
+
+### Native App integration
+
+- On desktop, load or link the library and use `zcash_wallet.h`. On iOS,
+  link `ZcashWallet.xcframework` and import the `ZcashWallet` module.
+- On Android, add `implementation(files("libs/zcash-wallet.aar"))` and call
+  `org.noirwallet.zcash.WalletSdk.call(handle, jsonBytes, checkpoint)`.
+- The C and Android entry points use the same UTF-8 JSON requests and return
+  `{"result":…}` or `{"error":{"code":"…","message":"…"}}`. A result can be
+  JSON null. The request fields are defined by [Call](src/native.rs) and
+  [WalletCall](src/native/wallet.rs). Byte arrays are JSON arrays of integers
+  from 0 through 255. Amounts use integer zatoshi.
+- Call `wallet_open` with handle 0, then retain the returned handle. Run its
+  calls, including `wallet_close`, on the same background thread. Free each C
+  response with `zcash_wallet_buffer_free`. Pass the endpoint URL as
+  `https://…` for gRPC or `grpc-web+https://…` for gRPC-Web.
+- Store the result of `db_to_bytes` in App storage and pass it as `db_bytes`
+  when reopening. Supply the same runtime confirmation and endpoint settings
+  when restoring. For large wallet snapshots, use `db_to_bytes_chunked` and
+  write each callback's revision-0 bytes in order. Commit the completed snapshot
+  after the call succeeds. For voting, open the account's session with its last
+  checkpoint and supply a synchronous checkpoint callback to each operation
+  that changes voting state. Acknowledge a checkpoint after durable storage.
+  Track revisions within each open voting session. Keep spending credentials
+  and backups in App-managed protected storage.
+
+```json
+{"method":"wallet_open","network":"main","lightwalletd_url":"https://example.invalid:9067"}
+```
+
+For the resulting handle, a balance query uses
+`{"method":"wallet","call":{"method":"get_wallet_summary"}}`.

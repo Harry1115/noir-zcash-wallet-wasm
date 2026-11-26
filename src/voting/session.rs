@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 use super::{config, persistence::Persistence, types::*};
 use crate::bindgen::wallet::{AccountId, MemoryWallet};
+use crate::rpc::Client;
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,7 +11,6 @@ use std::{
     future::Future,
     rc::Rc,
 };
-use tonic_web_wasm_client::Client;
 use zcash_client_backend::data_api::{Account as _, WalletRead};
 use zcash_protocol::consensus::Parameters;
 use zcash_voting::{
@@ -25,8 +25,8 @@ pub(crate) struct VotingSessionInner {
     pub(crate) wallet_id: String,
     pub(crate) network: super::network::VotingNetwork,
     pub(crate) db: VotingDb,
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) transport: super::transport::BrowserFetchTransport,
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
+    pub(crate) transport: super::PlatformTransport,
     pub(crate) persistence: Persistence,
     pub(crate) trusted_rounds: RefCell<BTreeMap<String, TrustedRound>>,
     pub(crate) selected_round_id: RefCell<Option<String>>,
@@ -234,7 +234,7 @@ impl VotingSessionInner {
             }
         }
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
     pub(crate) async fn submit_delegation(
         &self,
         id: &str,
@@ -254,7 +254,7 @@ impl VotingSessionInner {
         .await
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
     async fn build_delegation(
         &self,
         round: TrustedRound,
@@ -306,9 +306,9 @@ impl VotingSessionInner {
         if phase != DelegationPhase::Proved {
             let job = self.db.delegation_proof_job(id, bundle, notes, keys).map_err(conflict)?;
             self.ensure_trusted_round(id).await?;
-            #[cfg(feature = "wasm-parallel")]
+            #[cfg(any(feature = "wasm-parallel", feature = "native-sdk"))]
             let executor = super::proof_executor::RayonProofExecutor;
-            #[cfg(not(feature = "wasm-parallel"))]
+            #[cfg(not(any(feature = "wasm-parallel", feature = "native-sdk")))]
             let executor = zcash_voting::proof_executor::SequentialProofExecutor;
             let result = executor
                 .prove(job, |job| job(&zcash_voting::types::NoopProgressReporter))
@@ -753,7 +753,7 @@ impl VotingSessionInner {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
     pub(crate) async fn submit_ballot(&self, id: &str, decisions: Option<Vec<BallotDecision>>) -> Result<VotingActionResult, VotingApiError> {
         self.submit_ballot_with(
             id,
@@ -790,7 +790,7 @@ impl VotingSessionInner {
         persist(prepared)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
     async fn build_vote_submission(
         &self,
         round: TrustedRound,
@@ -798,9 +798,12 @@ impl VotingSessionInner {
         drafts: Vec<zcash_voting::vote::DraftVote>,
     ) -> Result<zcash_voting::vote_submission::CanonicalVoteSubmission, VotingApiError> {
         use zcash_voting::proof_executor::ProofExecutor;
-        let api =
-            zcash_voting::tree_sync::AsyncHttpTreeSyncApi::new(round.tree_url.clone(), round.summary.round_id.clone(), std::sync::Arc::new(self.transport))
-                .map_err(conflict)?;
+        let api = zcash_voting::tree_sync::AsyncHttpTreeSyncApi::new(
+            round.tree_url.clone(),
+            round.summary.round_id.clone(),
+            std::sync::Arc::new(self.transport.clone()),
+        )
+        .map_err(conflict)?;
         let sync = || async {
             self.vote_tree_sync
                 .sync_with_async_api(&self.db, &round.summary.round_id, &api)
@@ -819,9 +822,9 @@ impl VotingSessionInner {
                 .ok_or_else(|| conflict(()))?;
             Ok::<_, VotingApiError>((witness, hotkey))
         };
-        #[cfg(feature = "wasm-parallel")]
+        #[cfg(any(feature = "wasm-parallel", feature = "native-sdk"))]
         let executor = super::proof_executor::RayonProofExecutor;
-        #[cfg(not(feature = "wasm-parallel"))]
+        #[cfg(not(any(feature = "wasm-parallel", feature = "native-sdk")))]
         let executor = zcash_voting::proof_executor::SequentialProofExecutor;
         if drafts.len() == 1 {
             return self
@@ -957,8 +960,8 @@ impl VotingSessionInner {
             network,
             db,
             persistence,
-            #[cfg(target_arch = "wasm32")]
-            transport: super::transport::BrowserFetchTransport,
+            #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
+            transport: super::PlatformTransport,
             trusted_rounds: RefCell::new(BTreeMap::new()),
             selected_round_id: RefCell::new(None),
             mutation_active: Rc::new(Cell::new(false)),
@@ -1060,7 +1063,7 @@ impl VotingSessionInner {
     }
     /// Call under the mutation guard before every future network/proof action.
     /// Restored caller data never establishes authentication on its own.
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
     pub(crate) async fn ensure_trusted_round(&self, id: &str) -> Result<TrustedRound, VotingApiError> {
         self.ensure_trusted_round_with(id, config::discover_rounds(&self.transport, self.network), now_secs)
             .await
@@ -1276,7 +1279,7 @@ impl VotingSessionInner {
         Ok(prepared)
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
     pub(crate) async fn prepare_round(&self, id: &str) -> Result<PreparedVotingRound, VotingApiError> {
         use prost::Message;
         use zcash_voting::proof_executor::ProofExecutor;
@@ -1301,7 +1304,7 @@ impl VotingSessionInner {
                 let mut client = zcash_voting::pir::OrderedSnapshotPir::connect(
                     round.pir_layout,
                     round.pir_urls.clone(),
-                    std::sync::Arc::new(self.transport),
+                    std::sync::Arc::new(self.transport.clone()),
                     round.network.network(),
                     &round.params.nullifier_imt_root,
                     round.params.snapshot_height,
@@ -1333,9 +1336,9 @@ impl VotingSessionInner {
                 .await?;
                 self.cached_round_at(&round.summary.round_id, now_secs()?)?;
                 // Executors receive owned Rust data only. Reads precede execution; writes follow it.
-                #[cfg(feature = "wasm-parallel")]
+                #[cfg(any(feature = "wasm-parallel", feature = "native-sdk"))]
                 let executor = super::proof_executor::RayonProofExecutor;
-                #[cfg(not(feature = "wasm-parallel"))]
+                #[cfg(not(any(feature = "wasm-parallel", feature = "native-sdk")))]
                 let executor = zcash_voting::proof_executor::SequentialProofExecutor;
                 let input = executor
                     .prove(input, |input| {
@@ -2449,7 +2452,7 @@ mod tests {
             .unwrap()
             .id();
         (
-            crate::Wallet::new(db, Client::new("https://example.invalid".into()), network).unwrap(),
+            crate::Wallet::new(db, crate::rpc::connect("grpc-web+https://example.invalid".into()).unwrap(), network).unwrap(),
             id,
             encoding.unwrap(),
         )

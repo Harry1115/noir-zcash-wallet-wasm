@@ -1,18 +1,18 @@
 //! PIR adapts the generic Fetch boundary without changing its ownership rules.
-use super::transport::BrowserFetchTransport;
+use super::PlatformTransport;
 use zcash_voting::platform::{HttpTransport, OwnedHttpRequest};
 
-impl zcash_voting::pir::Transport for BrowserFetchTransport {
+impl zcash_voting::pir::Transport for PlatformTransport {
     fn get<'a>(&'a self, url: &'a str) -> zcash_voting::pir::TransportFuture<'a> {
-        pir_request("GET", url, Vec::new())
+        pir_request(self, "GET", url, Vec::new())
     }
     fn post<'a>(&'a self, url: &'a str, body: Vec<u8>) -> zcash_voting::pir::TransportFuture<'a> {
-        pir_request("POST", url, body)
+        pir_request(self, "POST", url, body)
     }
 }
 
-fn pir_request(method: &str, url: &str, body: Vec<u8>) -> zcash_voting::pir::TransportFuture<'static> {
-    let response = BrowserFetchTransport.execute(OwnedHttpRequest {
+fn pir_request(transport: &PlatformTransport, method: &str, url: &str, body: Vec<u8>) -> zcash_voting::pir::TransportFuture<'static> {
+    let response = transport.execute(OwnedHttpRequest {
         method: method.into(),
         url: url.into(),
         headers: if method == "POST" {
@@ -42,7 +42,7 @@ fn pir_request(method: &str, url: &str, body: Vec<u8>) -> zcash_voting::pir::Tra
 }
 
 /// Deterministic browser fixture: returns only success/rejection, never protocol artifacts.
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = votingTestPir)]
 pub async fn voting_test_pir(url: String, query: bool) -> Result<bool, wasm_bindgen::JsValue> {
     let layout = zcash_voting::wire::PirLayout {
@@ -54,7 +54,7 @@ pub async fn voting_test_pir(url: String, query: bool) -> Result<bool, wasm_bind
     let client = zcash_voting::pir::connect_pir_for_snapshot(
         layout,
         &url,
-        std::sync::Arc::new(BrowserFetchTransport),
+        std::sync::Arc::new(PlatformTransport::default()),
         zcash_voting::Network::Testnet,
         &[0; 32],
         100,
@@ -68,7 +68,7 @@ pub async fn voting_test_pir(url: String, query: bool) -> Result<bool, wasm_bind
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = votingTestPirFallback)]
 pub async fn voting_test_pir_fallback(urls: Vec<String>, handshake_only: bool) -> Result<bool, wasm_bindgen::JsValue> {
     let mismatch = |_| super::types::VotingApiError::new(super::types::VotingErrorCode::PirSnapshotMismatch);
@@ -80,7 +80,7 @@ pub async fn voting_test_pir_fallback(urls: Vec<String>, handshake_only: bool) -
             poly_len: 2048,
         },
         urls,
-        std::sync::Arc::new(BrowserFetchTransport),
+        std::sync::Arc::new(PlatformTransport::default()),
         zcash_voting::Network::Testnet,
         &[0; 32],
         100,
@@ -93,7 +93,7 @@ pub async fn voting_test_pir_fallback(urls: Vec<String>, handshake_only: bool) -
     Ok(true)
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = votingTestProofExecutor)]
 pub async fn voting_test_proof_executor() -> Result<bool, wasm_bindgen::JsValue> {
     use zcash_voting::proof_executor::{ProofExecutor, SequentialProofExecutor};

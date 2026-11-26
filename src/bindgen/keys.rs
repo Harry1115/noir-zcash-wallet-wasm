@@ -3,6 +3,7 @@
 // Modified by NoirWallet; see THIRD_PARTY_NOTICES.md for licensing.
 
 use std::str::FromStr;
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use wasm_bindgen::prelude::*;
 
 mod fund_core;
@@ -12,32 +13,42 @@ use crate::error::Error;
 use secrecy::Zeroize;
 use zip32::AccountId;
 
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub struct SeedFingerprint {
     inner: zip32::fingerprint::SeedFingerprint,
 }
-#[wasm_bindgen]
-impl SeedFingerprint {
-    #[wasm_bindgen(constructor)]
-    pub fn new(mut seed: Box<[u8]>) -> Result<SeedFingerprint, Error> {
-        let result = zip32::fingerprint::SeedFingerprint::from_seed(&seed)
-            .ok_or(Error::SeedFingerprint)
-            .map(|inner| Self { inner });
-        seed.zeroize();
-        result
-    }
+// Keep wasm-bindgen parameter and method metadata visible to the outer macro.
+macro_rules! impl_seed_fingerprint {
+    ($($binding:ident)?) => {
+        $(#[$binding])?
+        impl SeedFingerprint {
+            $(#[$binding(constructor)])?
+            pub fn new(mut seed: Box<[u8]>) -> Result<SeedFingerprint, Error> {
+                let result = zip32::fingerprint::SeedFingerprint::from_seed(&seed)
+                    .ok_or(Error::SeedFingerprint)
+                    .map(|inner| Self { inner });
+                seed.zeroize();
+                result
+            }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.inner.to_bytes().to_vec()
-    }
+            pub fn to_bytes(&self) -> Vec<u8> {
+                self.inner.to_bytes().to_vec()
+            }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<SeedFingerprint, Error> {
-        let bytes: [u8; 32] = bytes.try_into().map_err(|_| Error::SeedFingerprint)?;
-        Ok(Self {
-            inner: zip32::fingerprint::SeedFingerprint::from_bytes(bytes),
-        })
-    }
+            pub fn from_bytes(bytes: &[u8]) -> Result<SeedFingerprint, Error> {
+                let bytes: [u8; 32] = bytes.try_into().map_err(|_| Error::SeedFingerprint)?;
+                Ok(Self {
+                    inner: zip32::fingerprint::SeedFingerprint::from_bytes(bytes),
+                })
+            }
+        }
+    };
 }
+
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+impl_seed_fingerprint!(wasm_bindgen);
+#[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+impl_seed_fingerprint!();
 
 impl From<SeedFingerprint> for zip32::fingerprint::SeedFingerprint {
     fn from(value: SeedFingerprint) -> Self {
@@ -51,7 +62,7 @@ impl From<zip32::fingerprint::SeedFingerprint> for SeedFingerprint {
     }
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub struct ProofGenerationKey {
     inner: sapling::ProofGenerationKey,
 }
@@ -68,7 +79,7 @@ impl From<sapling::ProofGenerationKey> for ProofGenerationKey {
     }
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub struct UnifiedSpendingKey {
     inner: zcash_keys::keys::UnifiedSpendingKey,
     #[cfg(feature = "voting")]
@@ -99,7 +110,7 @@ mod voting_tests {
 /// This is a wrapper around the `zcash_keys::keys::ViewingKey` type.
 /// UFVKs should be generated from a spending key by calling `to_unified_full_viewing_key`
 /// They can also be encoded and decoded to a canonical string representation
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub struct UnifiedFullViewingKey {
     inner: zcash_keys::keys::UnifiedFullViewingKey,
 }

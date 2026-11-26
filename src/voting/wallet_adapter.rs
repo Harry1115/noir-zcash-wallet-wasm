@@ -1,8 +1,8 @@
 //! Private boundary between the shared wallet and owned voting inputs.
 #![allow(dead_code)]
 
+use crate::rpc::Client;
 use prost::Message;
-use tonic_web_wasm_client::Client;
 use zcash_client_backend::data_api::{Account as _, WalletRead};
 use zcash_client_backend::proto::service::TreeState;
 use zcash_client_memory::{MemoryWalletDb, voting::VotingSnapshotNote};
@@ -211,7 +211,10 @@ mod tests {
             .import_account_ufvk("fixture", &ufvk, &birthday, AccountPurpose::Spending { derivation: Some(derivation) }, None)
             .unwrap()
             .id();
-        (crate::Wallet::new(db, Client::new("https://example.invalid".into()), network).unwrap(), id)
+        (
+            crate::Wallet::new(db, crate::rpc::connect("grpc-web+https://example.invalid".into()).unwrap(), network).unwrap(),
+            id,
+        )
     }
 
     #[tokio::test]
@@ -290,7 +293,7 @@ mod tests {
     async fn eligibility_rejects_network_account_and_unscanned_wallet_without_mutation() {
         let network = crate::Network::TestNetwork;
         let db = MemoryWalletDb::new(network, 100);
-        let wallet = crate::Wallet::new(db, Client::new("https://example.invalid".into()), network).unwrap();
+        let wallet = crate::Wallet::new(db, crate::rpc::connect("grpc-web+https://example.invalid".into()).unwrap(), network).unwrap();
         assert!(matches!(
             gather_eligibility_inputs(&wallet, 1.into(), Network::Mainnet, 1).await,
             Err(WalletInputError::NetworkMismatch)

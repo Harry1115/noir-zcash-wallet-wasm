@@ -4,12 +4,14 @@
 
 use crate::Network;
 use crate::bindgen::UnifiedSpendingKey;
+use crate::bindgen::value::BindingValue;
 use crate::error::Error;
 use pczt::roles::signer::Signer;
 use pczt::roles::verifier::Verifier;
 use std::convert::Infallible;
 use std::str::FromStr;
 use transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use wasm_bindgen::prelude::wasm_bindgen;
 use zcash_protocol::consensus::{NetworkConstants, Parameters};
 
@@ -309,13 +311,8 @@ fn encode_compact_size(size: usize) -> Vec<u8> {
 /// const result = await sign_message_with_transparent("main", usk, "Hello Zcash!", undefined);
 /// // Return the signature to the requesting flow; avoid logging account identifiers.
 /// ```
-#[wasm_bindgen]
-pub fn sign_message_with_transparent(
-    network: &str,
-    usk: UnifiedSpendingKey,
-    message: &str,
-    address_index: Option<u32>,
-) -> Result<wasm_bindgen::JsValue, Error> {
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
+pub fn sign_message_with_transparent(network: &str, usk: UnifiedSpendingKey, message: &str, address_index: Option<u32>) -> Result<BindingValue, Error> {
     use bitcoin_hashes::{Hash, sha256d};
     use secp256k1::{Message as Secp256k1Message, Secp256k1};
     use serde::{Deserialize, Serialize};
@@ -401,7 +398,7 @@ pub fn sign_message_with_transparent(
         address: address_str,
     };
 
-    Ok(serde_wasm_bindgen::to_value(&result)?)
+    Ok(crate::bindgen::value::to_value(&result)?)
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ use crate::Error;
 use bip0039::{Count, English, Mnemonic};
 use secrecy::Zeroize;
 use serde::{Deserialize, Serialize};
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use wasm_bindgen::prelude::*;
 
 /// Addresses for all Zcash pools.
@@ -41,7 +42,7 @@ pub struct UnifiedAddresses {
 /// const mnemonic = generate_mnemonic(24);
 /// // Show the phrase only in the wallet's protected backup flow; never log it.
 /// ```
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub fn generate_mnemonic(word_count: u32) -> Result<String, Error> {
     let count = match word_count {
         24 => Count::Words24,
@@ -72,7 +73,7 @@ pub fn generate_mnemonic(word_count: u32) -> Result<String, Error> {
 ///     console.error("Invalid mnemonic:", e);
 /// }
 /// ```
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub fn validate_mnemonic(phrase: &str) -> Result<(), Error> {
     Mnemonic::<English>::validate(phrase).map_err(|_| Error::InvalidSeedPhrase)
 }
@@ -94,7 +95,7 @@ pub fn validate_mnemonic(phrase: &str) -> Result<(), Error> {
 /// const seed = mnemonic_to_seed("abandon abandon abandon ... art", "");
 /// // Use the seed for local key derivation; never log or persist it as plaintext.
 /// ```
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub fn mnemonic_to_seed(phrase: &str, passphrase: &str) -> Result<Vec<u8>, Error> {
     let mnemonic: Mnemonic<English> = Mnemonic::from_phrase(phrase).map_err(|_| Error::InvalidSeedPhrase)?;
 

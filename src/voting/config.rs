@@ -574,7 +574,7 @@ pub(crate) mod tests {
             .import_account_ufvk("fixture", &ufvk, &birthday, AccountPurpose::Spending { derivation: Some(derivation) }, None)
             .unwrap()
             .id();
-        let wallet = crate::Wallet::new(db, Client::new("https://example.invalid".into()), network).unwrap();
+        let wallet = crate::Wallet::new(db, crate::rpc::connect("grpc-web+https://example.invalid".into()).unwrap(), network).unwrap();
         let (_, rounds) = discover(vec![active()], 1500).await;
         let before = wallet.db_to_bytes().await.unwrap();
         assert_eq!(
@@ -620,7 +620,7 @@ pub(crate) mod tests {
             )
             .unwrap()
             .id();
-        let wallet = crate::Wallet::new(db, Client::new("https://example.invalid".into()), network).unwrap();
+        let wallet = crate::Wallet::new(db, crate::rpc::connect("grpc-web+https://example.invalid".into()).unwrap(), network).unwrap();
         let mut entry = active();
         entry.as_object_mut().unwrap().remove("network");
         let (_, rounds) = discover_for(VotingNetwork::Mainnet, vec![entry], 1500).await;
@@ -636,17 +636,17 @@ use super::network::VotingNetwork;
 use super::types::*;
 use super::wallet_adapter::{WalletInputError, gather_eligibility_inputs};
 use crate::bindgen::wallet::{AccountId, MemoryWallet};
+use crate::rpc::Client;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use tonic_web_wasm_client::Client;
 use zcash_voting::config::{PinnedConfigSource, ResolveVotingConfigOptions, ResolvedVotingConfig, resolve_dynamic_voting_config, resolve_static_voting_config};
 use zcash_voting::transport::{HttpTransport, OwnedHttpRequest, RequestKind};
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
 pub(crate) async fn discover_rounds(
-    transport: &super::transport::BrowserFetchTransport,
+    transport: &impl HttpTransport,
     network: VotingNetwork,
 ) -> Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError> {
     discover_with_clock(transport, network, network.static_source(), || {

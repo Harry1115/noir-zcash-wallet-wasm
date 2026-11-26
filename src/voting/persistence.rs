@@ -6,6 +6,11 @@ use std::{cell::Cell, future::Future};
 use wasm_bindgen::JsValue;
 use zcash_voting::transport::TransportError;
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) type Checkpoint = js_sys::Function;
+#[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+pub(crate) type Checkpoint = Box<dyn Fn(&[u8], u64) -> bool>;
+
 #[derive(Default)]
 pub(crate) struct Revision(Cell<u64>);
 impl Revision {
@@ -53,8 +58,8 @@ where
 pub(crate) struct Persistence {
     pub(crate) revision: Revision,
     pending: Cell<bool>,
-    #[cfg(target_arch = "wasm32")]
-    callback: js_sys::Function,
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
+    callback: Checkpoint,
 }
 
 impl Persistence {
@@ -74,8 +79,8 @@ impl Persistence {
         Ok(())
     }
 
-    #[cfg(target_arch = "wasm32")]
-    pub(crate) fn new(callback: js_sys::Function) -> Self {
+    #[cfg(any(target_arch = "wasm32", feature = "native-sdk"))]
+    pub(crate) fn new(callback: Checkpoint) -> Self {
         Self {
             revision: Revision::default(),
             pending: Cell::new(false),
@@ -102,6 +107,19 @@ impl Persistence {
             )
             .await
     }
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    pub(crate) async fn checkpoint(&self, db: &zcash_voting::storage::VotingDb) -> Result<(), VotingApiError> {
+        self.revision
+            .checkpoint(
+                || db.serialize_bytes().map_err(|_| VotingApiError::new(VotingErrorCode::PersistenceFailed)),
+                |bytes, revision| async move {
+                    (self.callback)(&bytes, revision)
+                        .then_some(())
+                        .ok_or_else(|| VotingApiError::new(VotingErrorCode::PersistenceFailed))
+                },
+            )
+            .await
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -110,6 +128,8 @@ impl Default for Persistence {
         Self {
             revision: Revision::default(),
             pending: Cell::new(false),
+            #[cfg(feature = "native-sdk")]
+            callback: Box::new(|_, _| true),
         }
     }
 }

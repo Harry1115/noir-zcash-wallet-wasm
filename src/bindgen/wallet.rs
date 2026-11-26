@@ -2,8 +2,11 @@
 // Copyright 2024 ChainSafe Systems
 // Modified by NoirWallet; see THIRD_PARTY_NOTICES.md for licensing.
 
+use crate::bindgen::value::BindingValue;
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use std::cell::RefCell;
 use std::num::NonZeroU32;
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use std::rc::Rc;
 use std::str::FromStr;
 use std::time::Duration;
@@ -14,9 +17,10 @@ use crate::compact_block_source::CompactBlockCdnConfig;
 use crate::wallet::{DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, TransferFundingSource};
 use crate::{Error, Network, PRUNING_DEPTH, Wallet};
 
+use crate::rpc::Client;
 use nonempty::NonEmpty;
 use serde::{Deserialize, Serialize};
-use tonic_web_wasm_client::Client;
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use wasm_bindgen::prelude::*;
 
 mod fund_core;
@@ -24,12 +28,11 @@ mod fund_core;
 use fund_core::*;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
+use zcash_client_backend::data_api::{InputSource, WalletRead, WalletWrite};
 use zcash_client_backend::fees::StandardFeeRule;
 use zcash_client_backend::proto::service::ChainSpec;
-use zcash_client_backend::{
-    data_api::{InputSource, WalletRead, WalletWrite},
-    proto::service::compact_tx_streamer_client::CompactTxStreamerClient,
-};
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+use zcash_client_backend::proto::service::compact_tx_streamer_client::CompactTxStreamerClient;
 use zcash_client_memory::MemoryWalletDb;
 use zcash_primitives::transaction::TxId;
 
@@ -83,6 +86,7 @@ impl TryFrom<ConfirmationsPolicyOptions> for ConfirmationsPolicy {
     }
 }
 
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 #[wasm_bindgen(typescript_custom_section)]
 const CONFIRMATIONS_POLICY_TYPES: &str = r#"
 /**
@@ -117,6 +121,7 @@ export interface ZeroIndexerOptions {
 }
 "#;
 
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 #[wasm_bindgen(typescript_custom_section)]
 const TRANSFER_TYPES: &str = r#"
 export type TransferOverallStatus = "success" | "partial" | "unknown" | "failed";
@@ -149,24 +154,25 @@ export interface TransferEstimate {
 }
 "#;
 
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 #[derive(Clone)]
 pub struct WebWallet {
-    inner: MemoryWallet<tonic_web_wasm_client::Client>,
+    inner: MemoryWallet<Client>,
 }
 
 impl WebWallet {
-    fn parse_zero_indexer_options(value: JsValue) -> Result<(Vec<Client>, Duration), Error> {
-        if value.is_null_or_undefined() {
+    fn parse_zero_indexer_options(value: BindingValue) -> Result<(Vec<Client>, Duration), Error> {
+        if crate::bindgen::value::is_absent(&value) {
             return Ok((vec![], DEFAULT_ZERO_INDEXER_SEND_TIMEOUT));
         }
         // serde-wasm-bindgen does not reject unknown object keys on its own.
+        #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
         for key in js_sys::Reflect::own_keys(&value).map_err(Error::Js)? {
             if !matches!(key.as_string().as_deref(), Some("urls" | "sendTimeoutMs")) {
                 return Err(Error::Generic("Zero-indexer options contain an unsupported key".into()));
             }
         }
-        let options: ZeroIndexerOptions = serde_wasm_bindgen::from_value(value)?;
+        let options: ZeroIndexerOptions = crate::bindgen::value::from_value(value)?;
         let mut urls = Vec::with_capacity(options.urls.len());
         for url in options.urls {
             let url = url.trim();
@@ -181,21 +187,36 @@ impl WebWallet {
             .send_timeout_ms
             .map(|value| Duration::from_millis(u64::from(value.get())))
             .unwrap_or(DEFAULT_ZERO_INDEXER_SEND_TIMEOUT);
-        Ok((urls.into_iter().map(Client::new).collect(), timeout))
+        Ok((urls.into_iter().map(crate::rpc::connect).collect::<Result<_, _>>()?, timeout))
     }
 
     #[cfg(feature = "voting")]
     #[allow(dead_code)]
-    pub(crate) fn shared_inner(&self) -> MemoryWallet<tonic_web_wasm_client::Client> {
+    pub(crate) fn shared_inner(&self) -> MemoryWallet<Client> {
         self.inner.clone()
     }
 
-    pub fn client(&self) -> CompactTxStreamerClient<tonic_web_wasm_client::Client> {
+    #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+    pub fn client(&self) -> CompactTxStreamerClient<Client> {
         self.inner.client.clone()
     }
 
-    pub fn inner_mut(&mut self) -> &mut MemoryWallet<tonic_web_wasm_client::Client> {
+    #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+    pub fn inner_mut(&mut self) -> &mut MemoryWallet<Client> {
         &mut self.inner
+    }
+
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    pub(crate) async fn write_snapshot(&self, mut write: impl FnMut(&[u8]) -> bool) -> Result<bool, Error> {
+        let mut success = true;
+        self.inner
+            .db_to_bytes_chunked(|chunk| {
+                if success {
+                    success = write(chunk);
+                }
+            })
+            .await?;
+        Ok(success)
     }
 
     async fn ensure_spendability_consistent(&self, account_id: AccountId) -> Result<(), Error> {
@@ -219,922 +240,934 @@ impl WebWallet {
     }
 }
 
-#[wasm_bindgen]
-impl WebWallet {
-    /// The policy is runtime configuration. Supply it again when restoring db_bytes.
-    /// Omitting it or passing null uses ConfirmationsPolicy::default().
-    #[wasm_bindgen(constructor)]
-    pub fn new(
-        network: &str,
-        lightwalletd_url: &str,
-        #[wasm_bindgen(unchecked_optional_param_type = "Uint8Array | null")] db_bytes: Option<Box<[u8]>>,
-        #[wasm_bindgen(unchecked_optional_param_type = "ConfirmationsPolicy | null")] confirmations_policy: JsValue,
-        #[wasm_bindgen(unchecked_optional_param_type = "CompactBlockCdnOptions | null")] compact_block_cdn: JsValue,
-        #[wasm_bindgen(unchecked_optional_param_type = "ZeroIndexerOptions | null")] zero_indexer_options: JsValue,
-    ) -> Result<WebWallet, Error> {
-        let network = Network::from_str(network)?;
-        let confirmations_policy = if confirmations_policy.is_null_or_undefined() {
-            ConfirmationsPolicy::default()
-        } else {
-            // serde-wasm-bindgen's struct deserializer does not visit unknown keys.
-            for key in js_sys::Reflect::own_keys(&confirmations_policy).map_err(Error::Js)? {
-                if !matches!(key.as_string().as_deref(), Some("trusted" | "untrusted")) {
-                    return Err(Error::Generic("Confirmations policy only accepts trusted and untrusted".into()));
-                }
+// Keep wasm-bindgen parameter and method metadata visible to the outer macro.
+macro_rules! impl_web_wallet {
+    ($($binding:ident)?) => {
+        $(#[$binding])?
+        impl WebWallet {
+            /// The policy is runtime configuration. Supply it again when restoring db_bytes.
+            /// Omitting it or passing null uses ConfirmationsPolicy::default().
+            $(#[$binding(constructor)])?
+            pub fn new(
+                network: &str,
+                lightwalletd_url: &str,
+                $(#[$binding(unchecked_optional_param_type = "Uint8Array | null")])? db_bytes: Option<Box<[u8]>>,
+                $(#[$binding(unchecked_optional_param_type = "ConfirmationsPolicy | null")])? confirmations_policy: BindingValue,
+                $(#[$binding(unchecked_optional_param_type = "CompactBlockCdnOptions | null")])? compact_block_cdn: BindingValue,
+                $(#[$binding(unchecked_optional_param_type = "ZeroIndexerOptions | null")])? zero_indexer_options: BindingValue,
+            ) -> Result<WebWallet, Error> {
+                let network = Network::from_str(network)?;
+                let confirmations_policy = if crate::bindgen::value::is_absent(&confirmations_policy) {
+                    ConfirmationsPolicy::default()
+                } else {
+                    // serde-wasm-bindgen's struct deserializer does not visit unknown keys.
+                    #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+                    for key in js_sys::Reflect::own_keys(&confirmations_policy).map_err(Error::Js)? {
+                        if !matches!(key.as_string().as_deref(), Some("trusted" | "untrusted")) {
+                            return Err(Error::Generic("Confirmations policy only accepts trusted and untrusted".into()));
+                        }
+                    }
+                    let options: ConfirmationsPolicyOptions = crate::bindgen::value::from_value(confirmations_policy)?;
+                    options.try_into()?
+                };
+                let client = crate::rpc::connect(lightwalletd_url.to_string())?;
+                let compact_block_cdn = if crate::bindgen::value::is_absent(&compact_block_cdn) {
+                    None
+                } else {
+                    Some(crate::bindgen::value::from_value::<CompactBlockCdnOptions>(compact_block_cdn)?.try_into()?)
+                };
+                let (zero_indexer_clients, zero_indexer_send_timeout) = Self::parse_zero_indexer_options(zero_indexer_options)?;
+
+                let db = match db_bytes {
+                    Some(bytes) => {
+                        tracing::info!("Serialized db was provided to constructor. Attempting to deserialize");
+                        MemoryWalletDb::decode_new(bytes.as_ref(), network, PRUNING_DEPTH)?
+                    }
+                    None => MemoryWalletDb::new(network, PRUNING_DEPTH),
+                };
+
+                Ok(Self {
+                    inner: Wallet::new_with_runtime_config(
+                        db,
+                        client,
+                        zero_indexer_clients,
+                        network,
+                        confirmations_policy,
+                        compact_block_cdn,
+                        zero_indexer_send_timeout,
+                    )?,
+                })
             }
-            let options: ConfirmationsPolicyOptions = serde_wasm_bindgen::from_value(confirmations_policy)?;
-            options.try_into()?
-        };
-        let client = Client::new(lightwalletd_url.to_string());
-        let compact_block_cdn = if compact_block_cdn.is_null_or_undefined() {
-            None
-        } else {
-            Some(serde_wasm_bindgen::from_value::<CompactBlockCdnOptions>(compact_block_cdn)?.try_into()?)
-        };
-        let (zero_indexer_clients, zero_indexer_send_timeout) = Self::parse_zero_indexer_options(zero_indexer_options)?;
 
-        let db = match db_bytes {
-            Some(bytes) => {
-                tracing::info!("Serialized db was provided to constructor. Attempting to deserialize");
-                MemoryWalletDb::decode_new(bytes.as_ref(), network, PRUNING_DEPTH)?
+            pub fn set_zero_indexer_options(&mut self, $(#[$binding(unchecked_param_type = "ZeroIndexerOptions | null")])? options: BindingValue) -> Result<(), Error> {
+                let (clients, timeout) = Self::parse_zero_indexer_options(options)?;
+                self.inner.set_zero_indexer_options(clients, timeout);
+                Ok(())
             }
-            None => MemoryWalletDb::new(network, PRUNING_DEPTH),
-        };
 
-        Ok(Self {
-            inner: Wallet::new_with_runtime_config(
-                db,
-                client,
-                zero_indexer_clients,
-                network,
-                confirmations_policy,
-                compact_block_cdn,
-                zero_indexer_send_timeout,
-            )?,
-        })
-    }
-
-    pub fn set_zero_indexer_options(&mut self, #[wasm_bindgen(unchecked_param_type = "ZeroIndexerOptions | null")] options: JsValue) -> Result<(), Error> {
-        let (clients, timeout) = Self::parse_zero_indexer_options(options)?;
-        self.inner.set_zero_indexer_options(clients, timeout);
-        Ok(())
-    }
-
-    pub async fn create_account(
-        &self,
-        account_name: &str,
-        seed_phrase: &str,
-        account_hd_index: u32,
-        birthday_height: Option<u32>,
-        passphrase: Option<String>,
-    ) -> Result<u32, Error> {
-        tracing::info!("Create account called");
-        self.inner
-            .create_account(
-                account_name,
-                seed_phrase,
-                passphrase.as_deref().unwrap_or(""),
-                account_hd_index,
-                birthday_height,
-                None,
-            )
-            .await
-            .map(|id| *id)
-    }
-
-    pub async fn sync(&self) -> Result<(), Error> {
-        // Record start time
-        let start_time = js_sys::Date::now();
-
-        self.inner.sync().await?;
-
-        // Calculate elapsed time in seconds
-        let end_time = js_sys::Date::now();
-        let elapsed_seconds = (end_time - start_time) / 1000.0;
-        tracing::info!("⏱️ Sync completed in {:.2} seconds", elapsed_seconds);
-
-        Ok(())
-    }
-
-    /// Runs a single batch of the sync process without looping.
-    /// Returns `true` if a scan range was processed, `false` if no scan ranges were suggested.
-    pub async fn sync_next_batch(&self, batch_size: Option<u32>) -> Result<bool, Error> {
-        let start_time = js_sys::Date::now();
-
-        let processed_batch = self.inner.sync_next_batch(batch_size).await?;
-
-        let end_time = js_sys::Date::now();
-        let elapsed_seconds = (end_time - start_time) / 1000.0;
-        tracing::info!(
-            "⏱️ Sync next batch completed in {:.2} seconds, processed_batch: {}",
-            elapsed_seconds,
-            processed_batch
-        );
-
-        Ok(processed_batch)
-    }
-
-    /// Runs a single batch using the optimized scanning strategy.
-    /// Returns `true` if a scan range was processed, `false` if no scan ranges were suggested.
-    pub async fn sync_next_batch_optimized(&self, batch_size: Option<u32>) -> Result<bool, Error> {
-        let start_time = js_sys::Date::now();
-
-        let processed_batch = self.inner.sync_next_batch_optimized(batch_size).await?;
-
-        let end_time = js_sys::Date::now();
-        let elapsed_seconds = (end_time - start_time) / 1000.0;
-        tracing::info!(
-            "⏱️ Optimized sync next batch completed in {:.2} seconds, processed_batch: {}",
-            elapsed_seconds,
-            processed_batch
-        );
-
-        Ok(processed_batch)
-    }
-
-    pub async fn get_wallet_summary(&self) -> Result<Option<WalletSummary>, Error> {
-        let Some((summary, shieldable_balances)) = self.inner.get_wallet_summary_with_shieldable_balances().await? else {
-            return Ok(None);
-        };
-        let mut summary = WalletSummary::try_from(summary)?;
-        for (account_id, balance) in &mut summary.account_balances {
-            balance.unshielded_shieldable_balance = shieldable_balances
-                .get(&AccountId::from(*account_id))
-                .copied()
-                .unwrap_or(zcash_protocol::value::Zatoshis::ZERO)
-                .into();
-        }
-        Ok(Some(summary))
-    }
-
-    /// Get the birthday height for a specific account
-    ///
-    /// # Arguments
-    ///
-    /// * `account_id` - The account ID to get the birthday height for
-    ///
-    /// # Returns
-    ///
-    /// The birthday height (block height) for the specified account
-    ///
-    /// # Example
-    ///
-    /// ```javascript
-    /// const accountId = 0;
-    /// const birthdayHeight = await wallet.get_account_birthday(accountId);
-    /// console.log(`Account ${accountId} birthday height: ${birthdayHeight}`);
-    /// ```
-    pub async fn get_account_birthday(&self, account_id: u32) -> Result<u32, Error> {
-        self.inner.get_account_birthday(AccountId::from(account_id)).await
-    }
-
-    /// Get the Unix timestamp of a block at a given height
-    ///
-    /// # Arguments
-    ///
-    /// * `height` - The block height
-    ///
-    /// # Returns
-    ///
-    /// Unix timestamp (seconds since epoch) when the block was mined
-    ///
-    /// # Example
-    ///
-    /// ```javascript
-    /// const height = 2855000;
-    /// const timestamp = await wallet.get_block_time(height);
-    /// const date = new Date(timestamp * 1000);
-    /// console.log(`Block ${height} was mined at: ${date}`);
-    /// ```
-    pub async fn get_block_time(&self, height: u32) -> Result<u32, Error> {
-        self.inner.get_block_time(height).await
-    }
-
-    /// Get the latest block height from the blockchain
-    ///
-    /// # Returns
-    ///
-    /// The current chain tip height
-    ///
-    /// # Example
-    ///
-    /// ```javascript
-    /// const latestHeight = await wallet.get_latest_height();
-    /// console.log(`Current blockchain height: ${latestHeight}`);
-    /// ```
-    pub async fn get_latest_height(&self) -> Result<u32, Error> {
-        self.inner.get_latest_height().await
-    }
-
-    /// Returns the configured NU6.3 activation height for the selected network.
-    pub fn get_ironwood_activation_height(&self) -> Option<u32> {
-        self.inner.ironwood_activation_height()
-    }
-
-    /// Find the block height closest to a given Unix timestamp
-    ///
-    /// Uses binary search to efficiently locate the block height corresponding
-    /// to a specific time. Useful for determining wallet birthday heights based
-    /// on dates.
-    ///
-    /// # Arguments
-    ///
-    /// * `time` - Unix timestamp (seconds since epoch)
-    ///
-    /// # Returns
-    ///
-    /// Block height closest to the given timestamp (within ~1000 blocks precision)
-    ///
-    /// # Example
-    ///
-    /// ```javascript
-    /// // Find block height for January 1, 2024
-    /// const timestamp = Math.floor(new Date('2024-01-01').getTime() / 1000);
-    /// const height = await wallet.get_block_by_time(timestamp);
-    /// console.log(`Block height at 2024-01-01: ${height}`);
-    ///
-    /// // Use as birthday height when importing a wallet
-    /// const birthdayTimestamp = Math.floor(new Date('2023-06-15').getTime() / 1000);
-    /// const birthdayHeight = await wallet.get_block_by_time(birthdayTimestamp);
-    /// ```
-    pub async fn get_block_by_time(&self, time: u32) -> Result<u32, Error> {
-        self.inner.get_block_by_time(time).await
-    }
-
-    pub async fn get_transaction_history(&self, account_id: u32) -> Result<JsValue, Error> {
-        if let Err(error) = self.inner.process_pending_transaction_requests().await {
-            tracing::warn!("Unable to enhance transaction history: {error}");
-        }
-        let db = self.inner.db.read().await;
-        let entries = db.get_transaction_history(AccountId::from(account_id));
-        serde_wasm_bindgen::to_value(&entries).map_err(Error::from)
-    }
-
-    /// Journal-aware sync: download + scan one batch, return journal data for persistence.
-    /// Returns null if fully synced, or Uint8Array with journal entry data.
-    /// When `refresh` is false, session setup is skipped (call `sync_session_setup`
-    /// once at the start of the catch-up session first).
-    pub async fn prepare_sync_batch(&self, batch_size: Option<u32>, refresh: bool) -> Result<Option<Box<[u8]>>, Error> {
-        let start_time = js_sys::Date::now();
-
-        let result = self.inner.prepare_sync_batch(batch_size, refresh).await?;
-
-        let elapsed_seconds = (js_sys::Date::now() - start_time) / 1000.0;
-        match &result {
-            Some(data) => {
-                tracing::info!(
-                    "⏱️ prepare_sync_batch completed in {:.2}s, journal entry: {} bytes",
-                    elapsed_seconds,
-                    data.len()
-                );
-            }
-            None => {
-                tracing::info!("⏱️ prepare_sync_batch: fully synced ({:.2}s)", elapsed_seconds);
-            }
-        }
-
-        Ok(result.map(|v| v.into_boxed_slice()))
-    }
-
-    /// Benchmark helper: download a block range over gRPC-web without scanning.
-    /// Returns the number of blocks fetched. Used to probe download throughput.
-    pub async fn bench_download_range(&self, start_height: u32, count: u32) -> Result<u32, Error> {
-        self.inner.bench_download_range(start_height, count).await
-    }
-
-    /// Run session-level setup (subtree roots, chain tip, transparent UTXOs)
-    /// once before a multi-batch catch-up so subsequent batches can skip it.
-    pub async fn sync_session_setup(&self) -> Result<(), Error> {
-        self.inner.sync_session_setup().await
-    }
-
-    /// Benchmark helper: one baseline journal batch with per-stage timings (ms)
-    /// as JSON `{"subtree","setup","download","scan"}`, or undefined when synced.
-    /// When `refresh` is false, session setup is skipped (call
-    /// `sync_session_setup` once first).
-    pub async fn bench_prepare_sync_batch_timed(&self, batch_size: Option<u32>, refresh: bool) -> Result<Option<String>, Error> {
-        self.inner.bench_prepare_sync_batch_timed(batch_size, refresh).await
-    }
-
-    /// Optimized journal-aware sync: same as [`prepare_sync_batch`] but uses
-    /// External-only IVK scanning for contiguous forward ranges.
-    pub async fn prepare_sync_batch_optimized(&self, batch_size: Option<u32>) -> Result<Option<Box<[u8]>>, Error> {
-        let start_time = js_sys::Date::now();
-
-        let result = self.inner.prepare_sync_batch_optimized(batch_size).await?;
-
-        let elapsed_seconds = (js_sys::Date::now() - start_time) / 1000.0;
-        match &result {
-            Some(data) => {
-                tracing::info!(
-                    "⏱️ prepare_sync_batch_optimized completed in {:.2}s, journal entry: {} bytes",
-                    elapsed_seconds,
-                    data.len()
-                );
-            }
-            None => {
-                tracing::info!("⏱️ prepare_sync_batch_optimized: fully synced ({:.2}s)", elapsed_seconds);
-            }
-        }
-
-        Ok(result.map(|v| v.into_boxed_slice()))
-    }
-
-    /// Scan a journal entry for recovery (replay from base snapshot + journal).
-    /// Returns true if more scan ranges remain.
-    pub async fn scan_journal_entry(&self, journal_data: &[u8]) -> Result<bool, Error> {
-        let start_time = js_sys::Date::now();
-
-        let has_more = self.inner.scan_journal_entry(journal_data).await?;
-
-        let elapsed_seconds = (js_sys::Date::now() - start_time) / 1000.0;
-        tracing::info!("⏱️ scan_journal_entry completed in {:.2}s, has_more: {}", elapsed_seconds, has_more);
-
-        Ok(has_more)
-    }
-
-    /// Replay multiple journal entries in sequence (for recovery).
-    pub async fn replay_journal_entries(&self, entries: Vec<js_sys::Uint8Array>) -> Result<(), Error> {
-        let entries: Vec<Vec<u8>> = entries.iter().map(|e| e.to_vec()).collect();
-
-        let start_time = js_sys::Date::now();
-        tracing::info!("Replaying {} journal entries...", entries.len());
-
-        self.inner.replay_journal_entries(entries).await?;
-
-        let elapsed_seconds = (js_sys::Date::now() - start_time) / 1000.0;
-        tracing::info!("⏱️ Journal replay completed in {:.2}s", elapsed_seconds);
-
-        Ok(())
-    }
-
-    pub async fn db_to_bytes(&self) -> Result<Box<[u8]>, Error> {
-        let bytes = self.inner.db_to_bytes().await?;
-        Ok(bytes.into_boxed_slice())
-    }
-
-    /// The callback must complete synchronously; returned Promises are not awaited.
-    /// A thrown value rejects this call unchanged.
-    pub async fn db_to_bytes_chunked(&self, callback: &js_sys::Function) -> Result<(), JsValue> {
-        let cb = callback.clone();
-        let callback_error = Rc::new(RefCell::new(None));
-        let error_in_callback = Rc::clone(&callback_error);
-        let result = self
-            .inner
-            .db_to_bytes_chunked(move |chunk: &[u8]| {
-                if error_in_callback.borrow().is_some() {
-                    return;
-                }
-                let arr = js_sys::Uint8Array::from(chunk);
-                if let Err(error) = cb.call1(&JsValue::NULL, &arr) {
-                    *error_in_callback.borrow_mut() = Some(error);
-                }
-            })
-            .await;
-        if let Some(error) = callback_error.borrow_mut().take() {
-            Err(error)
-        } else {
-            result.map_err(Into::into)
-        }
-    }
-
-    #[wasm_bindgen(unchecked_return_type = "TransferResult")]
-    pub async fn send_authorized_transactions(&self, txids: Vec<u8>) -> Result<JsValue, Error> {
-        let txids = txids
-            .chunks(32)
-            .map(|txid| {
-                let txid_arr: [u8; 32] = txid.try_into().map_err(|_| Error::TxIdParse)?;
-                Ok(TxId::from_bytes(txid_arr))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let txids = NonEmpty::from_vec(txids).ok_or(Error::TxIdParse)?;
-        let result = self.inner.send_authorized_transactions(&txids).await?;
-        Ok(serde_wasm_bindgen::to_value(&result)?)
-    }
-
-    /// Get account ID by account name
-    ///
-    /// # Arguments
-    ///
-    /// * `account_name` - The name of the account to find
-    ///
-    /// # Returns
-    ///
-    /// Returns the account ID as u32 if found
-    ///
-    /// # Example
-    ///
-    /// ```javascript
-    /// const accountId = await wallet.get_account_id_by_name("MyAccount");
-    /// console.log("Account ID:", accountId);
-    /// ```
-    pub async fn get_account_id_by_name(&self, account_name: &str) -> Result<u32, Error> {
-        let account_id = self.inner.get_account_id_by_name(account_name).await?;
-        Ok(*account_id)
-    }
-
-    /// Get the HD account index for an account.
-    ///
-    /// This returns the ZIP-32 account index that was used to derive this account's keys.
-    /// Returns None if the account was imported and doesn't have derivation info.
-    ///
-    /// # Arguments
-    ///
-    /// * `account_id` - The account ID
-    ///
-    /// # Returns
-    ///
-    /// The HD account index (u32), or None if not available
-    pub async fn get_account_hd_index(&self, account_id: u32) -> Result<Option<u32>, Error> {
-        use zcash_client_backend::data_api::{Account, AccountPurpose, AccountSource};
-
-        let db = self.inner.db.read().await;
-        let account = db.get_account(account_id.into())?.ok_or(Error::AccountNotFound(account_id))?;
-
-        // Get the derivation info from the account
-        match account.source() {
-            AccountSource::Derived { derivation, .. } => Ok(Some(u32::from(derivation.account_index()))),
-            AccountSource::Imported { purpose, .. } => {
-                // Imported accounts can also have derivation info in their purpose
-                match purpose {
-                    AccountPurpose::Spending { derivation } => Ok(derivation.as_ref().map(|d| u32::from(d.account_index()))),
-                    AccountPurpose::ViewOnly => Ok(None),
-                }
-            }
-        }
-    }
-
-    /// List the user-facing shielded receiving addresses generated for an account.
-    ///
-    /// The wallet database also stores Unified Addresses used to discover transparent
-    /// receivers. Those internal records are excluded unless they are the account's default
-    /// address. Results are ordered by diversifier index from oldest to newest.
-    pub async fn list_shielded_addresses(&self, account_id: u32) -> Result<JsValue, Error> {
-        use std::collections::HashSet;
-        use zcash_client_backend::data_api::Account;
-        use zcash_keys::address::Address;
-        use zcash_keys::keys::UnifiedAddressRequest;
-
-        let account_ref = AccountId::from(account_id);
-        let db = self.inner.db.read().await;
-        let account = db.get_account(account_ref)?.ok_or(Error::AccountNotFound(account_id))?;
-        let (default_address, _) = account.uivk().default_address(UnifiedAddressRequest::AllAvailableKeys)?;
-
-        let mut seen = HashSet::new();
-        let addresses = db
-            .list_addresses(account_ref)?
-            .into_iter()
-            .filter_map(|info| match info.address() {
-                Address::Unified(address) if is_user_facing_shielded_address(address, &default_address) => {
-                    let result = crate::bindgen::mnemonic::unified_addresses_from_full(address, &self.inner.network, None);
-                    seen.insert(result.unified.clone()).then_some(result)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        Ok(serde_wasm_bindgen::to_value(&addresses)?)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn oneclick_pczt_transfer(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-        memo: Option<Vec<u8>>,
-    ) -> Result<String, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let pczt = self.inner.pczt_create(AccountId::from(account_id), to_address, value, memo).await?;
-
-        self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[wasm_bindgen(unchecked_return_type = "TransferResult")]
-    pub async fn oneclick_transfer(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        usk: super::UnifiedSpendingKey,
-        #[wasm_bindgen(unchecked_param_type = "\"shielded\" | \"transparent\"")] funding_source: String,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: Option<u64>,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<JsValue, Error> {
-        let account_id = AccountId::from(account_id);
-        let funding_source = funding_source.parse::<TransferFundingSource>()?;
-        let result = self
-            .inner
-            .oneclick_transfer(
-                account_id,
-                ZcashAddress::try_from_encoded(&to_address)?,
-                value,
-                usk.into(),
-                funding_source,
-                memo,
-                marginal_fee_zats,
-                expiry_delta_blocks,
-            )
-            .await;
-        let result = if funding_source == TransferFundingSource::Shielded {
-            self.diagnose_transfer_result(account_id, result).await?
-        } else {
-            result?
-        };
-        Ok(serde_wasm_bindgen::to_value(&result)?)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn oneclick_pczt_transparent_transfer(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-        memo: Option<Vec<u8>>,
-    ) -> Result<String, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let pczt = self.inner.pczt_create_transparent(AccountId::from(account_id), to_address, value, memo).await?;
-
-        self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
-    }
-
-    pub async fn oneclick_pczt_shield(
-        &self,
-        account_id: u32,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-    ) -> Result<String, Error> {
-        let pczt = self.inner.pczt_shield(account_id.into()).await?;
-
-        self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
-    }
-
-    /// Create an unsigned, unproven PCZT for a transfer (hardware wallet flow).
-    ///
-    /// The returned PCZT carries ZIP-32 derivation metadata so an external signer
-    /// (e.g. Keystone) can locate its keys. Serialize it with `Pczt.serialize()`
-    /// before transporting via QR. `marginal_fee_zats` selects the ZIP-317 fee
-    /// tier so hardware sends honor the same dynamic-fee tiers as software sends.
-    pub async fn pczt_create(&self, account_id: u32, to_address: String, value: u64, memo: Option<Vec<u8>>, marginal_fee_zats: u64) -> Result<WasmPczt, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let account_id = AccountId::from(account_id);
-        let result = self.inner.pczt_create_dynamic_fee(account_id, to_address, value, memo, marginal_fee_zats).await;
-        self.diagnose_transfer_result(account_id, result).await.map(Into::into)
-    }
-
-    /// Create an unsigned, unproven PCZT funded only by transparent inputs.
-    /// `marginal_fee_zats` selects the ZIP-317 fee tier, matching software sends.
-    pub async fn pczt_create_transparent(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-    ) -> Result<WasmPczt, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        self.inner
-            .pczt_create_transparent_hardware_dynamic_fee(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats)
-            .await
-            .map(Into::into)
-    }
-
-    /// Create an unsigned, unproven shielding PCZT (transparent -> Orchard) for
-    /// external signing (hardware wallet flow). `marginal_fee_zats` selects the
-    /// ZIP-317 fee tier so hardware shields honor the dynamic-fee tiers too.
-    pub async fn pczt_shield_create(&self, account_id: u32, marginal_fee_zats: u64) -> Result<WasmPczt, Error> {
-        self.inner.pczt_shield_dynamic_fee(account_id.into(), marginal_fee_zats).await.map(Into::into)
-    }
-
-    /// Create a V6 PCZT that sweeps spendable Orchard funds to this account's Ironwood pool.
-    pub async fn pczt_orchard_migration_create(
-        &self,
-        account_id: u32,
-        to_address: String,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<WasmPczt, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        self.inner
-            .pczt_create_orchard_migration(account_id.into(), to_address, memo, marginal_fee_zats, expiry_delta_blocks)
-            .await
-            .map(Into::into)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn oneclick_pczt_orchard_migration(
-        &self,
-        account_id: u32,
-        to_address: String,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<String, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let pczt = self
-            .inner
-            .pczt_create_orchard_migration(account_id.into(), to_address, memo, marginal_fee_zats, expiry_delta_blocks)
-            .await?;
-
-        self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
-    }
-
-    pub async fn estimate_orchard_migration_fee(
-        &self,
-        account_id: u32,
-        to_address: String,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-    ) -> Result<u64, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        self.inner
-            .estimate_orchard_migration_fee(account_id.into(), to_address, memo, marginal_fee_zats)
-            .await
-    }
-
-    /// Prove and broadcast an externally signed PCZT (hardware wallet flow).
-    ///
-    /// Hardware-wallet accounts never hold Sapling notes (Keystone supports
-    /// transparent + Orchard only), so no Sapling proof generation key is needed.
-    ///
-    /// # Returns
-    /// Transaction ID string on success
-    pub async fn pczt_prove_and_send(&self, pczt: WasmPczt) -> Result<String, Error> {
-        self.inner.pczt_prove_and_send(pczt.into(), None).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn oneclick_pczt_transfer_dynamic_fee(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<String, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let pczt = match expiry_delta_blocks {
-            Some(expiry_delta_blocks) => {
+            pub async fn create_account(
+                &self,
+                account_name: &str,
+                seed_phrase: &str,
+                account_hd_index: u32,
+                birthday_height: Option<u32>,
+                passphrase: Option<String>,
+            ) -> Result<u32, Error> {
+                tracing::info!("Create account called");
                 self.inner
-                    .pczt_create_dynamic_fee_with_expiry_delta(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats, expiry_delta_blocks)
+                    .create_account(
+                        account_name,
+                        seed_phrase,
+                        passphrase.as_deref().unwrap_or(""),
+                        account_hd_index,
+                        birthday_height,
+                        None,
+                    )
                     .await
+                    .map(|id| *id)
             }
-            None => {
-                self.inner
-                    .pczt_create_dynamic_fee(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats)
-                    .await
+
+            pub async fn sync(&self) -> Result<(), Error> {
+                // Record start time
+                let start_time = crate::clock::now_ms();
+
+                self.inner.sync().await?;
+
+                // Calculate elapsed time in seconds
+                let end_time = crate::clock::now_ms();
+                let elapsed_seconds = (end_time - start_time) / 1000.0;
+                tracing::info!("⏱️ Sync completed in {:.2} seconds", elapsed_seconds);
+
+                Ok(())
             }
-        };
 
-        let pczt = self.diagnose_transfer_result(AccountId::from(account_id), pczt).await?;
+            /// Runs a single batch of the sync process without looping.
+            /// Returns `true` if a scan range was processed, `false` if no scan ranges were suggested.
+            pub async fn sync_next_batch(&self, batch_size: Option<u32>) -> Result<bool, Error> {
+                let start_time = crate::clock::now_ms();
 
-        self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
-    }
+                let processed_batch = self.inner.sync_next_batch(batch_size).await?;
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn oneclick_pczt_transparent_transfer_dynamic_fee(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<String, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let pczt = match expiry_delta_blocks {
-            Some(expiry_delta_blocks) => {
-                self.inner
-                    .pczt_create_transparent_dynamic_fee_with_expiry_delta(
-                        AccountId::from(account_id),
-                        to_address,
+                let end_time = crate::clock::now_ms();
+                let elapsed_seconds = (end_time - start_time) / 1000.0;
+                tracing::info!(
+                    "⏱️ Sync next batch completed in {:.2} seconds, processed_batch: {}",
+                    elapsed_seconds,
+                    processed_batch
+                );
+
+                Ok(processed_batch)
+            }
+
+            /// Runs a single batch using the optimized scanning strategy.
+            /// Returns `true` if a scan range was processed, `false` if no scan ranges were suggested.
+            pub async fn sync_next_batch_optimized(&self, batch_size: Option<u32>) -> Result<bool, Error> {
+                let start_time = crate::clock::now_ms();
+
+                let processed_batch = self.inner.sync_next_batch_optimized(batch_size).await?;
+
+                let end_time = crate::clock::now_ms();
+                let elapsed_seconds = (end_time - start_time) / 1000.0;
+                tracing::info!(
+                    "⏱️ Optimized sync next batch completed in {:.2} seconds, processed_batch: {}",
+                    elapsed_seconds,
+                    processed_batch
+                );
+
+                Ok(processed_batch)
+            }
+
+            pub async fn get_wallet_summary(&self) -> Result<Option<WalletSummary>, Error> {
+                let Some((summary, shieldable_balances)) = self.inner.get_wallet_summary_with_shieldable_balances().await? else {
+                    return Ok(None);
+                };
+                let mut summary = WalletSummary::try_from(summary)?;
+                for (account_id, balance) in &mut summary.account_balances {
+                    balance.unshielded_shieldable_balance = shieldable_balances
+                        .get(&AccountId::from(*account_id))
+                        .copied()
+                        .unwrap_or(zcash_protocol::value::Zatoshis::ZERO)
+                        .into();
+                }
+                Ok(Some(summary))
+            }
+
+            /// Get the birthday height for a specific account
+            ///
+            /// # Arguments
+            ///
+            /// * `account_id` - The account ID to get the birthday height for
+            ///
+            /// # Returns
+            ///
+            /// The birthday height (block height) for the specified account
+            ///
+            /// # Example
+            ///
+            /// ```javascript
+            /// const accountId = 0;
+            /// const birthdayHeight = await wallet.get_account_birthday(accountId);
+            /// console.log(`Account ${accountId} birthday height: ${birthdayHeight}`);
+            /// ```
+            pub async fn get_account_birthday(&self, account_id: u32) -> Result<u32, Error> {
+                self.inner.get_account_birthday(AccountId::from(account_id)).await
+            }
+
+            /// Get the Unix timestamp of a block at a given height
+            ///
+            /// # Arguments
+            ///
+            /// * `height` - The block height
+            ///
+            /// # Returns
+            ///
+            /// Unix timestamp (seconds since epoch) when the block was mined
+            ///
+            /// # Example
+            ///
+            /// ```javascript
+            /// const height = 2855000;
+            /// const timestamp = await wallet.get_block_time(height);
+            /// const date = new Date(timestamp * 1000);
+            /// console.log(`Block ${height} was mined at: ${date}`);
+            /// ```
+            pub async fn get_block_time(&self, height: u32) -> Result<u32, Error> {
+                self.inner.get_block_time(height).await
+            }
+
+            /// Get the latest block height from the blockchain
+            ///
+            /// # Returns
+            ///
+            /// The current chain tip height
+            ///
+            /// # Example
+            ///
+            /// ```javascript
+            /// const latestHeight = await wallet.get_latest_height();
+            /// console.log(`Current blockchain height: ${latestHeight}`);
+            /// ```
+            pub async fn get_latest_height(&self) -> Result<u32, Error> {
+                self.inner.get_latest_height().await
+            }
+
+            /// Returns the configured NU6.3 activation height for the selected network.
+            pub fn get_ironwood_activation_height(&self) -> Option<u32> {
+                self.inner.ironwood_activation_height()
+            }
+
+            /// Find the block height closest to a given Unix timestamp
+            ///
+            /// Uses binary search to efficiently locate the block height corresponding
+            /// to a specific time. Useful for determining wallet birthday heights based
+            /// on dates.
+            ///
+            /// # Arguments
+            ///
+            /// * `time` - Unix timestamp (seconds since epoch)
+            ///
+            /// # Returns
+            ///
+            /// Block height closest to the given timestamp (within ~1000 blocks precision)
+            ///
+            /// # Example
+            ///
+            /// ```javascript
+            /// // Find block height for January 1, 2024
+            /// const timestamp = Math.floor(new Date('2024-01-01').getTime() / 1000);
+            /// const height = await wallet.get_block_by_time(timestamp);
+            /// console.log(`Block height at 2024-01-01: ${height}`);
+            ///
+            /// // Use as birthday height when importing a wallet
+            /// const birthdayTimestamp = Math.floor(new Date('2023-06-15').getTime() / 1000);
+            /// const birthdayHeight = await wallet.get_block_by_time(birthdayTimestamp);
+            /// ```
+            pub async fn get_block_by_time(&self, time: u32) -> Result<u32, Error> {
+                self.inner.get_block_by_time(time).await
+            }
+
+            pub async fn get_transaction_history(&self, account_id: u32) -> Result<BindingValue, Error> {
+                if let Err(error) = self.inner.process_pending_transaction_requests().await {
+                    tracing::warn!("Unable to enhance transaction history: {error}");
+                }
+                let db = self.inner.db.read().await;
+                let entries = db.get_transaction_history(AccountId::from(account_id));
+                crate::bindgen::value::to_value(&entries).map_err(Error::from)
+            }
+
+            /// Journal-aware sync: download + scan one batch, return journal data for persistence.
+            /// Returns null if fully synced, or Uint8Array with journal entry data.
+            /// When `refresh` is false, session setup is skipped (call `sync_session_setup`
+            /// once at the start of the catch-up session first).
+            pub async fn prepare_sync_batch(&self, batch_size: Option<u32>, refresh: bool) -> Result<Option<Box<[u8]>>, Error> {
+                let start_time = crate::clock::now_ms();
+
+                let result = self.inner.prepare_sync_batch(batch_size, refresh).await?;
+
+                let elapsed_seconds = (crate::clock::now_ms() - start_time) / 1000.0;
+                match &result {
+                    Some(data) => {
+                        tracing::info!(
+                            "⏱️ prepare_sync_batch completed in {:.2}s, journal entry: {} bytes",
+                            elapsed_seconds,
+                            data.len()
+                        );
+                    }
+                    None => {
+                        tracing::info!("⏱️ prepare_sync_batch: fully synced ({:.2}s)", elapsed_seconds);
+                    }
+                }
+
+                Ok(result.map(|v| v.into_boxed_slice()))
+            }
+
+            /// Benchmark helper: download a block range over gRPC-web without scanning.
+            /// Returns the number of blocks fetched. Used to probe download throughput.
+            pub async fn bench_download_range(&self, start_height: u32, count: u32) -> Result<u32, Error> {
+                self.inner.bench_download_range(start_height, count).await
+            }
+
+            /// Run session-level setup (subtree roots, chain tip, transparent UTXOs)
+            /// once before a multi-batch catch-up so subsequent batches can skip it.
+            pub async fn sync_session_setup(&self) -> Result<(), Error> {
+                self.inner.sync_session_setup().await
+            }
+
+            /// Benchmark helper: one baseline journal batch with per-stage timings (ms)
+            /// as JSON `{"subtree","setup","download","scan"}`, or undefined when synced.
+            /// When `refresh` is false, session setup is skipped (call
+            /// `sync_session_setup` once first).
+            pub async fn bench_prepare_sync_batch_timed(&self, batch_size: Option<u32>, refresh: bool) -> Result<Option<String>, Error> {
+                self.inner.bench_prepare_sync_batch_timed(batch_size, refresh).await
+            }
+
+            /// Optimized journal-aware sync: same as [`prepare_sync_batch`] but uses
+            /// External-only IVK scanning for contiguous forward ranges.
+            pub async fn prepare_sync_batch_optimized(&self, batch_size: Option<u32>) -> Result<Option<Box<[u8]>>, Error> {
+                let start_time = crate::clock::now_ms();
+
+                let result = self.inner.prepare_sync_batch_optimized(batch_size).await?;
+
+                let elapsed_seconds = (crate::clock::now_ms() - start_time) / 1000.0;
+                match &result {
+                    Some(data) => {
+                        tracing::info!(
+                            "⏱️ prepare_sync_batch_optimized completed in {:.2}s, journal entry: {} bytes",
+                            elapsed_seconds,
+                            data.len()
+                        );
+                    }
+                    None => {
+                        tracing::info!("⏱️ prepare_sync_batch_optimized: fully synced ({:.2}s)", elapsed_seconds);
+                    }
+                }
+
+                Ok(result.map(|v| v.into_boxed_slice()))
+            }
+
+            /// Scan a journal entry for recovery (replay from base snapshot + journal).
+            /// Returns true if more scan ranges remain.
+            pub async fn scan_journal_entry(&self, journal_data: &[u8]) -> Result<bool, Error> {
+                let start_time = crate::clock::now_ms();
+
+                let has_more = self.inner.scan_journal_entry(journal_data).await?;
+
+                let elapsed_seconds = (crate::clock::now_ms() - start_time) / 1000.0;
+                tracing::info!("⏱️ scan_journal_entry completed in {:.2}s, has_more: {}", elapsed_seconds, has_more);
+
+                Ok(has_more)
+            }
+
+            /// Replay multiple journal entries in sequence (for recovery).
+            pub async fn replay_journal_entries(&self, entries: Vec<crate::bindgen::value::BindingBytes>) -> Result<(), Error> {
+                let entries: Vec<Vec<u8>> = entries.iter().map(|e| e.to_vec()).collect();
+
+                let start_time = crate::clock::now_ms();
+                tracing::info!("Replaying {} journal entries...", entries.len());
+
+                self.inner.replay_journal_entries(entries).await?;
+
+                let elapsed_seconds = (crate::clock::now_ms() - start_time) / 1000.0;
+                tracing::info!("⏱️ Journal replay completed in {:.2}s", elapsed_seconds);
+
+                Ok(())
+            }
+
+            pub async fn db_to_bytes(&self) -> Result<Box<[u8]>, Error> {
+                let bytes = self.inner.db_to_bytes().await?;
+                Ok(bytes.into_boxed_slice())
+            }
+
+            /// The callback must complete synchronously; returned Promises are not awaited.
+            /// A thrown value rejects this call unchanged.
+            #[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+            pub async fn db_to_bytes_chunked(&self, callback: &js_sys::Function) -> Result<(), BindingValue> {
+                let cb = callback.clone();
+                let callback_error = Rc::new(RefCell::new(None));
+                let error_in_callback = Rc::clone(&callback_error);
+                let result = self
+                    .inner
+                    .db_to_bytes_chunked(move |chunk: &[u8]| {
+                        if error_in_callback.borrow().is_some() {
+                            return;
+                        }
+                        let arr = js_sys::Uint8Array::from(chunk);
+                        if let Err(error) = cb.call1(&BindingValue::NULL, &arr) {
+                            *error_in_callback.borrow_mut() = Some(error);
+                        }
+                    })
+                    .await;
+                if let Some(error) = callback_error.borrow_mut().take() {
+                    Err(error)
+                } else {
+                    result.map_err(Into::into)
+                }
+            }
+
+            $(#[$binding(unchecked_return_type = "TransferResult")])?
+            pub async fn send_authorized_transactions(&self, txids: Vec<u8>) -> Result<BindingValue, Error> {
+                let txids = txids
+                    .chunks(32)
+                    .map(|txid| {
+                        let txid_arr: [u8; 32] = txid.try_into().map_err(|_| Error::TxIdParse)?;
+                        Ok(TxId::from_bytes(txid_arr))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?;
+                let txids = NonEmpty::from_vec(txids).ok_or(Error::TxIdParse)?;
+                let result = self.inner.send_authorized_transactions(&txids).await?;
+                Ok(crate::bindgen::value::to_value(&result)?)
+            }
+
+            /// Get account ID by account name
+            ///
+            /// # Arguments
+            ///
+            /// * `account_name` - The name of the account to find
+            ///
+            /// # Returns
+            ///
+            /// Returns the account ID as u32 if found
+            ///
+            /// # Example
+            ///
+            /// ```javascript
+            /// const accountId = await wallet.get_account_id_by_name("MyAccount");
+            /// console.log("Account ID:", accountId);
+            /// ```
+            pub async fn get_account_id_by_name(&self, account_name: &str) -> Result<u32, Error> {
+                let account_id = self.inner.get_account_id_by_name(account_name).await?;
+                Ok(*account_id)
+            }
+
+            /// Get the HD account index for an account.
+            ///
+            /// This returns the ZIP-32 account index that was used to derive this account's keys.
+            /// Returns None if the account was imported and doesn't have derivation info.
+            ///
+            /// # Arguments
+            ///
+            /// * `account_id` - The account ID
+            ///
+            /// # Returns
+            ///
+            /// The HD account index (u32), or None if not available
+            pub async fn get_account_hd_index(&self, account_id: u32) -> Result<Option<u32>, Error> {
+                use zcash_client_backend::data_api::{Account, AccountPurpose, AccountSource};
+
+                let db = self.inner.db.read().await;
+                let account = db.get_account(account_id.into())?.ok_or(Error::AccountNotFound(account_id))?;
+
+                // Get the derivation info from the account
+                match account.source() {
+                    AccountSource::Derived { derivation, .. } => Ok(Some(u32::from(derivation.account_index()))),
+                    AccountSource::Imported { purpose, .. } => {
+                        // Imported accounts can also have derivation info in their purpose
+                        match purpose {
+                            AccountPurpose::Spending { derivation } => Ok(derivation.as_ref().map(|d| u32::from(d.account_index()))),
+                            AccountPurpose::ViewOnly => Ok(None),
+                        }
+                    }
+                }
+            }
+
+            /// List the user-facing shielded receiving addresses generated for an account.
+            ///
+            /// The wallet database also stores Unified Addresses used to discover transparent
+            /// receivers. Those internal records are excluded unless they are the account's default
+            /// address. Results are ordered by diversifier index from oldest to newest.
+            pub async fn list_shielded_addresses(&self, account_id: u32) -> Result<BindingValue, Error> {
+                use std::collections::HashSet;
+                use zcash_client_backend::data_api::Account;
+                use zcash_keys::address::Address;
+                use zcash_keys::keys::UnifiedAddressRequest;
+
+                let account_ref = AccountId::from(account_id);
+                let db = self.inner.db.read().await;
+                let account = db.get_account(account_ref)?.ok_or(Error::AccountNotFound(account_id))?;
+                let (default_address, _) = account.uivk().default_address(UnifiedAddressRequest::AllAvailableKeys)?;
+
+                let mut seen = HashSet::new();
+                let addresses = db
+                    .list_addresses(account_ref)?
+                    .into_iter()
+                    .filter_map(|info| match info.address() {
+                        Address::Unified(address) if is_user_facing_shielded_address(address, &default_address) => {
+                            let result = crate::bindgen::mnemonic::unified_addresses_from_full(address, &self.inner.network, None);
+                            seen.insert(result.unified.clone()).then_some(result)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+
+                Ok(crate::bindgen::value::to_value(&addresses)?)
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub async fn oneclick_pczt_transfer(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                usk: super::UnifiedSpendingKey,
+                seed_fp: SeedFingerprint,
+                sapling_proof_gen_key: Option<ProofGenerationKey>,
+                memo: Option<Vec<u8>>,
+            ) -> Result<String, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let pczt = self.inner.pczt_create(AccountId::from(account_id), to_address, value, memo).await?;
+
+                self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            $(#[$binding(unchecked_return_type = "TransferResult")])?
+            pub async fn oneclick_transfer(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                usk: super::UnifiedSpendingKey,
+                $(#[$binding(unchecked_param_type = "\"shielded\" | \"transparent\"")])? funding_source: String,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: Option<u64>,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<BindingValue, Error> {
+                let account_id = AccountId::from(account_id);
+                let funding_source = funding_source.parse::<TransferFundingSource>()?;
+                let result = self
+                    .inner
+                    .oneclick_transfer(
+                        account_id,
+                        ZcashAddress::try_from_encoded(&to_address)?,
                         value,
+                        usk.into(),
+                        funding_source,
                         memo,
                         marginal_fee_zats,
                         expiry_delta_blocks,
                     )
-                    .await?
+                    .await;
+                let result = if funding_source == TransferFundingSource::Shielded {
+                    self.diagnose_transfer_result(account_id, result).await?
+                } else {
+                    result?
+                };
+                Ok(crate::bindgen::value::to_value(&result)?)
             }
-            None => {
+
+            #[allow(clippy::too_many_arguments)]
+            pub async fn oneclick_pczt_transparent_transfer(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                usk: super::UnifiedSpendingKey,
+                seed_fp: SeedFingerprint,
+                sapling_proof_gen_key: Option<ProofGenerationKey>,
+                memo: Option<Vec<u8>>,
+            ) -> Result<String, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let pczt = self.inner.pczt_create_transparent(AccountId::from(account_id), to_address, value, memo).await?;
+
+                self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
+            }
+
+            pub async fn oneclick_pczt_shield(
+                &self,
+                account_id: u32,
+                usk: super::UnifiedSpendingKey,
+                seed_fp: SeedFingerprint,
+                sapling_proof_gen_key: Option<ProofGenerationKey>,
+            ) -> Result<String, Error> {
+                let pczt = self.inner.pczt_shield(account_id.into()).await?;
+
+                self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
+            }
+
+            /// Create an unsigned, unproven PCZT for a transfer (hardware wallet flow).
+            ///
+            /// The returned PCZT carries ZIP-32 derivation metadata so an external signer
+            /// (e.g. Keystone) can locate its keys. Serialize it with `Pczt.serialize()`
+            /// before transporting via QR. `marginal_fee_zats` selects the ZIP-317 fee
+            /// tier so hardware sends honor the same dynamic-fee tiers as software sends.
+            pub async fn pczt_create(&self, account_id: u32, to_address: String, value: u64, memo: Option<Vec<u8>>, marginal_fee_zats: u64) -> Result<WasmPczt, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let account_id = AccountId::from(account_id);
+                let result = self.inner.pczt_create_dynamic_fee(account_id, to_address, value, memo, marginal_fee_zats).await;
+                self.diagnose_transfer_result(account_id, result).await.map(Into::into)
+            }
+
+            /// Create an unsigned, unproven PCZT funded only by transparent inputs.
+            /// `marginal_fee_zats` selects the ZIP-317 fee tier, matching software sends.
+            pub async fn pczt_create_transparent(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+            ) -> Result<WasmPczt, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
                 self.inner
-                    .pczt_create_transparent_dynamic_fee(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats)
-                    .await?
+                    .pczt_create_transparent_hardware_dynamic_fee(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats)
+                    .await
+                    .map(Into::into)
             }
-        };
 
-        self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
-    }
+            /// Create an unsigned, unproven shielding PCZT (transparent -> Orchard) for
+            /// external signing (hardware wallet flow). `marginal_fee_zats` selects the
+            /// ZIP-317 fee tier so hardware shields honor the dynamic-fee tiers too.
+            pub async fn pczt_shield_create(&self, account_id: u32, marginal_fee_zats: u64) -> Result<WasmPczt, Error> {
+                self.inner.pczt_shield_dynamic_fee(account_id.into(), marginal_fee_zats).await.map(Into::into)
+            }
 
-    pub async fn oneclick_pczt_shield_dynamic_fee(
-        &self,
-        account_id: u32,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-        marginal_fee_zats: u64,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<String, Error> {
-        let pczt = match expiry_delta_blocks {
-            Some(expiry_delta_blocks) => {
+            /// Create a V6 PCZT that sweeps spendable Orchard funds to this account's Ironwood pool.
+            pub async fn pczt_orchard_migration_create(
+                &self,
+                account_id: u32,
+                to_address: String,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<WasmPczt, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
                 self.inner
-                    .pczt_shield_dynamic_fee_with_expiry_delta(account_id.into(), marginal_fee_zats, expiry_delta_blocks)
-                    .await?
+                    .pczt_create_orchard_migration(account_id.into(), to_address, memo, marginal_fee_zats, expiry_delta_blocks)
+                    .await
+                    .map(Into::into)
             }
-            None => self.inner.pczt_shield_dynamic_fee(account_id.into(), marginal_fee_zats).await?,
-        };
 
-        self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
-    }
+            #[allow(clippy::too_many_arguments)]
+            pub async fn oneclick_pczt_orchard_migration(
+                &self,
+                account_id: u32,
+                to_address: String,
+                usk: super::UnifiedSpendingKey,
+                seed_fp: SeedFingerprint,
+                sapling_proof_gen_key: Option<ProofGenerationKey>,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<String, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let pczt = self
+                    .inner
+                    .pczt_create_orchard_migration(account_id.into(), to_address, memo, marginal_fee_zats, expiry_delta_blocks)
+                    .await?;
 
-    #[allow(clippy::too_many_arguments)]
-    #[wasm_bindgen(unchecked_return_type = "TransferEstimate")]
-    pub async fn estimate_transfer(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        #[wasm_bindgen(unchecked_param_type = "\"shielded\" | \"transparent\"")] funding_source: String,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: Option<u64>,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<JsValue, Error> {
-        let account_id = AccountId::from(account_id);
-        let funding_source = funding_source.parse::<TransferFundingSource>()?;
-        let estimate = self
-            .inner
-            .estimate_transfer(
-                account_id,
-                ZcashAddress::try_from_encoded(&to_address)?,
-                value,
-                funding_source,
-                memo,
-                marginal_fee_zats,
-                expiry_delta_blocks,
-            )
-            .await;
-        let estimate = if funding_source == TransferFundingSource::Shielded {
-            self.diagnose_transfer_result(account_id, estimate).await?
-        } else {
-            estimate?
-        };
-        Ok(serde_wasm_bindgen::to_value(&estimate)?)
-    }
+                self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
+            }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn estimate_pczt_transfer_fee(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-    ) -> Result<u64, Error> {
-        let account_id = AccountId::from(account_id);
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let result = self
-            .inner
-            .estimate_pczt_transfer_fee(account_id, to_address, value, memo, marginal_fee_zats)
-            .await;
-        self.diagnose_transfer_result(account_id, result).await
-    }
+            pub async fn estimate_orchard_migration_fee(
+                &self,
+                account_id: u32,
+                to_address: String,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+            ) -> Result<u64, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                self.inner
+                    .estimate_orchard_migration_fee(account_id.into(), to_address, memo, marginal_fee_zats)
+                    .await
+            }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn estimate_pczt_transparent_transfer_fee(
-        &self,
-        account_id: u32,
-        to_address: String,
-        value: u64,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-    ) -> Result<u64, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        self.inner
-            .estimate_pczt_transparent_transfer_fee(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats)
-            .await
-    }
+            /// Prove and broadcast an externally signed PCZT (hardware wallet flow).
+            ///
+            /// Hardware-wallet accounts never hold Sapling notes (Keystone supports
+            /// transparent + Orchard only), so no Sapling proof generation key is needed.
+            ///
+            /// # Returns
+            /// Transaction ID string on success
+            pub async fn pczt_prove_and_send(&self, pczt: WasmPczt) -> Result<String, Error> {
+                self.inner.pczt_prove_and_send(pczt.into(), None).await
+            }
 
-    pub async fn estimate_pczt_max_transfer(
-        &self,
-        account_id: u32,
-        to_address: String,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-    ) -> Result<JsValue, Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct MaxTransferEstimate {
-            max_amount_zats: String,
-            fee_zats: String,
+            #[allow(clippy::too_many_arguments)]
+            pub async fn oneclick_pczt_transfer_dynamic_fee(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                usk: super::UnifiedSpendingKey,
+                seed_fp: SeedFingerprint,
+                sapling_proof_gen_key: Option<ProofGenerationKey>,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<String, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let pczt = match expiry_delta_blocks {
+                    Some(expiry_delta_blocks) => {
+                        self.inner
+                            .pczt_create_dynamic_fee_with_expiry_delta(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats, expiry_delta_blocks)
+                            .await
+                    }
+                    None => {
+                        self.inner
+                            .pczt_create_dynamic_fee(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats)
+                            .await
+                    }
+                };
+
+                let pczt = self.diagnose_transfer_result(AccountId::from(account_id), pczt).await?;
+
+                self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub async fn oneclick_pczt_transparent_transfer_dynamic_fee(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                usk: super::UnifiedSpendingKey,
+                seed_fp: SeedFingerprint,
+                sapling_proof_gen_key: Option<ProofGenerationKey>,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<String, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let pczt = match expiry_delta_blocks {
+                    Some(expiry_delta_blocks) => {
+                        self.inner
+                            .pczt_create_transparent_dynamic_fee_with_expiry_delta(
+                                AccountId::from(account_id),
+                                to_address,
+                                value,
+                                memo,
+                                marginal_fee_zats,
+                                expiry_delta_blocks,
+                            )
+                            .await?
+                    }
+                    None => {
+                        self.inner
+                            .pczt_create_transparent_dynamic_fee(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats)
+                            .await?
+                    }
+                };
+
+                self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
+            }
+
+            pub async fn oneclick_pczt_shield_dynamic_fee(
+                &self,
+                account_id: u32,
+                usk: super::UnifiedSpendingKey,
+                seed_fp: SeedFingerprint,
+                sapling_proof_gen_key: Option<ProofGenerationKey>,
+                marginal_fee_zats: u64,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<String, Error> {
+                let pczt = match expiry_delta_blocks {
+                    Some(expiry_delta_blocks) => {
+                        self.inner
+                            .pczt_shield_dynamic_fee_with_expiry_delta(account_id.into(), marginal_fee_zats, expiry_delta_blocks)
+                            .await?
+                    }
+                    None => self.inner.pczt_shield_dynamic_fee(account_id.into(), marginal_fee_zats).await?,
+                };
+
+                self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            $(#[$binding(unchecked_return_type = "TransferEstimate")])?
+            pub async fn estimate_transfer(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                $(#[$binding(unchecked_param_type = "\"shielded\" | \"transparent\"")])? funding_source: String,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: Option<u64>,
+                expiry_delta_blocks: Option<u32>,
+            ) -> Result<BindingValue, Error> {
+                let account_id = AccountId::from(account_id);
+                let funding_source = funding_source.parse::<TransferFundingSource>()?;
+                let estimate = self
+                    .inner
+                    .estimate_transfer(
+                        account_id,
+                        ZcashAddress::try_from_encoded(&to_address)?,
+                        value,
+                        funding_source,
+                        memo,
+                        marginal_fee_zats,
+                        expiry_delta_blocks,
+                    )
+                    .await;
+                let estimate = if funding_source == TransferFundingSource::Shielded {
+                    self.diagnose_transfer_result(account_id, estimate).await?
+                } else {
+                    estimate?
+                };
+                Ok(crate::bindgen::value::to_value(&estimate)?)
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub async fn estimate_pczt_transfer_fee(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+            ) -> Result<u64, Error> {
+                let account_id = AccountId::from(account_id);
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let result = self
+                    .inner
+                    .estimate_pczt_transfer_fee(account_id, to_address, value, memo, marginal_fee_zats)
+                    .await;
+                self.diagnose_transfer_result(account_id, result).await
+            }
+
+            #[allow(clippy::too_many_arguments)]
+            pub async fn estimate_pczt_transparent_transfer_fee(
+                &self,
+                account_id: u32,
+                to_address: String,
+                value: u64,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+            ) -> Result<u64, Error> {
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                self.inner
+                    .estimate_pczt_transparent_transfer_fee(AccountId::from(account_id), to_address, value, memo, marginal_fee_zats)
+                    .await
+            }
+
+            pub async fn estimate_pczt_max_transfer(
+                &self,
+                account_id: u32,
+                to_address: String,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+            ) -> Result<BindingValue, Error> {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct MaxTransferEstimate {
+                    max_amount_zats: String,
+                    fee_zats: String,
+                }
+
+                let account_id = AccountId::from(account_id);
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let result = self.inner.estimate_pczt_max_transfer(account_id, to_address, memo, marginal_fee_zats).await;
+                let (max_amount_zats, fee_zats) = self.diagnose_transfer_result(account_id, result).await?;
+
+                crate::bindgen::value::to_value(&MaxTransferEstimate {
+                    max_amount_zats: max_amount_zats.to_string(),
+                    fee_zats: fee_zats.to_string(),
+                })
+                .map_err(Error::from)
+            }
+
+            pub async fn estimate_pczt_max_transparent_transfer(
+                &self,
+                account_id: u32,
+                to_address: String,
+                memo: Option<Vec<u8>>,
+                marginal_fee_zats: u64,
+            ) -> Result<BindingValue, Error> {
+                #[derive(Serialize)]
+                #[serde(rename_all = "camelCase")]
+                struct MaxTransferEstimate {
+                    max_amount_zats: String,
+                    fee_zats: String,
+                }
+
+                let to_address = ZcashAddress::try_from_encoded(&to_address)?;
+                let (max_amount_zats, fee_zats) = self
+                    .inner
+                    .estimate_pczt_max_transparent_transfer(AccountId::from(account_id), to_address, memo, marginal_fee_zats)
+                    .await?;
+
+                crate::bindgen::value::to_value(&MaxTransferEstimate {
+                    max_amount_zats: max_amount_zats.to_string(),
+                    fee_zats: fee_zats.to_string(),
+                })
+                .map_err(Error::from)
+            }
+
+            pub async fn estimate_pczt_shield_fee(&self, account_id: u32, marginal_fee_zats: u64) -> Result<u64, Error> {
+                self.inner.estimate_pczt_shield_fee(account_id.into(), marginal_fee_zats).await
+            }
+
+            /// Sign, prove locally, and send a PCZT transaction.
+            ///
+            /// This helper method encapsulates the common workflow of:
+            /// 1. Signing a PCZT with the provided spending key
+            /// 2. Proving the PCZT locally
+            /// 3. Sending the proven PCZT to the network
+            ///
+            /// # Arguments
+            /// * `pczt` - The PCZT to process
+            /// * `usk` - Unified spending key for signing
+            /// * `seed_fp` - Seed fingerprint for signing
+            /// * `sapling_proof_gen_key` - Optional Sapling proof generation key
+            ///
+            /// # Returns
+            /// Transaction ID string on success
+            async fn sign_prove_and_send_pczt(
+                &self,
+                pczt: pczt::Pczt,
+                usk: super::UnifiedSpendingKey,
+                seed_fp: SeedFingerprint,
+                sapling_proof_gen_key: Option<ProofGenerationKey>,
+            ) -> Result<String, Error> {
+                let proof_gen_key = sapling_proof_gen_key.map(Into::into);
+
+                // Sign the PCZT
+                let signed_pczt = pczt_sign_inner(self.inner.network, pczt, usk.into(), seed_fp.into()).await?;
+
+                // Prove the PCZT locally.
+                let proved_pczt = self.inner.pczt_prove(signed_pczt, proof_gen_key).await?;
+
+                // Send the proven PCZT
+                let txid = self.inner.pczt_send(proved_pczt).await?;
+                Ok(txid)
+            }
+
+            pub async fn get_latest_block(&self) -> Result<u64, Error> {
+                self.inner.client.clone()
+                    .get_latest_block(ChainSpec {})
+                    .await
+                    .map(|response| response.into_inner().height)
+                    .map_err(Error::from)
+            }
         }
-
-        let account_id = AccountId::from(account_id);
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let result = self.inner.estimate_pczt_max_transfer(account_id, to_address, memo, marginal_fee_zats).await;
-        let (max_amount_zats, fee_zats) = self.diagnose_transfer_result(account_id, result).await?;
-
-        serde_wasm_bindgen::to_value(&MaxTransferEstimate {
-            max_amount_zats: max_amount_zats.to_string(),
-            fee_zats: fee_zats.to_string(),
-        })
-        .map_err(Error::from)
-    }
-
-    pub async fn estimate_pczt_max_transparent_transfer(
-        &self,
-        account_id: u32,
-        to_address: String,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-    ) -> Result<JsValue, Error> {
-        #[derive(Serialize)]
-        #[serde(rename_all = "camelCase")]
-        struct MaxTransferEstimate {
-            max_amount_zats: String,
-            fee_zats: String,
-        }
-
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let (max_amount_zats, fee_zats) = self
-            .inner
-            .estimate_pczt_max_transparent_transfer(AccountId::from(account_id), to_address, memo, marginal_fee_zats)
-            .await?;
-
-        serde_wasm_bindgen::to_value(&MaxTransferEstimate {
-            max_amount_zats: max_amount_zats.to_string(),
-            fee_zats: fee_zats.to_string(),
-        })
-        .map_err(Error::from)
-    }
-
-    pub async fn estimate_pczt_shield_fee(&self, account_id: u32, marginal_fee_zats: u64) -> Result<u64, Error> {
-        self.inner.estimate_pczt_shield_fee(account_id.into(), marginal_fee_zats).await
-    }
-
-    /// Sign, prove locally, and send a PCZT transaction.
-    ///
-    /// This helper method encapsulates the common workflow of:
-    /// 1. Signing a PCZT with the provided spending key
-    /// 2. Proving the PCZT locally
-    /// 3. Sending the proven PCZT to the network
-    ///
-    /// # Arguments
-    /// * `pczt` - The PCZT to process
-    /// * `usk` - Unified spending key for signing
-    /// * `seed_fp` - Seed fingerprint for signing
-    /// * `sapling_proof_gen_key` - Optional Sapling proof generation key
-    ///
-    /// # Returns
-    /// Transaction ID string on success
-    async fn sign_prove_and_send_pczt(
-        &self,
-        pczt: pczt::Pczt,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-    ) -> Result<String, Error> {
-        let proof_gen_key = sapling_proof_gen_key.map(Into::into);
-
-        // Sign the PCZT
-        let signed_pczt = pczt_sign_inner(self.inner.network, pczt, usk.into(), seed_fp.into()).await?;
-
-        // Prove the PCZT locally.
-        let proved_pczt = self.inner.pczt_prove(signed_pczt, proof_gen_key).await?;
-
-        // Send the proven PCZT
-        let txid = self.inner.pczt_send(proved_pczt).await?;
-        Ok(txid)
-    }
-
-    pub async fn get_latest_block(&self) -> Result<u64, Error> {
-        self.client()
-            .get_latest_block(ChainSpec {})
-            .await
-            .map(|response| response.into_inner().height)
-            .map_err(Error::from)
-    }
+    };
 }
 
-#[wasm_bindgen]
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+impl_web_wallet!(wasm_bindgen);
+#[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+impl_web_wallet!();
+
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub struct Proposal {
     inner: zcash_client_backend::proposal::Proposal<StandardFeeRule, NoteRef>,
 }
@@ -1152,7 +1185,7 @@ impl From<Proposal> for zcash_client_backend::proposal::Proposal<StandardFeeRule
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-#[wasm_bindgen(inspectable)]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen(inspectable))]
 pub struct WalletSummary {
     account_balances: Vec<(u32, AccountBalance)>,
     pub chain_tip_height: u32,
@@ -1163,13 +1196,23 @@ pub struct WalletSummary {
     pub next_ironwood_subtree_index: u64,
 }
 
-#[wasm_bindgen]
-impl WalletSummary {
-    #[wasm_bindgen(getter)]
-    pub fn account_balances(&self) -> Result<JsValue, Error> {
-        serde_wasm_bindgen::to_value(&self.account_balances).map_err(Error::from)
-    }
+// Keep wasm-bindgen parameter and method metadata visible to the outer macro.
+macro_rules! impl_wallet_summary {
+    ($($binding:ident)?) => {
+        $(#[$binding])?
+        impl WalletSummary {
+            $(#[$binding(getter)])?
+            pub fn account_balances(&self) -> Result<BindingValue, Error> {
+                crate::bindgen::value::to_value(&self.account_balances).map_err(Error::from)
+            }
+        }
+    };
 }
+
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
+impl_wallet_summary!(wasm_bindgen);
+#[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+impl_wallet_summary!();
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AccountBalance {

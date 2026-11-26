@@ -5,7 +5,8 @@ pub mod mnemonic_core;
 pub mod pczt;
 pub mod requests;
 pub mod sign;
-#[cfg(all(feature = "voting", target_arch = "wasm32"))]
+pub(crate) mod value;
+#[cfg(all(feature = "voting", any(target_arch = "wasm32", feature = "native-sdk")))]
 pub mod voting;
 pub mod wallet;
 

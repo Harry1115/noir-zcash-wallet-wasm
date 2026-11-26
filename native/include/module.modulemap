@@ -1,0 +1,4 @@
+module ZcashWallet {
+    header "zcash_wallet.h"
+    export *
+}

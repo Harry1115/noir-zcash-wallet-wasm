@@ -3453,6 +3453,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tonic-web"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29453d84de05f4f1b573db22e6f9f6c95c189a6089a440c9a098aa9dea009299"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "http",
+ "http-body",
+ "pin-project",
+ "tokio-stream",
+ "tonic",
+ "tower-layer",
+ "tower-service",
+ "tracing",
+]
+
+[[package]]
 name = "tonic-web-wasm-client"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4213,6 +4231,10 @@ dependencies = [
  "getrandom 0.2.16",
  "getrandom 0.4.3",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "js-sys",
  "nonempty",
  "orchard",
@@ -4235,6 +4257,7 @@ dependencies = [
  "tokio",
  "tokio_with_wasm",
  "tonic",
+ "tonic-web",
  "tonic-web-wasm-client-compat",
  "tracing",
  "tracing-subscriber",
@@ -4253,6 +4276,7 @@ dependencies = [
  "zcash_script",
  "zcash_transparent",
  "zcash_voting",
+ "zeroize",
  "zip32",
  "zip321",
 ]
@@ -4690,6 +4714,7 @@ version = "1.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97154e67e32c85465826e8bcc1c59429aaaf107c1e4a9e53c8d8ccd5eff88d0"
 dependencies = [
+ "serde",
  "zeroize_derive",
 ]
 
