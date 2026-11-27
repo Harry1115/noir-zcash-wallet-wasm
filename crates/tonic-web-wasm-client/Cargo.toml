@@ -3,7 +3,7 @@ name = "tonic-web-wasm-client-compat"
 version = "0.8.0"
 edition = "2024"
 publish = false
-license-file = "../../LICENSE.md"
+license = "Apache-2.0"
 
 [dependencies]
 http-body = "1"
