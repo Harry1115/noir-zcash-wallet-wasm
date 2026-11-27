@@ -44,11 +44,8 @@ the report.
 
 ## License
 
-NoirWallet-owned code is available under the [Business Source License 1.1](LICENSE.md)
-with no Additional Use Grant. Non-production use is allowed before the
-2029-01-01 Change Date; production use requires a separate license until the
-work changes to Apache-2.0 under the license terms. BUSL-1.1 is source-available,
-not an Open Source license before that change. Separately licensed third-party
-code retains its own notices and terms.
+Copyright © 2026 NoirWallet. NoirWallet-owned code and modifications are
+licensed under the [Apache License, Version 2.0](LICENSE.md). Separately licensed
+third-party code retains its own notices and terms.
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the identified
 upstream code and test materials; the source-provenance review is still open.
