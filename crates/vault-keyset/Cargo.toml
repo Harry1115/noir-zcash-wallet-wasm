@@ -2,7 +2,7 @@
 name = "vault-keyset"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 description = "KEYSET_SETUP for the FROST Secure Vault: group ak to FVK, address and UFVK"
 publish = false
 

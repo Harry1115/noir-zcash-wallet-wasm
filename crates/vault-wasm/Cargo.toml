@@ -2,7 +2,7 @@
 name = "vault-wasm"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 description = "JS bindings for the FROST Secure Vault protocol"
 publish = false
 
