@@ -37,6 +37,13 @@ fn err(e: impl core::fmt::Display) -> JsError {
     JsError::new(&e.to_string())
 }
 
+/// A JS `Error` with a stable `name`, so a caller classifies by code instead of parsing prose.
+pub(crate) fn named_error(name: &str, message: &str) -> JsValue {
+    let error = js_sys::Error::new(message);
+    error.set_name(name);
+    error.into()
+}
+
 fn to_js_bytes(bytes: &[u8]) -> js_sys::Uint8Array {
     js_sys::Uint8Array::from(bytes)
 }

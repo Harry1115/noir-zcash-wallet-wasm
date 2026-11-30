@@ -120,6 +120,36 @@ impl Keyset {
     }
 }
 
+/// Stable code for a review failure. Callers can test `error.name` instead of matching text.
+fn review_error_name(error: &pczt_signer_core::review::ReviewError) -> &'static str {
+    use pczt_signer_core::review::ReviewError as E;
+    match error {
+        E::InvalidViewingKey => "InvalidViewingKey",
+        E::MissingField { .. } => "MissingField",
+        E::Malformed { .. } => "Malformed",
+        E::SpendNotOurs { .. } => "SpendNotOurs",
+        E::NullifierMismatch { .. } => "NullifierMismatch",
+        E::MemoUnreadable { .. } => "MemoUnreadable",
+        E::OutputMismatch { .. } => "OutputMismatch",
+        E::BalanceMismatch { .. } => "BalanceMismatch",
+        E::Impossible { .. } => "Impossible",
+    }
+}
+
+/// Stable code for a signing-set failure.
+fn material_error_name(error: &pczt_signer_core::material::MaterialError) -> &'static str {
+    use pczt_signer_core::material::MaterialError as E;
+    match error {
+        E::RkMismatch { .. } => "RkMismatch",
+        E::AlphaCount { .. } => "AlphaCount",
+        E::MissingRk { .. } => "MissingRk",
+        E::Unreadable => "Unreadable",
+        E::ForeignSpend { .. } => "ForeignSpend",
+        E::UnsignedFiller { .. } => "UnsignedFiller",
+        E::NoRealSpends => "NoRealSpends",
+    }
+}
+
 /// PCZT handling the frontend needs around a signing session: shrink the request, read what to sign,
 /// put the signatures back.
 ///
@@ -193,12 +223,12 @@ impl PcztTools {
     /// Fails if an action is neither ours nor a valid filler: a non-zero spend whose `rk` is not
     /// `ak + alpha·G`, or a zero-value one that arrives unsigned.
     #[wasm_bindgen(js_name = signingSet)]
-    pub fn signing_set(bytes: &[u8], group_verifying_key: &[u8]) -> Result<js_sys::Uint8Array, JsError> {
+    pub fn signing_set(bytes: &[u8], group_verifying_key: &[u8]) -> Result<js_sys::Uint8Array, JsValue> {
         let ak: [u8; 32] = group_verifying_key
             .try_into()
-            .map_err(|_| JsError::new("group_verifying_key must be 32 bytes"))?;
-        let pczt = pczt::Pczt::parse(bytes).map_err(err)?;
-        let set = pczt_signer_core::material::select_signing_set(&pczt, &ak).map_err(err)?;
+            .map_err(|_| named_error("InvalidGroupKey", "group_verifying_key must be 32 bytes"))?;
+        let pczt = pczt::Pczt::parse(bytes).map_err(|e| named_error("InvalidPczt", &format!("{e:?}")))?;
+        let set = pczt_signer_core::material::select_signing_set(&pczt, &ak).map_err(|e| named_error(material_error_name(&e), &e.to_string()))?;
         let indices: Vec<u8> = set.real_indices().into_iter().map(|i| i as u8).collect();
         Ok(to_js_bytes(&indices))
     }
@@ -263,10 +293,10 @@ impl PcztTools {
     ///
     /// Fails wholesale if any check fails: there is no "partially reviewed" result to approve.
     #[wasm_bindgen]
-    pub fn review(bytes: &[u8], fvk: &[u8]) -> Result<js_sys::Array, JsError> {
-        let fvk: [u8; 96] = fvk.try_into().map_err(|_| JsError::new("fvk must be 96 bytes"))?;
-        let pczt = pczt::Pczt::parse(bytes).map_err(err)?;
-        let reviewed = pczt_signer_core::review::review(&pczt, &fvk).map_err(err)?;
+    pub fn review(bytes: &[u8], fvk: &[u8]) -> Result<js_sys::Array, JsValue> {
+        let fvk: [u8; 96] = fvk.try_into().map_err(|_| named_error("InvalidViewingKey", "fvk must be 96 bytes"))?;
+        let pczt = pczt::Pczt::parse(bytes).map_err(|e| named_error("InvalidPczt", &format!("{e:?}")))?;
+        let reviewed = pczt_signer_core::review::review(&pczt, &fvk).map_err(|e| named_error(review_error_name(&e), &e.to_string()))?;
 
         let mut digest = sha2::Sha256::new();
         digest.update(bytes);

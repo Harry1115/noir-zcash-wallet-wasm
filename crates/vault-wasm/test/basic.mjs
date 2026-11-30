@@ -910,6 +910,15 @@ check("review: a payment plus change returns indices and header, not just totals
   // `review` is `[digest, outputs, spends, sentTotal, changeTotal, fee, header]`, and every spend row starts
   // with its bundle index.
   assert(typeof PcztTools.review === "function", "review is exported");
+
+  // Failures carry a stable `name`, so a caller classifies by code instead of matching prose.
+  let named = null;
+  try {
+    PcztTools.review(new Uint8Array(), new Uint8Array(96));
+  } catch (error) {
+    named = error.name;
+  }
+  assert(named === "InvalidPczt", `expected InvalidPczt, got ${named}`);
   assert(typeof PcztTools.signingSet === "function", "signingSet is exported");
   assert(typeof PcztTools.check_action_bindings === "function", "binding check is exported");
 });
