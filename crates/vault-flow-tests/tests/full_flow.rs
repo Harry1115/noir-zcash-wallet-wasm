@@ -320,6 +320,21 @@ fn finalizing_the_same_signed_pczt_twice_keeps_the_txid() {
     }
 }
 
+/// A transaction that is already signed for our key must not be offered for signing again.
+///
+/// `select_signing_set` refuses it rather than returning a set that includes a spend we already signed —
+/// which would mean a coordinator replaying a request, or asking twice for the same share.
+#[test]
+fn an_already_signed_spend_is_not_offered_for_signing_again() {
+    let (signed, group_key) = signed_pczt_with_key();
+    let err = pczt_signer_core::material::select_signing_set(&signed, &group_key)
+        .expect_err("the spends are already signed for this key");
+    assert!(
+        matches!(err, pczt_signer_core::material::MaterialError::AlreadySigned { .. }),
+        "{err:?}"
+    );
+}
+
 /// Extract a signed PCZT into `(txid, bytes)`.
 fn extract(signed: &Pczt) -> (zcash_protocol::TxId, Vec<u8>) {
     let finalized = pczt::roles::spend_finalizer::SpendFinalizer::new(signed.clone())
@@ -336,6 +351,11 @@ fn extract(signed: &Pczt) -> (zcash_protocol::TxId, Vec<u8>) {
 
 /// Run the whole ceremony and return the signed (not finalized) PCZT.
 fn signed_pczt() -> Pczt {
+    signed_pczt_with_key().0
+}
+
+/// The same, with the group key that signed it.
+fn signed_pczt_with_key() -> (Pczt, [u8; 32]) {
     let (dkg, keyset, prepared) = coordinator_side_with_ak(2, 2);
     let ak = &keyset.group_verifying_key;
     let by_slot = roster(&dkg.identifiers);
@@ -377,7 +397,8 @@ fn signed_pczt() -> Pczt {
         coordinator.on_share(&share).expect("collect");
     }
     let signatures = coordinator.aggregate().expect("aggregate");
-    apply_material(prepared.kept, &material, &signatures).expect("apply")
+    let signed = apply_material(prepared.kept, &material, &signatures).expect("apply");
+    (signed, keyset.group_verifying_key)
 }
 
 fn coordinator_side_with_ak(participants: u16, threshold: u16) -> (DkgOut, VaultKeyset, Prepared) {

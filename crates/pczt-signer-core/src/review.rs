@@ -107,6 +107,11 @@ pub enum ReviewError {
     SpendNotOurs { action_index: u32 },
     /// The declared nullifier is not the one the note the PCZT describes produces.
     NullifierMismatch { action_index: u32 },
+    /// A spend carries `dummy_sk`, the key for a fabricated note.
+    ///
+    /// The PCZT specification tells signers to reject such transactions: the field exists only between the
+    /// creator and the IO finalizer, and a finalized PCZT never has it.
+    DummySpendKey { action_index: u32 },
     /// A non-zero output's memo could not be recovered.
     ///
     /// The review cannot show what the recipient will read, so it is not a result anyone can approve. Padding
@@ -131,6 +136,7 @@ impl core::fmt::Display for ReviewError {
                 write!(f, "action {action_index}: the spent note is not in this vault")
             }
             Self::NullifierMismatch { action_index } => write!(f, "action {action_index}: the declared nullifier is not the one this note produces"),
+            Self::DummySpendKey { action_index } => write!(f, "action {action_index}: the PCZT still carries dummy_sk, so it has not been finalized"),
             Self::MemoUnreadable { action_index } => write!(f, "action {action_index}: the output's memo could not be recovered, so it cannot be approved"),
             Self::OutputMismatch { action_index } => write!(f, "action {action_index}: the displayed recipient and amount do not match the commitment"),
             Self::BalanceMismatch { declared, committed } => write!(f, "declared values balance to {declared}, the bundle's value balance is {committed}"),
@@ -144,6 +150,10 @@ impl std::error::Error for ReviewError {}
 /// One spend's plaintext, read through the Orchard oracle.
 struct SpendFacts {
     nullifier: [u8; 32],
+    /// The action's randomizer, needed to check that our key authorized this spend.
+    alpha: [u8; 32],
+    /// Whether a spend authorization signature is already present.
+    signed: bool,
     value: u64,
     recipient: [u8; 43],
     rho: Rho,
@@ -158,10 +168,14 @@ struct SpendFacts {
 /// the commitment that actually gets signed.
 pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> {
     let fvk = FullViewingKey::from_bytes(fvk_bytes).ok_or(ReviewError::InvalidViewingKey)?;
+    // The group key this viewing key belongs to; every "is this action ours" check below derives from it.
+    let mut fvk_ak = [0u8; 32];
+    fvk_ak.copy_from_slice(&fvk_bytes[..32]);
 
     // Spends are read through the Verifier role because that is the only public path to the Orchard
     // protocol types carrying the note fields. It is the same oracle the coordinator uses for `alpha`.
     let mut spend_facts: Vec<SpendFacts> = Vec::new();
+    use ff::PrimeField;
     let mut memos: Vec<MemoReview> = vec![MemoReview::NotReadable; pczt.ironwood().actions().len()];
     let mut spend_error: Option<ReviewError> = None;
     Verifier::new(pczt.clone())
@@ -177,8 +191,19 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
                     });
                     return Ok(());
                 };
+                let Some(alpha) = spend.alpha() else {
+                    spend_error = Some(ReviewError::MissingField {
+                        action_index: index,
+                        field: "spend alpha",
+                    });
+                    return Ok(());
+                };
+                let mut alpha_bytes = [0u8; 32];
+                alpha_bytes.copy_from_slice(&alpha.to_repr());
                 spend_facts.push(SpendFacts {
                     nullifier: spend.nullifier().to_bytes(),
+                    alpha: alpha_bytes,
+                    signed: spend.spend_auth_sig().is_some(),
                     value: value.inner(),
                     recipient: recipient.to_raw_address_bytes(),
                     rho: *rho,
@@ -225,19 +250,33 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
             action_index: index,
             field: "spend recipient",
         })?;
-        // A spend outside our viewing scope is normally a rejection: a transaction that touches notes this
-        // signer cannot account for is exactly what the review exists to refuse.
-        //
-        // The exception is padding. An Orchard bundle has one spend and one output per action, so a
-        // transaction that pays two addresses needs a filler spend with zero value. Those are not ours and
-        // never will be. Skipping them is safe because a zero-value spend moves nothing: it cannot shift the
-        // balance, and the action's output is still checked against its own commitment below.
-        let ours = fvk.scope_for_address(&spend_address).is_some();
-        if !ours {
+        // The PCZT must not still carry a fabricated note's key: that only exists before finalization.
+        if action.spend().dummy_sk().is_some() {
+            return Err(ReviewError::DummySpendKey { action_index: index });
+        }
+
+        // "Ours" is decided by the key, not by the plaintext fields: this action is ours only if its `rk`
+        // really is the viewing key's `ak` randomized by the action's own alpha. A PCZT built for another
+        // group cannot pass this even when its plaintext fields look plausible.
+        let expected_rk = frost_vault_core::threshold::randomized_verifying_key(&fvk_ak, &facts.alpha).map_err(|_| ReviewError::Malformed {
+            action_index: index,
+            field: "spend alpha",
+        })?;
+        let in_scope = fvk.scope_for_address(&spend_address).is_some();
+        if expected_rk != *action.spend().rk() {
+            // Not our key. It may only be an inert filler: no value moved, already signed by whoever built it.
+            // That exception cannot extend to a non-zero spend, which would be a spend we cannot account for.
             if facts.value != 0 {
                 return Err(ReviewError::SpendNotOurs { action_index: index });
             }
+            if !facts.signed {
+                return Err(ReviewError::SpendNotOurs { action_index: index });
+            }
             padding = true;
+        } else if !in_scope {
+            // Our key authorized a spend whose note address is outside this viewing key. That is a
+            // contradiction no legitimate builder produces, so it is refused rather than displayed.
+            return Err(ReviewError::SpendNotOurs { action_index: index });
         }
 
         if !padding {

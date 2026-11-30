@@ -226,6 +226,29 @@ pub(super) enum WalletCall {
         birthday_height: Option<u32>,
         key_source: Option<String>,
     },
+    /// Import a FROST vault account: a UFVK with no ZIP-32 derivation.
+    CreateAccountUfvkExternal {
+        account_name: String,
+        ufvk: String,
+        birthday_height: Option<u32>,
+        key_source: Option<String>,
+    },
+    /// Prove a signed PCZT without broadcasting it.
+    PcztProve {
+        pczt: Vec<u8>,
+    },
+    /// Finalize and store a proved PCZT without broadcasting it; returns the txid.
+    PcztStore {
+        pczt: Vec<u8>,
+    },
+    /// The stored transaction's raw bytes, or null when the wallet has no record of the txid.
+    GetStoredTransactionBytes {
+        txid: String,
+    },
+    /// Store a proved PCZT and return `{ txId, rawTxSha256, rawTxLen, network }`.
+    PcztStoreDetailed {
+        pczt: Vec<u8>,
+    },
 }
 
 impl WalletCall {
@@ -547,6 +570,16 @@ impl WalletCall {
                     .create_account_ufvk(&account_name, &ufvk, &seed_fingerprint, account_hd_index, birthday_height, key_source)
                     .await?,
             ),
+            Self::CreateAccountUfvkExternal {
+                account_name,
+                ufvk,
+                birthday_height,
+                key_source,
+            } => encode(wallet.create_account_ufvk_external(&account_name, &ufvk, birthday_height, key_source).await?),
+            Self::PcztProve { pczt } => encode(wallet.pczt_prove(Pczt::from_bytes(&pczt)?).await?.serialize()?),
+            Self::PcztStore { pczt } => encode(wallet.pczt_store(Pczt::from_bytes(&pczt)?).await?),
+            Self::GetStoredTransactionBytes { txid } => encode(wallet.get_stored_transaction_bytes(txid).await?),
+            Self::PcztStoreDetailed { pczt } => encode(wallet.pczt_store_detailed(Pczt::from_bytes(&pczt)?).await?),
         }
     }
 }

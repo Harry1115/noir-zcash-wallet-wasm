@@ -1333,7 +1333,7 @@ where
         let prover = get_prover();
         let orchard_circuit_version = orchard_circuit_version_for_pczt(&pczt)?;
 
-        let total_start = js_sys::Date::now();
+        let total_start = crate::clock::now_ms();
         let mut prover_instance = Prover::new(pczt);
 
         // Time Orchard proof generation
@@ -1342,11 +1342,11 @@ where
             let orchard_proving_key = get_orchard_proving_key(orchard_circuit_version);
 
             tracing::info!("🔧 Starting Orchard proof generation...");
-            let orchard_start = js_sys::Date::now();
+            let orchard_start = crate::clock::now_ms();
             prover_instance = prover_instance
                 .create_orchard_proof(UnwrapErr(SysRng), orchard_proving_key)
                 .map_err(|e| Error::PcztProve(format!("Failed to create Orchard proof: {e:?}")))?;
-            orchard_elapsed = (js_sys::Date::now() - orchard_start) / 1000.0;
+            orchard_elapsed = (crate::clock::now_ms() - orchard_start) / 1000.0;
             tracing::info!("✅ Orchard proof completed in {:.2}s", orchard_elapsed);
         }
 
@@ -1356,25 +1356,25 @@ where
             let orchard_proving_key = get_orchard_proving_key(orchard_circuit_version);
 
             tracing::info!("🔧 Starting Ironwood proof generation...");
-            let ironwood_start = js_sys::Date::now();
+            let ironwood_start = crate::clock::now_ms();
             prover_instance = prover_instance
                 .create_ironwood_proof(UnwrapErr(SysRng), orchard_proving_key)
                 .map_err(|e| Error::PcztProve(format!("Failed to create Ironwood proof: {e:?}")))?;
-            ironwood_elapsed = (js_sys::Date::now() - ironwood_start) / 1000.0;
+            ironwood_elapsed = (crate::clock::now_ms() - ironwood_start) / 1000.0;
             tracing::info!("✅ Ironwood proof completed in {:.2}s", ironwood_elapsed);
         }
 
         // Time Sapling proof generation
         tracing::info!("🔧 Starting Sapling proofs generation...");
-        let sapling_start = js_sys::Date::now();
+        let sapling_start = crate::clock::now_ms();
         prover_instance = prover_instance
             .create_sapling_proofs(UnwrapErr(SysRng), prover, prover)
             .map_err(|e| Error::PcztProve(format!("Failed to create Sapling proofs: {e:?}")))?;
-        let sapling_elapsed = (js_sys::Date::now() - sapling_start) / 1000.0;
+        let sapling_elapsed = (crate::clock::now_ms() - sapling_start) / 1000.0;
         tracing::info!("✅ Sapling proofs completed in {:.2}s", sapling_elapsed);
 
         let pczt = prover_instance.finish();
-        let total_elapsed = (js_sys::Date::now() - total_start) / 1000.0;
+        let total_elapsed = (crate::clock::now_ms() - total_start) / 1000.0;
         tracing::info!(
             "⏱️ Total proof generation: {:.2}s (Orchard: {:.2}s, Ironwood: {:.2}s, Sapling: {:.2}s)",
             total_elapsed,
@@ -1403,7 +1403,7 @@ where
 
         let orchard_verifying_key = get_orchard_verifying_key(orchard_circuit_version);
         tracing::info!("📤 Extracting and storing transaction from PCZT (no broadcast)...");
-        let start_time = js_sys::Date::now();
+        let start_time = crate::clock::now_ms();
         let txid = extract_and_store_transaction_from_pczt::<_, ()>(
             &mut *db,
             &WalletClock,
@@ -1413,7 +1413,7 @@ where
             Some(orchard_verifying_key),
         )
         .map_err(|e| Error::PcztSend(format!("Failed to extract and store transaction from PCZT: {e:?}")))?;
-        let elapsed_seconds = (js_sys::Date::now() - start_time) / 1000.0;
+        let elapsed_seconds = (crate::clock::now_ms() - start_time) / 1000.0;
         tracing::info!("⏱️ extract_and_store_transaction_from_pczt completed in {:.2} seconds", elapsed_seconds);
         tracing::info!("✅ Transaction stored with txid: {:?}", txid);
         drop(db);

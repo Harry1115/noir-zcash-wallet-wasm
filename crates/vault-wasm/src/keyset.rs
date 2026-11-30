@@ -129,6 +129,7 @@ fn review_error_name(error: &pczt_signer_core::review::ReviewError) -> &'static 
         E::Malformed { .. } => "Malformed",
         E::SpendNotOurs { .. } => "SpendNotOurs",
         E::NullifierMismatch { .. } => "NullifierMismatch",
+        E::DummySpendKey { .. } => "DummySpendKey",
         E::MemoUnreadable { .. } => "MemoUnreadable",
         E::OutputMismatch { .. } => "OutputMismatch",
         E::BalanceMismatch { .. } => "BalanceMismatch",
@@ -147,6 +148,7 @@ fn material_error_name(error: &pczt_signer_core::material::MaterialError) -> &'s
         E::ForeignSpend { .. } => "ForeignSpend",
         E::UnsignedFiller { .. } => "UnsignedFiller",
         E::NoRealSpends => "NoRealSpends",
+        E::AlreadySigned { .. } => "AlreadySigned",
     }
 }
 

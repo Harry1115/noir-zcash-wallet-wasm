@@ -52,6 +52,11 @@ pub enum MaterialError {
     UnsignedFiller { action_index: u32 },
     /// No action spends a note of this group, so there is nothing for this signer to sign.
     NoRealSpends,
+    /// An action of ours already carries a spend authorization signature.
+    ///
+    /// A signer that is asked to sign a transaction that is already signed for its own key is being asked
+    /// twice — either a replay, or a coordinator that has already collected this share.
+    AlreadySigned { action_index: u32 },
 }
 
 impl core::fmt::Display for MaterialError {
@@ -64,6 +69,7 @@ impl core::fmt::Display for MaterialError {
             Self::ForeignSpend { action_index } => write!(f, "action {action_index}: the spend is not ours and is not a zero-value filler"),
             Self::UnsignedFiller { action_index } => write!(f, "action {action_index}: a zero-value spend that is not ours carries no signature"),
             Self::NoRealSpends => f.write_str("no action spends a note of this group"),
+            Self::AlreadySigned { action_index } => write!(f, "action {action_index}: this spend already carries a signature from our key"),
         }
     }
 }
@@ -167,6 +173,9 @@ pub fn select_signing_set(pczt: &Pczt, group_verifying_key: &[u8; 32]) -> Result
     for fact in facts {
         let expected = randomized_verifying_key(group_verifying_key, &fact.alpha).map_err(|_| MaterialError::RkMismatch { action_index: fact.index })?;
         if expected == fact.rk {
+            if fact.signed {
+                return Err(MaterialError::AlreadySigned { action_index: fact.index });
+            }
             set.real.push(SpendMaterial {
                 action_index: fact.index,
                 alpha: fact.alpha,
