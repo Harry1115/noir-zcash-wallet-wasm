@@ -770,9 +770,31 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
     Ok(bytes.to_vec())
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "native-sdk")))]
 async fn fetch_bytes(_url: &str, _timeout: Duration, _max_bytes: usize) -> Result<Vec<u8>, CdnError> {
     Err(CdnError::Unsupported("CDN HTTP fetch is only available in WASM builds".to_owned()))
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-sdk"))]
+async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<Vec<u8>, CdnError> {
+    use zcash_voting::platform::{HttpTransport, OwnedHttpRequest, RequestKind};
+
+    let response = crate::native_http::NativeHttp
+        .execute(OwnedHttpRequest {
+            method: "GET".into(),
+            url: url.into(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout_ms: timeout.as_millis().try_into().map_err(|_| CdnError::Invalid("invalid HTTP timeout".into()))?,
+            max_response_bytes: max_bytes,
+            kind: RequestKind::Idempotent,
+        })
+        .await
+        .map_err(|error| CdnError::Http(error.to_string()))?;
+    if response.status != 200 {
+        return Err(CdnError::Http(format!("GET {url} returned {}", response.status)));
+    }
+    Ok(response.body)
 }
 
 #[cfg(test)]

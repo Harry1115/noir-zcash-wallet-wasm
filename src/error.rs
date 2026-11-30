@@ -76,6 +76,9 @@ pub enum Error {
     TransactionNotFound(zcash_primitives::transaction::TxId),
     #[error("Error constructing ZIP321 transaction request: {0}")]
     Zip321(#[from] zcash_client_backend::zip321::Zip321Error),
+    #[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+    #[error("Invalid native JSON: {0}")]
+    NativeJson(#[from] serde_json::Error),
     #[error("serde wasm-bindgen error")]
     SerdeWasmBindgen(#[from] serde_wasm_bindgen::Error),
     #[error("Fail to parse TxIds")]
@@ -128,6 +131,13 @@ where
         Self::Sync(e.to_string())
     }
 }
+#[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+impl From<crate::voting::types::VotingApiError> for serde_json::Value {
+    fn from(error: crate::voting::types::VotingApiError) -> Self {
+        serde_json::json!({ "code": error.code.as_str(), "message": error.message })
+    }
+}
+
 #[cfg(all(feature = "voting", target_arch = "wasm32"))]
 impl From<crate::voting::types::VotingApiError> for wasm_bindgen::JsValue {
     fn from(value: crate::voting::types::VotingApiError) -> Self {

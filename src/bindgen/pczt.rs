@@ -11,7 +11,7 @@ use pczt::roles::{
 };
 use serde::Deserialize;
 
-use crate::*;
+use crate::{bindgen::value::BindingValue, *};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,7 +27,7 @@ struct LedgerActionSignature {
     spend_auth_sig: Vec<u8>,
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 #[derive(Clone, Debug)]
 pub struct Pczt(pczt::Pczt);
 
@@ -43,16 +43,16 @@ impl From<Pczt> for pczt::Pczt {
     }
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 impl Pczt {
     /// Returns a JSON object with the details of the Pczt.
-    pub fn to_json(&self) -> Result<JsValue, Error> {
-        serde_wasm_bindgen::to_value(&self.serialize()?).map_err(Error::from)
+    pub fn to_json(&self) -> Result<BindingValue, Error> {
+        crate::bindgen::value::to_value(&self.serialize()?).map_err(Error::from)
     }
 
     /// Returns a Pczt from a JSON object
-    pub fn from_json(s: JsValue) -> Result<Pczt, Error> {
-        let bytes: Vec<u8> = serde_wasm_bindgen::from_value(s).map_err(Error::from)?;
+    pub fn from_json(s: BindingValue) -> Result<Pczt, Error> {
+        let bytes: Vec<u8> = crate::bindgen::value::from_value(s).map_err(Error::from)?;
         Self::from_bytes(&bytes)
     }
 
@@ -106,14 +106,14 @@ impl Pczt {
     /// Produces the structured transaction consumed by Ledger's Zcash signer.
     /// The returned action-index arrays are retained by the wallet and bind the
     /// device's compact signature result back to the original PCZT actions.
-    pub fn to_ledger_signing_payload(&self, account_index: u32) -> Result<JsValue, Error> {
+    pub fn to_ledger_signing_payload(&self, account_index: u32) -> Result<BindingValue, Error> {
         let payload = crate::ledger_pczt::signing_payload(&self.0, Some(account_index)).map_err(|message| Error::PcztSign(message))?;
-        serde_wasm_bindgen::to_value(&payload).map_err(Error::from)
+        crate::bindgen::value::to_value(&payload).map_err(Error::from)
     }
 
     /// Verifies and applies signatures returned by Ledger's PCZT signer.
-    pub fn apply_ledger_signatures(&self, value: JsValue, account_index: u32) -> Result<Pczt, Error> {
-        let signatures: LedgerSignatures = serde_wasm_bindgen::from_value(value).map_err(Error::from)?;
+    pub fn apply_ledger_signatures(&self, value: BindingValue, account_index: u32) -> Result<Pczt, Error> {
+        let signatures: LedgerSignatures = crate::bindgen::value::from_value(value).map_err(Error::from)?;
         apply_ledger_signatures_inner(&self.0, signatures, account_index).map(Pczt)
     }
 

@@ -5,11 +5,18 @@
 use wasm_bindgen::prelude::*;
 
 pub mod bindgen;
+mod clock;
 mod compact_block_source;
 mod error;
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 mod init;
 mod ledger_pczt;
+#[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+mod native;
+#[cfg(all(feature = "native-sdk", not(target_arch = "wasm32")))]
+mod native_http;
 mod network;
+mod rpc;
 mod wallet;
 
 #[cfg(all(feature = "voting", target_arch = "wasm32"))]

@@ -1067,7 +1067,7 @@ where
         // We need a write lock for update_chain_tip, suggest_scan_ranges, etc.
         let mut db = self.db.write().await;
 
-        let t_stage0 = js_sys::Date::now();
+        let t_stage0 = crate::clock::now_ms();
 
         let tip_height = if refresh {
             Some(
@@ -1083,7 +1083,7 @@ where
         } else {
             None
         };
-        let t_after_tip = js_sys::Date::now();
+        let t_after_tip = crate::clock::now_ms();
 
         // Steps 1/2/2.5 are session-level state (subtree roots, chain tip,
         // transparent UTXOs) that do not change while replaying a bounded scan
@@ -1094,7 +1094,7 @@ where
             self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
         }
 
-        let t_sub = js_sys::Date::now();
+        let t_sub = crate::clock::now_ms();
 
         if let Some(tip_height) = tip_height {
             // 2. Update chain tip
@@ -1132,7 +1132,7 @@ where
             }
         }
 
-        let t_stage_setup = js_sys::Date::now();
+        let t_stage_setup = crate::clock::now_ms();
 
         // 4. Get next scan range
         let scan_ranges = db.suggest_scan_ranges().map_err(|e| Error::Generic(format!("{e}")))?;
@@ -1221,7 +1221,7 @@ where
         journal_data.extend_from_slice(&tree_state_bytes);
         journal_data.extend_from_slice(&blocks_bytes);
 
-        let t_stage_dl = js_sys::Date::now();
+        let t_stage_dl = crate::clock::now_ms();
 
         // 8. Now scan the blocks we just downloaded (with reorg handling)
         let db_cache = MemBlockCache::new();
@@ -1241,7 +1241,7 @@ where
             return Ok(None);
         }
 
-        let t_stage_scan = js_sys::Date::now();
+        let t_stage_scan = crate::clock::now_ms();
         if let Some(t) = timings {
             t[0] = t_sub - t_after_tip; // subtree roots
             t[1] = (t_after_tip - t_stage0) + (t_stage_setup - t_sub); // chain tip + UTXO refresh + verify

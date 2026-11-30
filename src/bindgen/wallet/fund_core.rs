@@ -10,7 +10,7 @@ pub(super) fn is_user_facing_shielded_address(address: &zcash_keys::address::Uni
     has_shielded_receiver && (address == default_address || address.transparent().is_none())
 }
 
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 impl WebWallet {
     /// Get addresses for an account
     ///
@@ -33,7 +33,7 @@ impl WebWallet {
     /// const addresses = await wallet.get_unified_addresses(accountId);
     /// // Display the selected address in the wallet UI; avoid logging account addresses.
     /// ```
-    pub async fn get_unified_addresses(&self, account_id: u32) -> Result<JsValue, Error> {
+    pub async fn get_unified_addresses(&self, account_id: u32) -> Result<BindingValue, Error> {
         use zcash_client_backend::data_api::Account;
         use zcash_keys::keys::UnifiedAddressRequest;
 
@@ -48,7 +48,7 @@ impl WebWallet {
         let address_index = crate::bindgen::mnemonic::transparent_address_index(&full_address, diversifier_index);
         let result = crate::bindgen::mnemonic::unified_addresses_from_full(&full_address, &self.inner.network, address_index);
 
-        Ok(serde_wasm_bindgen::to_value(&result)?)
+        Ok(crate::bindgen::value::to_value(&result)?)
     }
 
     /// Generate and persist the next shielded receiving address for an account.
@@ -64,7 +64,7 @@ impl WebWallet {
     /// # Returns
     ///
     /// Returns a UnifiedAddresses object. `transparent` and `address_index` will be null.
-    pub async fn get_next_shielded_address(&self, account_id: u32) -> Result<JsValue, Error> {
+    pub async fn get_next_shielded_address(&self, account_id: u32) -> Result<BindingValue, Error> {
         use zcash_client_backend::data_api::Account;
         use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest};
 
@@ -93,7 +93,7 @@ impl WebWallet {
             .ok_or_else(|| Error::Generic("Account cannot generate new addresses".into()))?;
         let result = crate::bindgen::mnemonic::unified_addresses_from_full(&address, &self.inner.network, None);
 
-        Ok(serde_wasm_bindgen::to_value(&result)?)
+        Ok(crate::bindgen::value::to_value(&result)?)
     }
 
     /// Import a watch-only spending account from an encoded UFVK (hardware wallet flow).

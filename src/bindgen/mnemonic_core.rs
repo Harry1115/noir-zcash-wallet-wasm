@@ -6,8 +6,10 @@
 use super::mnemonic::*;
 use super::*;
 use crate::Error;
+use crate::bindgen::value::BindingValue;
 use bip0039::{English, Mnemonic};
 use secrecy::Zeroize;
+#[cfg(not(all(feature = "native-sdk", not(target_arch = "wasm32"))))]
 use wasm_bindgen::prelude::*;
 
 pub(crate) fn unified_addresses_from_full<P>(address: &zcash_keys::address::UnifiedAddress, params: &P, address_index: Option<u32>) -> UnifiedAddresses
@@ -77,7 +79,7 @@ pub(crate) fn transparent_address_index(address: &zcash_keys::address::UnifiedAd
 ///     0    // first account
 /// );
 /// ```
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub fn mnemonic_to_spending_key(network: &str, phrase: &str, passphrase: &str, account_index: u32) -> Result<UnifiedSpendingKey, Error> {
     // Convert mnemonic to seed
     let mnemonic: Mnemonic<English> = Mnemonic::from_phrase(phrase).map_err(|_| Error::InvalidSeedPhrase)?;
@@ -110,7 +112,7 @@ pub fn mnemonic_to_spending_key(network: &str, phrase: &str, passphrase: &str, a
 ///     ""  // no passphrase
 /// );
 /// ```
-#[wasm_bindgen]
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
 pub fn mnemonic_to_seed_fingerprint(phrase: &str, passphrase: &str) -> Result<SeedFingerprint, Error> {
     // Convert mnemonic to seed
     let mnemonic: Mnemonic<English> = Mnemonic::from_phrase(phrase).map_err(|_| Error::InvalidSeedPhrase)?;
@@ -132,8 +134,8 @@ pub fn mnemonic_to_seed_fingerprint(phrase: &str, passphrase: &str) -> Result<Se
 /// * `passphrase` - Optional passphrase (use empty string "" if none)
 /// * `account_index` - The account index for HD derivation (usually 0)
 /// * `address_index` - The external transparent child address index
-#[wasm_bindgen]
-pub fn mnemonic_to_transparent_address(network: &str, phrase: &str, passphrase: &str, account_index: u32, address_index: u32) -> Result<JsValue, Error> {
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
+pub fn mnemonic_to_transparent_address(network: &str, phrase: &str, passphrase: &str, account_index: u32, address_index: u32) -> Result<BindingValue, Error> {
     use std::str::FromStr;
     use transparent::keys::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
     use zcash_client_backend::encoding::AddressCodec;
@@ -163,7 +165,7 @@ pub fn mnemonic_to_transparent_address(network: &str, phrase: &str, passphrase: 
         .map_err(|e| Error::Generic(format!("Failed to derive public key: {e:?}")))?;
     let pubkey = hex::encode(public_key.serialize_uncompressed());
 
-    Ok(serde_wasm_bindgen::to_value(&TransparentAddressInfo { address, pubkey })?)
+    Ok(crate::bindgen::value::to_value(&TransparentAddressInfo { address, pubkey })?)
 }
 
 /// Get all addresses (shielded unified, orchard, sapling, transparent) from a mnemonic phrase.
@@ -191,8 +193,8 @@ pub fn mnemonic_to_transparent_address(network: &str, phrase: &str, passphrase: 
 /// );
 /// // Display the selected receiver in the wallet UI; avoid logging account addresses.
 /// ```
-#[wasm_bindgen]
-pub fn mnemonic_to_addresses(network: &str, phrase: &str, passphrase: &str, account_index: u32) -> Result<JsValue, Error> {
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
+pub fn mnemonic_to_addresses(network: &str, phrase: &str, passphrase: &str, account_index: u32) -> Result<BindingValue, Error> {
     use std::str::FromStr;
     use zcash_keys::keys::UnifiedAddressRequest;
 
@@ -221,8 +223,8 @@ pub fn mnemonic_to_addresses(network: &str, phrase: &str, passphrase: &str, acco
 
     let result = unified_addresses_from_full(&address, &net, address_index);
 
-    // Convert to JsValue using serde_wasm_bindgen
-    Ok(serde_wasm_bindgen::to_value(&result)?)
+    // Convert to BindingValue using serde_wasm_bindgen
+    Ok(crate::bindgen::value::to_value(&result)?)
 }
 
 /// Parse a unified address string and extract individual receiver addresses.
@@ -245,8 +247,8 @@ pub fn mnemonic_to_addresses(network: &str, phrase: &str, passphrase: &str, acco
 /// );
 /// // Select the receiver needed by the payment flow; avoid logging addresses.
 /// ```
-#[wasm_bindgen]
-pub fn parse_unified_address(network: &str, unified_address: &str) -> Result<JsValue, Error> {
+#[cfg_attr(not(all(feature = "native-sdk", not(target_arch = "wasm32"))), wasm_bindgen)]
+pub fn parse_unified_address(network: &str, unified_address: &str) -> Result<BindingValue, Error> {
     use std::str::FromStr;
     use transparent::address::TransparentAddress;
     use zcash_address::unified::{self, Container, Encoding};
@@ -320,6 +322,6 @@ pub fn parse_unified_address(network: &str, unified_address: &str) -> Result<JsV
         address_index: None,
     };
 
-    // Convert to JsValue using serde_wasm_bindgen
-    Ok(serde_wasm_bindgen::to_value(&result)?)
+    // Convert to BindingValue using serde_wasm_bindgen
+    Ok(crate::bindgen::value::to_value(&result)?)
 }

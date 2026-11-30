@@ -1,9 +1,9 @@
 //! Vote-tree HTTP adapts the owned Fetch boundary without retaining JS values.
 
-use super::transport::BrowserFetchTransport;
+use super::PlatformTransport;
 use zcash_voting::platform::{HttpTransport, OwnedHttpRequest, RequestKind};
 
-impl zcash_voting::tree_sync::AsyncTransport for BrowserFetchTransport {
+impl zcash_voting::tree_sync::AsyncTransport for PlatformTransport {
     fn get(
         &self,
         url: String,
@@ -26,19 +26,19 @@ impl zcash_voting::tree_sync::AsyncTransport for BrowserFetchTransport {
                     status: response.status,
                     body: response.body,
                 })
-                .map_err(|_| zcash_voting::tree_sync::AsyncTransportError::Request("browser tree request failed".into()))
+                .map_err(|_| zcash_voting::tree_sync::AsyncTransportError::Request("vote tree request failed".into()))
         })
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = votingTestTreeFixture)]
 pub fn voting_test_tree_fixture() -> Vec<String> {
     let (leaf, root) = zcash_voting::tree_sync::browser_runtime_fixture();
     vec![leaf, root]
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = votingTestTreeSync)]
 pub async fn voting_test_tree_sync(base_url: String) -> Result<bool, wasm_bindgen::JsValue> {
     let failed = || super::types::VotingApiError::new(super::types::VotingErrorCode::ProofFailed);
@@ -56,7 +56,8 @@ pub async fn voting_test_tree_sync(base_url: String) -> Result<bool, wasm_bindge
         None,
     )
     .map_err(|_| failed())?;
-    let api = zcash_voting::tree_sync::AsyncHttpTreeSyncApi::new(base_url, round_id, std::sync::Arc::new(BrowserFetchTransport)).map_err(|_| failed())?;
+    let api =
+        zcash_voting::tree_sync::AsyncHttpTreeSyncApi::new(base_url, round_id, std::sync::Arc::new(PlatformTransport::default())).map_err(|_| failed())?;
     let height = zcash_voting::tree_sync::VoteTreeSync::new()
         .sync_with_async_api(&db, round_id, &api)
         .await
