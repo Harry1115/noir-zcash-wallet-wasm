@@ -59,6 +59,17 @@ fn build_pczt_with_memo(ak: &[u8; 32], honest: &FullViewingKey, thief_address: &
 }
 
 fn build_pczt_inner(ak: &[u8; 32], honest: &FullViewingKey, thief_address: &orchard::Address, memo: &[u8], sender_ovk_on_payment: bool) -> pczt::Pczt {
+    build_pczt_maybe_finalized(ak, honest, thief_address, memo, sender_ovk_on_payment, true)
+}
+
+fn build_pczt_maybe_finalized(
+    ak: &[u8; 32],
+    honest: &FullViewingKey,
+    thief_address: &orchard::Address,
+    memo: &[u8],
+    sender_ovk_on_payment: bool,
+    finalize: bool,
+) -> pczt::Pczt {
     let _ = ak;
     let network = Network::TestNetwork;
     let target_height = network.activation_height(NetworkUpgrade::Nu6_3).expect("NU6_3") + 1;
@@ -108,11 +119,12 @@ fn build_pczt_inner(ak: &[u8; 32], honest: &FullViewingKey, thief_address: &orch
         .expect("change");
 
     let result = builder.build_for_pczt(UnwrapErr(SysRng), &zip317::FeeRule::standard()).expect("build");
-    IoFinalizer::new(Creator::build_from_parts(result.pczt_parts).unwrap())
-        .finalize_io(UnwrapErr(SysRng))
-        .expect("finalize")
-        .clone()
-        .into()
+    let created = Creator::build_from_parts(result.pczt_parts).unwrap();
+    if !finalize {
+        // Straight from the creator: the fabricated spends still carry `dummy_sk`.
+        return created;
+    }
+    IoFinalizer::new(created).finalize_io(UnwrapErr(SysRng)).expect("finalize").clone().into()
 }
 
 #[test]
@@ -347,4 +359,67 @@ fn a_foreign_non_zero_spend_is_not_excused_as_padding() {
 
     let err = pczt_signer_core::material::select_signing_set(&pczt, &wrong).expect_err("with another group key nothing is ours");
     assert!(matches!(err, pczt_signer_core::material::MaterialError::ForeignSpend { .. }), "{err:?}");
+}
+
+#[test]
+fn an_unsigned_filler_spend_is_refused() {
+    // The filler exception is narrow on purpose: not our key, zero value, *and* already signed. Strip the
+    // filler's signature and the review must refuse, because nobody would be able to authorize that action.
+    let ak = [0x11u8; 32];
+    let honest = fvk_for(&ak, 7);
+    let fake = fvk_for(&ak, 0x22);
+    let pczt = build_pczt_with_memo(&ak, &honest, &fake.address_at(0u32, Scope::External), b"");
+
+    // Find the action that is already signed but is not ours, and clear its signature.
+    let unsigned = pczt::roles::redactor::Redactor::new(pczt)
+        .redact_ironwood_with(|mut bundle| bundle.redact_actions(|mut actions| actions.clear_spend_auth_sig()))
+        .finish();
+
+    let err = review(&unsigned, &honest.to_bytes()).expect_err("an unsigned filler cannot be approved");
+    assert!(matches!(err, ReviewError::SpendNotOurs { .. }), "{err:?}");
+}
+
+#[test]
+fn a_user_address_must_name_the_receiver() {
+    // Set by the wallet's creator when it builds a payment; a hand-built PCZT has none, which is allowed.
+    // What is not allowed is a *wrong* one, so the check is exercised directly.
+    let ak = [0x11u8; 32];
+    let honest = fvk_for(&ak, 7);
+    let receiver = honest.address_at(0u32, Scope::External).to_raw_address_bytes();
+    let other = fvk_for(&ak, 0x22).address_at(0u32, Scope::External).to_raw_address_bytes();
+
+    // The vault's own address, encoded as a UA with just that receiver.
+    let ua = {
+        use zcash_address::unified::{Address as UnifiedAddress, Encoding, Receiver, Revision, Uitem};
+        UnifiedAddress::try_from_items(Revision::R0, vec![Uitem::Data(Receiver::Orchard(receiver))])
+            .expect("an Orchard-only UA")
+            .encode(&zcash_protocol::consensus::Network::TestNetwork.network_type())
+    };
+    let wrong_ua = {
+        use zcash_address::unified::{Address as UnifiedAddress, Encoding, Receiver, Revision, Uitem};
+        UnifiedAddress::try_from_items(Revision::R0, vec![Uitem::Data(Receiver::Orchard(other))])
+            .expect("an Orchard-only UA")
+            .encode(&zcash_protocol::consensus::Network::TestNetwork.network_type())
+    };
+
+    assert!(pczt_signer_core::review::user_address_names(&ua, &receiver));
+    assert!(!pczt_signer_core::review::user_address_names(&wrong_ua, &receiver));
+    assert!(!pczt_signer_core::review::user_address_names("not-a-ua", &receiver));
+}
+
+#[test]
+fn a_pczt_that_still_carries_dummy_sk_is_refused() {
+    // `dummy_sk` exists only between the creator and the IO finalizer, and the PCZT specification tells
+    // signers to reject it. A PCZT taken straight from the creator keeps it, which is the only way to reach
+    // this branch: every finalized fixture has the field cleared.
+    let ak = [0x11u8; 32];
+    let honest = fvk_for(&ak, 7);
+    let fake = fvk_for(&ak, 0x22);
+    let unfinalized = build_pczt_maybe_finalized(&ak, &honest, &fake.address_at(0u32, Scope::External), b"", false, false);
+
+    let carries_dummy_sk = unfinalized.ironwood().actions().iter().any(|action| action.spend().dummy_sk().is_some());
+    assert!(carries_dummy_sk, "the creator must leave dummy_sk behind for this test to mean anything");
+
+    let err = review(&unfinalized, &honest.to_bytes()).expect_err("an unfinalized PCZT cannot be approved");
+    assert!(matches!(err, ReviewError::DummySpendKey { .. }), "{err:?}");
 }

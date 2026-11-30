@@ -357,7 +357,7 @@ fn review_pins_every_output_to_its_commitment() {
 }
 
 #[test]
-fn review_refuses_a_spend_whose_nullifier_does_not_follow_from_its_fields() {
+fn review_refuses_a_spend_whose_plaintext_does_not_follow_from_its_fields() {
     use pczt_signer_core::review::{review, ReviewError};
 
     let mut rng = FrostRng;
@@ -384,8 +384,17 @@ fn review_refuses_a_spend_whose_nullifier_does_not_follow_from_its_fields() {
     bytes[at..at + needle.len()].copy_from_slice(&doctored_value);
 
     let doctored = Pczt::parse(&bytes).expect("the doctored PCZT is still structurally valid");
-    let err = review(&doctored, &fixture_fvk(&ak)).expect_err("the nullifier no longer follows");
-    assert!(matches!(err, ReviewError::NullifierMismatch { action_index: 0 }), "{err:?}");
+    let err = review(&doctored, &fixture_fvk(&ak)).expect_err("a doctored amount cannot pass");
+    // Two independent checks reject this: `cv_net` stops opening to the action's own values, and the
+    // nullifier stops following from the rebuilt note. Either one is a refusal; pinning exactly one would
+    // make the test depend on which check happens to run first.
+    assert!(
+        matches!(
+            err,
+            ReviewError::ValueCommitmentMismatch { action_index: 0 } | ReviewError::NullifierMismatch { action_index: 0 }
+        ),
+        "{err:?}"
+    );
 
     // And the undoctored one still passes, so the check is not simply always failing.
     assert!(review(&pczt, &fixture_fvk(&ak)).is_ok());

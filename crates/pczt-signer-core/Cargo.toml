@@ -20,6 +20,8 @@ zcash_protocol = { path = "../../librustzcash/components/zcash_protocol", defaul
 orchard = { version = "0.16", default-features = false, features = ["std"] }
 # Memo recovery: the note-encryption primitives an output's memo is decrypted with.
 zcash_note_encryption = { version = "0.5", default-features = false }
+# Only to decode a declared unified address when the PCZT carries one.
+zcash_address = { path = "../../librustzcash/components/zcash_address", default-features = false }
 ff = "0.14"
 
 [dev-dependencies]

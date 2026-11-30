@@ -107,6 +107,10 @@ pub enum ReviewError {
     SpendNotOurs { action_index: u32 },
     /// The declared nullifier is not the one the note the PCZT describes produces.
     NullifierMismatch { action_index: u32 },
+    /// An action's `cv_net` does not open to its own values and trapdoor.
+    ValueCommitmentMismatch { action_index: u32 },
+    /// A declared `user_address` does not contain the output's actual receiver.
+    UserAddressMismatch { action_index: u32 },
     /// A spend carries `dummy_sk`, the key for a fabricated note.
     ///
     /// The PCZT specification tells signers to reject such transactions: the field exists only between the
@@ -136,6 +140,8 @@ impl core::fmt::Display for ReviewError {
                 write!(f, "action {action_index}: the spent note is not in this vault")
             }
             Self::NullifierMismatch { action_index } => write!(f, "action {action_index}: the declared nullifier is not the one this note produces"),
+            Self::ValueCommitmentMismatch { action_index } => write!(f, "action {action_index}: cv_net does not match the action's values and trapdoor"),
+            Self::UserAddressMismatch { action_index } => write!(f, "action {action_index}: the declared user address does not contain the actual receiver"),
             Self::DummySpendKey { action_index } => write!(f, "action {action_index}: the PCZT still carries dummy_sk, so it has not been finalized"),
             Self::MemoUnreadable { action_index } => write!(f, "action {action_index}: the output's memo could not be recovered, so it cannot be approved"),
             Self::OutputMismatch { action_index } => write!(f, "action {action_index}: the displayed recipient and amount do not match the commitment"),
@@ -181,6 +187,30 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
     Verifier::new(pczt.clone())
         .with_ironwood::<(), _>(|bundle| {
             for (index, action) in bundle.actions().iter().enumerate() {
+                // The per-action value commitment must open to this action's own values. Without this a
+                // coordinator could show one amount while committing to another. Missing inputs are reported
+                // as missing fields rather than as mismatches: an unverifiable PCZT is a different complaint
+                // from a lying one.
+                let missing = if action.output().value().is_none() {
+                    Some(("output value", action.output().value().is_none()))
+                } else if action.spend().value().is_none() {
+                    Some(("spend value", true))
+                } else if action.rcv().is_none() {
+                    Some(("spend rcv", true))
+                } else {
+                    None
+                };
+                if let Some((field, _)) = missing {
+                    spend_error = Some(ReviewError::MissingField {
+                        action_index: index as u32,
+                        field,
+                    });
+                    return Ok(());
+                }
+                if action.verify_cv_net().is_err() {
+                    spend_error = Some(ReviewError::ValueCommitmentMismatch { action_index: index as u32 });
+                    return Ok(());
+                }
                 memos[index] = recover_memo(action);
                 let index = index as u32;
                 let spend = action.spend();
@@ -355,6 +385,14 @@ pub fn review(pczt: &Pczt, fvk_bytes: &[u8; 96]) -> Result<Review, ReviewError> 
             return Err(ReviewError::OutputMismatch { action_index: index });
         }
 
+        // A declared user address must name the output's actual receiver. Absent is allowed: a PCZT that
+        // was not produced by the wallet's creator carries none, and the receiver is bound by `cmx` anyway.
+        if let Some(declared) = out.user_address() {
+            if !user_address_names(declared, &out_recipient) {
+                return Err(ReviewError::UserAddressMismatch { action_index: index });
+            }
+        }
+
         let is_change = fvk.scope_for_address(&out_address).is_some();
         let memo = memos.get(index as usize).cloned().unwrap_or(MemoReview::NotReadable);
         // A payment whose memo cannot be read is not something a user can approve: they would be shown an
@@ -430,6 +468,18 @@ pub fn scope_of(fvk_bytes: &[u8; 96], recipient: &[u8; 43]) -> Option<Scope> {
     let fvk = FullViewingKey::from_bytes(fvk_bytes)?;
     let address = Option::<Address>::from(Address::from_raw_address_bytes(recipient))?;
     fvk.scope_for_address(&address)
+}
+
+/// Whether a declared unified address names this raw Orchard receiver.
+///
+/// Exposed so the parser can be tested directly: a PCZT only carries `user_address` when the wallet's own
+/// creator wrote it, so a hand-built fixture cannot exercise the branch end to end.
+pub fn user_address_names(declared: &str, raw_receiver: &[u8; 43]) -> bool {
+    use zcash_address::unified::{Address as UnifiedAddress, Encoding, Receiver};
+    let Ok((_, _, parsed)) = UnifiedAddress::decode(declared) else {
+        return false;
+    };
+    parsed.contains_receiver(&Receiver::Orchard(*raw_receiver))
 }
 
 /// Decrypt an output's memo from the parsed action.
