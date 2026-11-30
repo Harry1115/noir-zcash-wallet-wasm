@@ -1,0 +1,62 @@
+[package]
+name = "noir-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+rand_core = { version = "0.6", features = ["getrandom"] }
+uniffi = "0.29"
+thiserror = "2"
+orchard = { version = "0.16", default-features = false }
+zcash_address = { version = "0.14.0", default-features = false }
+zcash_protocol = { version = "0.11", default-features = false }
+pczt = { version = "0.10", default-features = false, features = ["orchard", "sapling", "transparent", "signer"] }
+zeroize = "1"
+snow = { version = "0.9", default-features = false, features = ["default-resolver"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# 与同一仓库里的合约侧 crate 同源。基线见本文件末尾的注释；跨端联调要求两端在同一提交上，
+# 否则 round 2 会报 "unsupported DKG broadcast format"。
+frost-vault-core = { path = "../frost-vault-core" }
+pczt-signer-core = { path = "../pczt-signer-core" }
+vault-keyset = { path = "../vault-keyset" }
+ur = "0.4"
+# 解析 ur 分片(只为读出每个分片由哪几个原始分片组成,统计还原进度);版本与 ur 依赖的一致
+minicbor = "0.19"
+# 只用来按名字引用 FROST 的 SigningShare / VerifyingShare 类型;版本与 frost-vault-core 保持一致
+reddsa = { version = "0.5.2", features = ["frost"] }
+
+[features]
+# 仅生成绑定时使用,不进入最终库
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+zcash_primitives = { version = "0.31", default-features = false, features = ["std"] }
+vault-fixtures = { path = "../vault-fixtures" }
+rand = { version = "0.10", features = ["sys_rng"] }
+pczt = { version = "0.10", default-features = false, features = ["std", "orchard", "signer", "io-finalizer", "zcp-builder"] }
+
+[patch.crates-io]
+pczt = { path = "../../librustzcash/pczt" }
+zcash_protocol = { path = "../../librustzcash/components/zcash_protocol" }
+zcash_transparent = { path = "../../librustzcash/zcash_transparent" }
+zcash_primitives = { path = "../../librustzcash/zcash_primitives" }
+zcash_keys = { path = "../../librustzcash/zcash_keys" }
+
+# 基线：本 crate 与仓库内 `crates/{frost-vault-core,pczt-signer-core,vault-keyset,vault-fixtures}`
+# 以及上方 `[patch.crates-io]` 指向的 `librustzcash` 一起交付。跨端联调时两端必须锁同一个提交。
+# 本 crate 单独构建（不在根 workspace 内），改动这些 crate 后必须重新生成 Cargo.lock 并重跑测试。

@@ -13,3 +13,5 @@ CLAUDE.md
 /playwright-report/
 /pkg*/
 /wasm-dist/
+# The migrated mobile crate builds its own artifacts here.
+/crates/noir-mobile/target

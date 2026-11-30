@@ -1,0 +1,7 @@
+# 本 crate 面向 Apple 平台（静态库 → xcframework），而仓库根的 `.cargo/config.toml` 把默认目标
+# 设成 wasm32 并带 wasm 专用 rustflags。就近的配置优先，所以这里只覆盖 `build.target`：
+# 本目录下的裸 `cargo build` / `cargo test` 走 Apple 目标，显式 `--target` 仍然可以覆盖它。
+#
+# Linux CI 上跑测试请显式指定目标：`cargo test --target x86_64-unknown-linux-gnu`。
+[build]
+target = "aarch64-apple-darwin"

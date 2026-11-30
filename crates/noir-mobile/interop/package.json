@@ -1,0 +1,13 @@
+{
+  "name": "noir-interop",
+  "private": true,
+  "type": "module",
+  "description": "iOS(noir-core) 与浏览器扩展的互通测试,只用于开发",
+  "dependencies": {
+    "@ngraveio/bc-ur": "1.1.13",
+    "buffer": "6.0.3"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
