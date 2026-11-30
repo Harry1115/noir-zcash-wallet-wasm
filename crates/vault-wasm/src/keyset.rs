@@ -130,6 +130,8 @@ fn review_error_name(error: &pczt_signer_core::review::ReviewError) -> &'static 
         E::SpendNotOurs { .. } => "SpendNotOurs",
         E::NullifierMismatch { .. } => "NullifierMismatch",
         E::DummySpendKey { .. } => "DummySpendKey",
+        E::ValueCommitmentMismatch { .. } => "ValueCommitmentMismatch",
+        E::UserAddressMismatch { .. } => "UserAddressMismatch",
         E::MemoUnreadable { .. } => "MemoUnreadable",
         E::OutputMismatch { .. } => "OutputMismatch",
         E::BalanceMismatch { .. } => "BalanceMismatch",
