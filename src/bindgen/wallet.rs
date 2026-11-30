@@ -327,6 +327,24 @@ macro_rules! impl_web_wallet {
                     .map(|id| *id)
             }
 
+            /// Import a spending account from a UFVK with no ZIP-32 derivation (FROST vault flow).
+            ///
+            /// Use this for a vault whose FVK was produced by a DKG rather than a seed. Unlike
+            /// [`Self::create_account_ufvk`] there is no `seed_fingerprint`/`account_hd_index` to pass, and
+            /// none is invented: the account is recorded as having no derivation.
+            pub async fn create_account_ufvk_external(
+                &self,
+                account_name: &str,
+                ufvk: &str,
+                birthday_height: Option<u32>,
+                key_source: Option<String>,
+            ) -> Result<u32, Error> {
+                self.inner
+                    .create_account_ufvk_external(account_name, ufvk, birthday_height, key_source.as_deref())
+                    .await
+                    .map(|id| *id)
+            }
+
             pub async fn sync(&self) -> Result<(), Error> {
                 // Record start time
                 let start_time = crate::clock::now_ms();
@@ -898,6 +916,75 @@ macro_rules! impl_web_wallet {
             ///
             /// # Returns
             /// Transaction ID string on success
+            /// Prove an externally signed PCZT **without sending it**.
+            ///
+            /// Hardware-wallet and vault accounts never hold Sapling notes, so no Sapling proof generation key
+            /// is needed.
+            ///
+            /// # Returns
+            /// The proved PCZT, ready for `pczt_store`
+            pub async fn pczt_prove(&self, pczt: WasmPczt) -> Result<WasmPczt, Error> {
+                let proved = self.inner.pczt_prove(pczt.into(), None).await?;
+                Ok(proved.into())
+            }
+
+            /// Finalize a proved PCZT and store the transaction, **without broadcasting**.
+            ///
+            /// This is the point where a caller can obtain a stable transaction id and the transaction itself
+            /// before anything reaches the network. After it returns, the transaction is in the wallet database
+            /// and can be submitted later by txid with `send_authorized_transactions` — including after a
+            /// restart, if the database itself survived.
+            ///
+            /// # Returns
+            /// Transaction ID string (lowercase hex, display order — the same order as `txid` on explorers)
+            pub async fn pczt_store(&self, pczt: WasmPczt) -> Result<String, Error> {
+                let txid = self.inner.pczt_store(pczt.into()).await?;
+                Ok(txid.to_string())
+            }
+
+            /// The raw bytes of a stored transaction, or `undefined` when the wallet has no record of it.
+            ///
+            /// Lets a caller persist the exact transaction next to its own intent record rather than depending
+            /// on the wallet database alone.
+            pub async fn get_stored_transaction_bytes(&self, txid: String) -> Result<Option<Vec<u8>>, Error> {
+                // `TxId`'s canonical hex is byte-reversed relative to its internal bytes, which is the order
+                // explorers and node RPCs use. Parsing with `from_bytes` here would silently look up a
+                // different transaction.
+                let txid = TxId::from_hex(txid.trim()).ok_or(Error::TxIdParse)?;
+                Ok(self.inner.stored_transaction_bytes(txid).await?)
+            }
+
+            /// Finalize a proved PCZT, store it, and return everything a caller must persist before submitting.
+            ///
+            /// Returns `{ txId, rawTxSha256, rawTxLen, network }`:
+            ///
+            /// * `txId` — display-order lowercase hex, the same id explorers show.
+            /// * `rawTxSha256` — SHA-256 of the stored transaction bytes, lowercase hex. It identifies *the
+            ///   bytes you stored*: finalizing the same PCZT twice yields the same `txId` and different bytes,
+            ///   so this digest cannot be compared across two separate finalizations.
+            /// * `rawTxLen` — byte length of the stored transaction.
+            /// * `network` — the wallet's configured network (`"mainnet"` / `"testnet"`). This is configuration,
+            ///   not a proof read out of the transaction.
+            ///
+            /// The account id is deliberately absent: the PCZT's proposal metadata that records it is private to
+            /// the wallet backend, so we cannot read it back. A caller that needs the binding must keep its own
+            /// record.
+            pub async fn pczt_store_detailed(&self, pczt: WasmPczt) -> Result<BindingValue, Error> {
+                let stored = self.inner.pczt_store_detailed(pczt.into()).await?;
+                let network = match self.inner.network {
+                    Network::MainNetwork => "mainnet",
+                    Network::TestNetwork => "testnet",
+                };
+                // A serde value, so the same method works whether the caller is JavaScript or the C ABI.
+                let detailed = serde_json::json!({
+                    "txId": stored.txid.to_string(),
+                    "rawTxSha256": stored.raw_sha256_hex,
+                    "rawTxLen": stored.raw.len(),
+                    "network": network,
+                });
+                Ok(crate::bindgen::value::to_value(&detailed)?)
+            }
+
             pub async fn pczt_prove_and_send(&self, pczt: WasmPczt) -> Result<String, Error> {
                 self.inner.pczt_prove_and_send(pczt.into(), None).await
             }
