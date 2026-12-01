@@ -523,6 +523,8 @@ pub(crate) enum PreparedSyncBatch {
     #[cfg(target_arch = "wasm32")]
     Interrupted,
     #[cfg(target_arch = "wasm32")]
+    RefreshInterrupted,
+    #[cfg(target_arch = "wasm32")]
     CheckpointRequired,
     #[cfg(target_arch = "wasm32")]
     Rewound,
@@ -616,6 +618,26 @@ mod sync_download {
         pub(super) signal: &'a AbortSignal,
     }
 
+    pub(super) async fn wait_for<Value>(
+        signal: &AbortSignal,
+        stage: impl Future<Output = Result<Value, Error>>,
+    ) -> Result<Option<Value>, Error> {
+        if signal.aborted() {
+            return Ok(None);
+        }
+        let (handle, registration) = AbortHandle::new_pair();
+        let callback = Closure::<dyn FnMut()>::new(move || handle.abort());
+        signal
+            .add_event_listener_with_callback("abort", callback.as_ref().unchecked_ref())
+            .map_err(Error::Js)?;
+        let result = Abortable::new(stage, registration).await;
+        let _ = signal.remove_event_listener_with_callback("abort", callback.as_ref().unchecked_ref());
+        match result {
+            Ok(result) => result.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
     impl<Revision: Eq> InterruptibleDownload<'_, Revision> {
         pub(super) async fn run(
             &self,
@@ -659,6 +681,17 @@ mod sync_download {
             }
         }
     }
+}
+
+async fn await_sync_stage<Value>(
+    stage: impl Future<Output = Result<Value, Error>>,
+    #[cfg(target_arch = "wasm32")] signal: Option<&web_sys::AbortSignal>,
+) -> Result<Option<Value>, Error> {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(signal) = signal {
+        return sync_download::wait_for(signal, stage).await;
+    }
+    stage.await.map(Some)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1800,7 +1833,9 @@ where
         use zcash_client_backend::proto::service;
 
         #[cfg(target_arch = "wasm32")]
-        if interruption.as_ref().is_some_and(|context| context.signal.aborted()) {
+        let signal = interruption.as_ref().map(|context| context.signal);
+        #[cfg(target_arch = "wasm32")]
+        if signal.is_some_and(web_sys::AbortSignal::aborted) {
             return Ok(PreparedSyncBatch::Interrupted);
         }
 
@@ -1816,17 +1851,29 @@ where
         let mut has_unjournaled_changes = refresh;
 
         let tip_height = if refresh {
-            match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, client.get_latest_block(service::ChainSpec::default())).await {
-                Ok(response) => Some(
-                    response
-                        .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-                        .get_ref()
-                        .height
-                        .try_into()
-                        .map_err(|_| Error::Generic("Invalid tip height".into()))?,
-                ),
-                Err(_) => return Err(chain_data_call_timed_out("the chain tip")),
+            let tip = await_sync_stage(
+                async {
+                    tokio_with_wasm::alias::time::timeout(
+                        self.zero_indexer_send_timeout,
+                        client.get_latest_block(service::ChainSpec::default()),
+                    )
+                    .await
+                    .map_err(|_| chain_data_call_timed_out("the chain tip"))?
+                    .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+                    .get_ref()
+                    .height
+                    .try_into()
+                    .map_err(|_| Error::Generic("Invalid tip height".into()))
+                },
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if tip.is_none() {
+                return Ok(PreparedSyncBatch::Interrupted);
             }
+            tip
         } else {
             None
         };
@@ -1837,8 +1884,17 @@ where
         // window. When `refresh` is false the caller has run them once via
         // `sync_session_setup`, so we skip the per-batch network round-trips.
         if let Some(tip_height) = tip_height {
-            // 1. Update subtree roots
-            self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
+            let roots = await_sync_stage(
+                self.do_update_subtree_roots(&mut client, &mut *db, tip_height),
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if roots.is_none() {
+                return Ok(PreparedSyncBatch::RefreshInterrupted);
+            }
+            let _ = roots;
         }
 
         let t_sub = js_sys::Date::now();
@@ -1848,7 +1904,17 @@ where
             db.update_chain_tip(tip_height).map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
             // 2.5. Refresh transparent UTXOs for all accounts
-            self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db).await?;
+            let utxos = await_sync_stage(
+                self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db),
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if utxos.is_none() {
+                return Ok(PreparedSyncBatch::RefreshInterrupted);
+            }
+            let _ = utxos;
         }
 
         // 3. Handle verify-priority ranges inline (not journaled, they're small)
@@ -1858,8 +1924,22 @@ where
                 let scan_ranges = db.suggest_scan_ranges().map_err(|e| Error::Generic(format!("{e}")))?;
                 match scan_ranges.first() {
                     Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
-                        let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1, self.zero_indexer_send_timeout).await?;
-                        Self::download_and_insert_blocks(&mut client, &mut block_source, &db_cache, scan_range, chain_state.block_hash()).await?;
+                        let chain_state = await_sync_stage(
+                            async {
+                                let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1, self.zero_indexer_send_timeout).await?;
+                                Self::download_and_insert_blocks(&mut client, &mut block_source, &db_cache, scan_range, chain_state.block_hash()).await?;
+                                Ok(chain_state)
+                            },
+                            #[cfg(target_arch = "wasm32")]
+                            signal,
+                        )
+                        .await?;
+                        let Some(chain_state) = chain_state else {
+                            #[cfg(target_arch = "wasm32")]
+                            return Ok(if has_unjournaled_changes { PreparedSyncBatch::CheckpointRequired } else { PreparedSyncBatch::Interrupted });
+                            #[cfg(not(target_arch = "wasm32"))]
+                            unreachable!();
+                        };
                         let rewound = Self::scan_with_reorg_handling(
                             &self.network,
                             &db_cache,
@@ -1913,11 +1993,17 @@ where
             Some(r) => r,
             None => {
                 drop(db);
-                self.process_pending_transaction_requests().await?;
+                let pending = await_sync_stage(
+                    self.process_pending_transaction_requests(),
+                    #[cfg(target_arch = "wasm32")]
+                    signal,
+                )
+                .await?;
                 #[cfg(target_arch = "wasm32")]
-                if interruption.as_ref().is_some_and(|context| context.signal.aborted()) {
+                if pending.is_none() {
                     return Ok(PreparedSyncBatch::CheckpointRequired);
                 }
+                let _ = pending;
                 return Ok(PreparedSyncBatch::Complete);
             }
         };
@@ -1994,7 +2080,12 @@ where
         }
 
         drop(db);
-        self.process_pending_transaction_requests().await?;
+        await_sync_stage(
+            self.process_pending_transaction_requests(),
+            #[cfg(target_arch = "wasm32")]
+            signal,
+        )
+        .await?;
         Ok(PreparedSyncBatch::Journal(journal_data))
     }
 

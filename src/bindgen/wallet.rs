@@ -41,7 +41,7 @@ type AppliedSyncJournal = (zcash_client_memory::ChainStateRevision, [u8; 32]);
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 extern "C" {
-    #[wasm_bindgen(typescript_type = "Uint8Array | 'interrupted' | 'checkpoint-required' | 'rewound' | undefined")]
+    #[wasm_bindgen(typescript_type = "Uint8Array | 'interrupted' | 'refresh-interrupted' | 'checkpoint-required' | 'rewound' | undefined")]
     pub type InterruptibleSyncBatchResult;
 }
 
@@ -647,6 +647,7 @@ impl WebWallet {
         let value = match result {
             PreparedSyncBatch::Complete => JsValue::UNDEFINED,
             PreparedSyncBatch::Interrupted => JsValue::from_str("interrupted"),
+            PreparedSyncBatch::RefreshInterrupted => JsValue::from_str("refresh-interrupted"),
             PreparedSyncBatch::CheckpointRequired => JsValue::from_str("checkpoint-required"),
             PreparedSyncBatch::Rewound => JsValue::from_str("rewound"),
             PreparedSyncBatch::Journal(entry) => {
