@@ -14,7 +14,7 @@ wasm-opt = ["-O4", "-O4", "--enable-threads", "--enable-bulk-memory", "--enable-
 default = ["wasm-parallel"]
 multicore = ["zcash_proofs/multicore", "zcash_primitives/multicore", "zcash_client_memory/multicore", "orchard/multicore"]
 wasm-parallel = ["wasm-bindgen-rayon", "multicore"]
-voting = ["dep:zcash_voting", "dep:futures-channel", "dep:web-sys", "dep:base64", "dep:rand_core"]
+voting = ["dep:zcash_voting", "dep:futures-channel", "dep:base64", "dep:rand_core"]
 voting-test-fixtures = ["voting", "zcash_voting/test-fixtures"]
 
 [dependencies.zcash_voting]
@@ -95,7 +95,7 @@ async-trait = "0.1"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 futures-channel = { version = "0.3", optional = true }
-web-sys = { version = "0.3", optional = true, features = [
+web-sys = { version = "0.3", features = [
     "AbortController", "AbortSignal", "Headers", "Request", "RequestInit",
     "RequestCredentials", "RequestMode", "RequestRedirect", "Response", "Window",
 ] }

@@ -3,6 +3,8 @@
 // Modified by NoirWallet; see THIRD_PARTY_NOTICES.md for licensing.
 
 use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -32,6 +34,22 @@ use zcash_client_backend::{
 };
 use zcash_client_memory::MemoryWalletDb;
 use zcash_primitives::transaction::TxId;
+
+#[cfg(target_arch = "wasm32")]
+type AppliedSyncJournal = (zcash_client_memory::ChainStateRevision, [u8; 32]);
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "Uint8Array | 'interrupted' | 'checkpoint-required' | 'rewound' | undefined")]
+    pub type InterruptibleSyncBatchResult;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_journal_digest(entry: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(entry).into()
+}
 
 /// The backstop deadline on every call to a chain data source.
 ///
@@ -171,9 +189,39 @@ export interface TransferEstimate {
 #[derive(Clone)]
 pub struct WebWallet {
     inner: MemoryWallet<tonic_web_wasm_client::Client>,
+    #[cfg(target_arch = "wasm32")]
+    sync_download: Rc<crate::wallet::SyncDownloadCache<zcash_client_memory::ChainStateRevision>>,
+    #[cfg(target_arch = "wasm32")]
+    applied_sync_journal: Rc<RefCell<VecDeque<AppliedSyncJournal>>>,
 }
 
 impl WebWallet {
+    #[cfg(target_arch = "wasm32")]
+    async fn has_applied_sync_journal(&self, entry: &[u8]) -> Result<bool, Error> {
+        use zcash_protocol::consensus::BlockHeight;
+
+        if self.applied_sync_journal.borrow().is_empty() || entry.len() < 12 {
+            return Ok(false);
+        }
+        let db = self.inner.db.read().await;
+        let revision = db.chain_state_revision();
+        let digest = sync_journal_digest(entry);
+        if !self
+            .applied_sync_journal
+            .borrow()
+            .iter()
+            .any(|(applied_revision, applied_digest)| applied_revision == &revision && *applied_digest == digest)
+        {
+            return Ok(false);
+        }
+        let start = BlockHeight::from_u32(u32::from_le_bytes(entry[..4].try_into().unwrap()));
+        let end = BlockHeight::from_u32(u32::from_le_bytes(entry[4..8].try_into().unwrap()));
+        Ok(!db
+            .suggest_scan_ranges()?
+            .iter()
+            .any(|pending| start < pending.block_range().end && pending.block_range().start < end))
+    }
+
     fn parse_zero_indexer_options(value: JsValue) -> Result<(Vec<Client>, Duration), Error> {
         if value.is_null_or_undefined() {
             return Ok((vec![], DEFAULT_ZERO_INDEXER_SEND_TIMEOUT));
@@ -290,6 +338,10 @@ impl WebWallet {
                 compact_block_cdn,
                 zero_indexer_send_timeout,
             )?,
+            #[cfg(target_arch = "wasm32")]
+            sync_download: Rc::default(),
+            #[cfg(target_arch = "wasm32")]
+            applied_sync_journal: Rc::default(),
         })
     }
 
@@ -578,6 +630,38 @@ impl WebWallet {
         Ok(result.map(|v| v.into_boxed_slice()))
     }
 
+    #[cfg(target_arch = "wasm32")]
+    pub async fn prepare_sync_batch_interruptible(
+        &self,
+        batch_size: Option<u32>,
+        refresh: bool,
+        signal: &web_sys::AbortSignal,
+    ) -> Result<InterruptibleSyncBatchResult, Error> {
+        use crate::wallet::PreparedSyncBatch;
+        use wasm_bindgen::JsCast;
+
+        let result = self
+            .inner
+            .prepare_sync_batch_interruptible(batch_size, refresh, signal, &self.sync_download)
+            .await?;
+        let value = match result {
+            PreparedSyncBatch::Complete => JsValue::UNDEFINED,
+            PreparedSyncBatch::Interrupted => JsValue::from_str("interrupted"),
+            PreparedSyncBatch::CheckpointRequired => JsValue::from_str("checkpoint-required"),
+            PreparedSyncBatch::Rewound => JsValue::from_str("rewound"),
+            PreparedSyncBatch::Journal(entry) => {
+                let revision = self.inner.db.read().await.chain_state_revision();
+                let mut applied = self.applied_sync_journal.borrow_mut();
+                if applied.len() == 32 {
+                    applied.pop_front();
+                }
+                applied.push_back((revision, sync_journal_digest(&entry)));
+                js_sys::Uint8Array::from(entry.as_slice()).into()
+            }
+        };
+        Ok(value.unchecked_into())
+    }
+
     /// Benchmark helper: download a block range over gRPC-web without scanning.
     /// Returns the number of blocks fetched. Used to probe download throughput.
     pub async fn bench_download_range(&self, start_height: u32, count: u32) -> Result<u32, Error> {
@@ -642,7 +726,14 @@ impl WebWallet {
         let start_time = js_sys::Date::now();
         tracing::info!("Replaying {} journal entries...", entries.len());
 
+        #[cfg(not(target_arch = "wasm32"))]
         self.inner.replay_journal_entries(entries).await?;
+        #[cfg(target_arch = "wasm32")]
+        for entry in entries {
+            if !self.has_applied_sync_journal(&entry).await? {
+                self.inner.scan_journal_entry(&entry).await?;
+            }
+        }
 
         let elapsed_seconds = (js_sys::Date::now() - start_time) / 1000.0;
         tracing::info!("⏱️ Journal replay completed in {:.2}s", elapsed_seconds);
