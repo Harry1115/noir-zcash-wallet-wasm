@@ -511,6 +511,192 @@ pub trait WalletChainRevision {
     fn chain_state_revision(&self) -> Self::Revision;
 }
 
+#[derive(Clone)]
+struct SyncBatchDownload {
+    tree_state: zcash_client_backend::proto::service::TreeState,
+    chain_state: zcash_client_backend::data_api::chain::ChainState,
+    blocks: Vec<zcash_client_backend::proto::compact_formats::CompactBlock>,
+}
+
+pub(crate) enum PreparedSyncBatch {
+    Complete,
+    #[cfg(target_arch = "wasm32")]
+    Interrupted,
+    #[cfg(target_arch = "wasm32")]
+    RefreshInterrupted,
+    #[cfg(target_arch = "wasm32")]
+    CheckpointRequired,
+    #[cfg(target_arch = "wasm32")]
+    Rewound,
+    Journal(Vec<u8>),
+}
+
+impl PreparedSyncBatch {
+    fn into_journal(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Journal(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
+async fn download_sync_batch<T>(
+    mut client: CompactTxStreamerClient<T>,
+    mut block_source: CdnFallbackBlockSource,
+    range: Range<BlockHeight>,
+    timeout: Duration,
+) -> Result<SyncBatchDownload, Error>
+where
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    use zcash_client_backend::proto::service::{self, BlockId};
+
+    let tree_state = match tokio_with_wasm::alias::time::timeout(
+        timeout,
+        client.get_tree_state(BlockId {
+            height: (range.start - 1).into(),
+            hash: vec![],
+        }),
+    )
+    .await
+    {
+        Ok(response) => response.map_err(|error| Error::Generic(format!("gRPC error: {error}")))?.into_inner(),
+        Err(_) => return Err(chain_data_call_timed_out("the tree state")),
+    };
+    let chain_state = tree_state
+        .to_chain_state()
+        .map_err(|error| Error::Generic(format!("Failed to parse ChainState: {error}")))?;
+    let blocks = block_source
+        .get_block_range(
+            &mut client,
+            service::BlockRange {
+                start: Some(BlockId {
+                    height: range.start.into(),
+                    ..Default::default()
+                }),
+                end: Some(BlockId {
+                    height: (range.end - 1).into(),
+                    ..Default::default()
+                }),
+                pool_types: vec![],
+            },
+            Some(chain_state.block_hash()),
+        )
+        .await
+        .map_err(|error| Error::Generic(format!("Block download error: {error}")))?;
+    Ok(SyncBatchDownload {
+        tree_state,
+        chain_state,
+        blocks,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+mod sync_download {
+    use super::*;
+    use futures_util::future::{AbortHandle, Abortable, FutureExt, LocalBoxFuture, Shared};
+    use std::{cell::RefCell, rc::Rc};
+    use wasm_bindgen::{JsCast, closure::Closure};
+    use web_sys::AbortSignal;
+
+    type DownloadResult = Result<Rc<SyncBatchDownload>, Rc<Error>>;
+    type DownloadFuture = Shared<LocalBoxFuture<'static, DownloadResult>>;
+
+    pub(crate) struct SyncDownloadCache<Revision>(RefCell<Option<(Revision, Range<BlockHeight>, DownloadFuture)>>);
+
+    impl<Revision> Default for SyncDownloadCache<Revision> {
+        fn default() -> Self {
+            Self(RefCell::new(None))
+        }
+    }
+
+    pub(super) struct InterruptibleDownload<'a, Revision> {
+        pub(super) cache: &'a SyncDownloadCache<Revision>,
+        pub(super) signal: &'a AbortSignal,
+    }
+
+    pub(super) async fn wait_for<Value>(
+        signal: &AbortSignal,
+        stage: impl Future<Output = Result<Value, Error>>,
+    ) -> Result<Option<Value>, Error> {
+        if signal.aborted() {
+            return Ok(None);
+        }
+        let (handle, registration) = AbortHandle::new_pair();
+        let callback = Closure::<dyn FnMut()>::new(move || handle.abort());
+        signal
+            .add_event_listener_with_callback("abort", callback.as_ref().unchecked_ref())
+            .map_err(Error::Js)?;
+        let result = Abortable::new(stage, registration).await;
+        let _ = signal.remove_event_listener_with_callback("abort", callback.as_ref().unchecked_ref());
+        match result {
+            Ok(result) => result.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
+    impl<Revision: Eq> InterruptibleDownload<'_, Revision> {
+        pub(super) async fn run(
+            &self,
+            revision: Revision,
+            range: Range<BlockHeight>,
+            download: impl Future<Output = Result<SyncBatchDownload, Error>> + 'static,
+        ) -> Result<Option<SyncBatchDownload>, Error> {
+            if self.signal.aborted() {
+                return Ok(None);
+            }
+
+            let (handle, registration) = AbortHandle::new_pair();
+            let callback = Closure::<dyn FnMut()>::new(move || handle.abort());
+            self.signal
+                .add_event_listener_with_callback("abort", callback.as_ref().unchecked_ref())
+                .map_err(Error::Js)?;
+
+            let shared = {
+                let mut pending = self.cache.0.borrow_mut();
+                match pending.as_ref() {
+                    Some((pending_revision, pending_range, future)) if pending_revision == &revision && pending_range == &range => future.clone(),
+                    _ => {
+                        let future = async move { download.await.map(Rc::new).map_err(Rc::new) }.boxed_local().shared();
+                        *pending = Some((revision, range, future.clone()));
+                        future
+                    }
+                }
+            };
+
+            let result = Abortable::new(shared, registration).await;
+            let _ = self.signal.remove_event_listener_with_callback("abort", callback.as_ref().unchecked_ref());
+            if self.signal.aborted() || result.is_err() {
+                return Ok(None);
+            }
+
+            self.cache.0.borrow_mut().take();
+            match result {
+                Ok(Ok(download)) => Ok(Some(Rc::unwrap_or_clone(download))),
+                Ok(Err(error)) => Err(Rc::try_unwrap(error).unwrap_or_else(|error| Error::Generic(error.to_string()))),
+                Err(_) => Ok(None),
+            }
+        }
+    }
+}
+
+async fn await_sync_stage<Value>(
+    stage: impl Future<Output = Result<Value, Error>>,
+    #[cfg(target_arch = "wasm32")] signal: Option<&web_sys::AbortSignal>,
+) -> Result<Option<Value>, Error> {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(signal) = signal {
+        return sync_download::wait_for(signal, stage).await;
+    }
+    stage.await.map(Some)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use sync_download::SyncDownloadCache;
+
 impl<P: Parameters> WalletChainRevision for MemoryWalletDb<P> {
     type Revision = zcash_client_memory::ChainStateRevision;
 
@@ -1524,8 +1710,34 @@ where
     pub async fn prepare_sync_batch(&self, batch_size: Option<u32>, refresh: bool) -> Result<Option<Vec<u8>>, Error>
     where
         W: WalletChainRevision,
+        T: 'static,
     {
-        self.prepare_sync_batch_impl(batch_size, false, refresh, None).await
+        self.prepare_sync_batch_impl(
+            batch_size,
+            false,
+            refresh,
+            None,
+            #[cfg(target_arch = "wasm32")]
+            None,
+        )
+        .await
+        .map(PreparedSyncBatch::into_journal)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn prepare_sync_batch_interruptible(
+        &self,
+        batch_size: Option<u32>,
+        refresh: bool,
+        signal: &web_sys::AbortSignal,
+        cache: &SyncDownloadCache<W::Revision>,
+    ) -> Result<PreparedSyncBatch, Error>
+    where
+        W: WalletChainRevision,
+        T: 'static,
+    {
+        let interruption = sync_download::InterruptibleDownload { cache, signal };
+        self.prepare_sync_batch_impl(batch_size, false, refresh, None, Some(interruption)).await
     }
 
     /// Run the session-level setup (subtree roots, chain tip, transparent UTXOs)
@@ -1562,8 +1774,18 @@ where
     pub async fn prepare_sync_batch_optimized(&self, batch_size: Option<u32>) -> Result<Option<Vec<u8>>, Error>
     where
         W: WalletChainRevision,
+        T: 'static,
     {
-        self.prepare_sync_batch_impl(batch_size, true, true, None).await
+        self.prepare_sync_batch_impl(
+            batch_size,
+            true,
+            true,
+            None,
+            #[cfg(target_arch = "wasm32")]
+            None,
+        )
+        .await
+        .map(PreparedSyncBatch::into_journal)
     }
 
     /// Benchmark helper: run one baseline journal batch and return per-stage
@@ -1573,10 +1795,20 @@ where
     pub async fn bench_prepare_sync_batch_timed(&self, batch_size: Option<u32>, refresh: bool) -> Result<Option<String>, Error>
     where
         W: WalletChainRevision,
+        T: 'static,
     {
         let mut t = [0.0f64; 4];
-        let r = self.prepare_sync_batch_impl(batch_size, false, refresh, Some(&mut t)).await?;
-        Ok(r.map(|_| {
+        let r = self
+            .prepare_sync_batch_impl(
+                batch_size,
+                false,
+                refresh,
+                Some(&mut t),
+                #[cfg(target_arch = "wasm32")]
+                None,
+            )
+            .await?;
+        Ok(r.into_journal().map(|_| {
             format!(
                 "{{\"subtree\":{:.0},\"setup\":{:.0},\"download\":{:.0},\"scan\":{:.0}}}",
                 t[0], t[1], t[2], t[3]
@@ -1590,14 +1822,22 @@ where
         optimized: bool,
         refresh: bool,
         timings: Option<&mut [f64; 4]>,
-    ) -> Result<Option<Vec<u8>>, Error>
+        #[cfg(target_arch = "wasm32")] interruption: Option<sync_download::InterruptibleDownload<'_, W::Revision>>,
+    ) -> Result<PreparedSyncBatch, Error>
     where
         W: WalletChainRevision,
+        T: 'static,
     {
         use prost::Message;
         use zcash_client_backend::data_api::scanning::{ScanPriority, ScanRange};
-        use zcash_client_backend::proto::compact_formats::CompactBlock;
-        use zcash_client_backend::proto::service::{self, BlockId};
+        use zcash_client_backend::proto::service;
+
+        #[cfg(target_arch = "wasm32")]
+        let signal = interruption.as_ref().map(|context| context.signal);
+        #[cfg(target_arch = "wasm32")]
+        if signal.is_some_and(web_sys::AbortSignal::aborted) {
+            return Ok(PreparedSyncBatch::Interrupted);
+        }
 
         let batch_size = batch_size.unwrap_or(BATCH_SIZE);
         let mut client = self.client.clone();
@@ -1607,19 +1847,33 @@ where
         let mut db = self.db.write().await;
 
         let t_stage0 = js_sys::Date::now();
+        #[cfg(target_arch = "wasm32")]
+        let mut has_unjournaled_changes = refresh;
 
         let tip_height = if refresh {
-            match tokio_with_wasm::alias::time::timeout(self.zero_indexer_send_timeout, client.get_latest_block(service::ChainSpec::default())).await {
-                Ok(response) => Some(
-                    response
-                        .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-                        .get_ref()
-                        .height
-                        .try_into()
-                        .map_err(|_| Error::Generic("Invalid tip height".into()))?,
-                ),
-                Err(_) => return Err(chain_data_call_timed_out("the chain tip")),
+            let tip = await_sync_stage(
+                async {
+                    tokio_with_wasm::alias::time::timeout(
+                        self.zero_indexer_send_timeout,
+                        client.get_latest_block(service::ChainSpec::default()),
+                    )
+                    .await
+                    .map_err(|_| chain_data_call_timed_out("the chain tip"))?
+                    .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+                    .get_ref()
+                    .height
+                    .try_into()
+                    .map_err(|_| Error::Generic("Invalid tip height".into()))
+                },
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if tip.is_none() {
+                return Ok(PreparedSyncBatch::Interrupted);
             }
+            tip
         } else {
             None
         };
@@ -1630,8 +1884,17 @@ where
         // window. When `refresh` is false the caller has run them once via
         // `sync_session_setup`, so we skip the per-batch network round-trips.
         if let Some(tip_height) = tip_height {
-            // 1. Update subtree roots
-            self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
+            let roots = await_sync_stage(
+                self.do_update_subtree_roots(&mut client, &mut *db, tip_height),
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if roots.is_none() {
+                return Ok(PreparedSyncBatch::RefreshInterrupted);
+            }
+            let _ = roots;
         }
 
         let t_sub = js_sys::Date::now();
@@ -1641,7 +1904,17 @@ where
             db.update_chain_tip(tip_height).map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
             // 2.5. Refresh transparent UTXOs for all accounts
-            self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db).await?;
+            let utxos = await_sync_stage(
+                self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db),
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if utxos.is_none() {
+                return Ok(PreparedSyncBatch::RefreshInterrupted);
+            }
+            let _ = utxos;
         }
 
         // 3. Handle verify-priority ranges inline (not journaled, they're small)
@@ -1651,8 +1924,22 @@ where
                 let scan_ranges = db.suggest_scan_ranges().map_err(|e| Error::Generic(format!("{e}")))?;
                 match scan_ranges.first() {
                     Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
-                        let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1, self.zero_indexer_send_timeout).await?;
-                        Self::download_and_insert_blocks(&mut client, &mut block_source, &db_cache, scan_range, chain_state.block_hash()).await?;
+                        let chain_state = await_sync_stage(
+                            async {
+                                let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1, self.zero_indexer_send_timeout).await?;
+                                Self::download_and_insert_blocks(&mut client, &mut block_source, &db_cache, scan_range, chain_state.block_hash()).await?;
+                                Ok(chain_state)
+                            },
+                            #[cfg(target_arch = "wasm32")]
+                            signal,
+                        )
+                        .await?;
+                        let Some(chain_state) = chain_state else {
+                            #[cfg(target_arch = "wasm32")]
+                            return Ok(if has_unjournaled_changes { PreparedSyncBatch::CheckpointRequired } else { PreparedSyncBatch::Interrupted });
+                            #[cfg(not(target_arch = "wasm32"))]
+                            unreachable!();
+                        };
                         let rewound = Self::scan_with_reorg_handling(
                             &self.network,
                             &db_cache,
@@ -1662,6 +1949,13 @@ where
                             scan_range.len(),
                             optimized,
                         )?;
+                        #[cfg(target_arch = "wasm32")]
+                        if interruption.is_some() {
+                            if rewound {
+                                return Ok(PreparedSyncBatch::Rewound);
+                            }
+                            has_unjournaled_changes = true;
+                        }
                         db_cache.delete(scan_range.clone()).await.map_err(|e| Error::Generic(format!("{e}")))?;
                         if rewound {
                             continue;
@@ -1699,75 +1993,63 @@ where
             Some(r) => r,
             None => {
                 drop(db);
-                self.process_pending_transaction_requests().await?;
-                return Ok(None);
+                let pending = await_sync_stage(
+                    self.process_pending_transaction_requests(),
+                    #[cfg(target_arch = "wasm32")]
+                    signal,
+                )
+                .await?;
+                #[cfg(target_arch = "wasm32")]
+                if pending.is_none() {
+                    return Ok(PreparedSyncBatch::CheckpointRequired);
+                }
+                let _ = pending;
+                return Ok(PreparedSyncBatch::Complete);
             }
         };
 
-        // 5. Download tree state for range.start - 1. This anchors CDN data to
-        // lightwalletd before the blocks are inserted or scanned.
-        let tree_state_proto = match tokio_with_wasm::alias::time::timeout(
-            self.zero_indexer_send_timeout,
-            client.get_tree_state(BlockId {
-                height: (scan_range.block_range().start - 1).into(),
-                hash: vec![],
-            }),
-        )
-        .await
-        {
-            Ok(response) => response.map_err(|e| Error::Generic(format!("gRPC error: {e}")))?.into_inner(),
-            Err(_) => return Err(chain_data_call_timed_out("the tree state")),
+        let range = scan_range.block_range().clone();
+        let download = download_sync_batch(client, block_source, range.clone(), self.zero_indexer_send_timeout);
+        #[cfg(target_arch = "wasm32")]
+        let prepared = match interruption.as_ref() {
+            Some(context) => match context.run(db.chain_state_revision(), range, download).await? {
+                Some(prepared) => prepared,
+                None => {
+                    return Ok(if has_unjournaled_changes {
+                        PreparedSyncBatch::CheckpointRequired
+                    } else {
+                        PreparedSyncBatch::Interrupted
+                    });
+                }
+            },
+            None => download.await?,
         };
-        let chain_state = tree_state_proto
-            .to_chain_state()
-            .map_err(|e| Error::Generic(format!("Failed to parse ChainState: {e}")))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepared = download.await?;
+        let SyncBatchDownload {
+            tree_state: tree_state_proto,
+            chain_state,
+            blocks: compact_blocks,
+        } = prepared;
 
-        // 6. Download compact blocks for the range.
-        let start_id = service::BlockId {
-            height: scan_range.block_range().start.into(),
-            ..Default::default()
-        };
-        let end_id = service::BlockId {
-            height: (scan_range.block_range().end - 1).into(),
-            ..Default::default()
-        };
-        let compact_blocks: Vec<CompactBlock> = block_source
-            .get_block_range(
-                &mut client,
-                service::BlockRange {
-                    start: Some(start_id),
-                    end: Some(end_id),
-                    pool_types: vec![],
-                },
-                Some(chain_state.block_hash()),
-            )
-            .await
-            .map_err(|e| Error::Generic(format!("Block download error: {e}")))?;
-
-        // 7. Serialize into journal entry format:
-        //    [range_start:u32 | range_end:u32 | tree_state_len:u32 | tree_state_bytes | (block_len:u32 + block_bytes)*]
         let range_start: u32 = scan_range.block_range().start.into();
         let range_end: u32 = scan_range.block_range().end.into();
         let tree_state_bytes = tree_state_proto.encode_to_vec();
         let ts_len = tree_state_bytes.len() as u32;
 
-        let mut blocks_bytes = Vec::new();
-        for cb in &compact_blocks {
-            let encoded = cb.encode_to_vec();
-            blocks_bytes.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-            blocks_bytes.extend_from_slice(&encoded);
-        }
-
-        let mut journal_data = Vec::with_capacity(12 + tree_state_bytes.len() + blocks_bytes.len());
+        let mut journal_data = Vec::new();
         journal_data.extend_from_slice(&range_start.to_le_bytes());
         journal_data.extend_from_slice(&range_end.to_le_bytes());
         journal_data.extend_from_slice(&ts_len.to_le_bytes());
         journal_data.extend_from_slice(&tree_state_bytes);
-        journal_data.extend_from_slice(&blocks_bytes);
+        for block in &compact_blocks {
+            journal_data.extend_from_slice(&(block.encoded_len() as u32).to_le_bytes());
+            block
+                .encode(&mut journal_data)
+                .map_err(|error| Error::Generic(format!("Failed to encode compact block: {error}")))?;
+        }
 
         let t_stage_dl = js_sys::Date::now();
-
-        // 8. Now scan the blocks we just downloaded (with reorg handling)
         let db_cache = MemBlockCache::new();
         db_cache.insert(compact_blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
         let rewound = Self::scan_with_reorg_handling(
@@ -1781,21 +2063,30 @@ where
         )?;
         if rewound {
             drop(db);
+            #[cfg(target_arch = "wasm32")]
+            if interruption.is_some() {
+                return Ok(PreparedSyncBatch::Rewound);
+            }
             self.process_pending_transaction_requests().await?;
-            return Ok(None);
+            return Ok(PreparedSyncBatch::Complete);
         }
 
         let t_stage_scan = js_sys::Date::now();
         if let Some(t) = timings {
-            t[0] = t_sub - t_after_tip; // subtree roots
-            t[1] = (t_after_tip - t_stage0) + (t_stage_setup - t_sub); // chain tip + UTXO refresh + verify
-            t[2] = t_stage_dl - t_stage_setup; // block + tree-state download
-            t[3] = t_stage_scan - t_stage_dl; // scan + put_blocks
+            t[0] = t_sub - t_after_tip;
+            t[1] = (t_after_tip - t_stage0) + (t_stage_setup - t_sub);
+            t[2] = t_stage_dl - t_stage_setup;
+            t[3] = t_stage_scan - t_stage_dl;
         }
 
         drop(db);
-        self.process_pending_transaction_requests().await?;
-        Ok(Some(journal_data))
+        await_sync_stage(
+            self.process_pending_transaction_requests(),
+            #[cfg(target_arch = "wasm32")]
+            signal,
+        )
+        .await?;
+        Ok(PreparedSyncBatch::Journal(journal_data))
     }
 
     /// Scan a journal entry (for recovery from base snapshot + journal).
