@@ -150,7 +150,10 @@ where
     C: Display,
 {
     fn from(e: zcash_client_backend::sync::Error<A, B, C>) -> Self {
-        Self::Sync(e.to_string())
+        match e {
+            zcash_client_backend::sync::Error::Server(status) => Self::Grpc(status),
+            other => Self::Sync(other.to_string()),
+        }
     }
 }
 #[cfg(all(feature = "voting", target_arch = "wasm32"))]

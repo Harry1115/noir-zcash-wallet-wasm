@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::bindgen::sign::pczt_sign_inner;
 use crate::bindgen::{Pczt as WasmPczt, ProofGenerationKey, SeedFingerprint};
-use crate::compact_block_source::CompactBlockCdnConfig;
+use crate::compact_block_source::{CompactBlockCdnConfig, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT};
 use crate::wallet::{DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, TransferFundingSource};
 use crate::{Error, Network, PRUNING_DEPTH, Wallet};
 
@@ -27,7 +27,6 @@ use fund_core::*;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
 use zcash_client_backend::fees::StandardFeeRule;
-use zcash_client_backend::proto::service::ChainSpec;
 use zcash_client_backend::{
     data_api::{InputSource, WalletRead, WalletWrite},
     proto::service::compact_tx_streamer_client::CompactTxStreamerClient,
@@ -51,19 +50,10 @@ fn sync_journal_digest(entry: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(entry).into()
 }
 
-/// The backstop deadline on every call to a chain data source.
-///
-/// It follows the streaming budget ZODL gives its own streaming calls (10 min on iOS), and exists
-/// only so that no call can wait forever: a stream that goes silent is detected much sooner by the
-/// message loops, which bound the gap between messages rather than the total duration, so a slow
-/// transfer that keeps delivering is never cut short and then downloaded again.
-const STREAM_CALL_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Fetch options applied to the wasm gRPC-web client, which is the only deadline layer that
-/// covers every RPC, including those issued from the vendored sync code.
-fn wasm_client_options() -> FetchOptions {
-    FetchOptions::default().timeout(STREAM_CALL_TIMEOUT)
-}
+// Backstop for the ZeroIndexer fetch client. Wallet operations bound its individual attempts.
+const ZERO_INDEXER_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_LIGHTWALLETD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_LIGHTWALLETD_STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub type MemoryWallet<T> = Wallet<MemoryWalletDb<Network>, T>;
 pub type AccountId = <MemoryWalletDb<Network> as WalletRead>::AccountId;
@@ -90,6 +80,16 @@ struct CompactBlockCdnOptions {
 struct ZeroIndexerOptions {
     urls: Vec<String>,
     send_timeout_ms: Option<NonZeroU32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LightwalletdOptions {
+    #[serde(default)]
+    fallback_urls: Vec<String>,
+    request_timeout_ms: Option<NonZeroU32>,
+    stream_idle_timeout_ms: Option<NonZeroU32>,
+    stream_total_timeout_ms: Option<NonZeroU32>,
 }
 
 impl TryFrom<CompactBlockCdnOptions> for CompactBlockCdnConfig {
@@ -150,6 +150,18 @@ export interface ZeroIndexerOptions {
      * answers cannot hold a sync.
      */
     sendTimeoutMs?: number;
+}
+
+/** Runtime Lightwalletd settings. Supply them again when restoring wallet bytes. */
+export interface LightwalletdOptions {
+    /** Ordered fallback gRPC-Web endpoints for the wallet's network. */
+    fallbackUrls?: string[];
+    /** Timeout for unary requests and for the first message of a stream, in milliseconds. Defaults to 10000. */
+    requestTimeoutMs?: number;
+    /** Timeout between messages in a block or transparent history stream, in milliseconds. Defaults to 30000. */
+    streamIdleTimeoutMs?: number;
+    /** Total timeout per streaming RPC, in milliseconds. Defaults to 600000. */
+    streamTotalTimeoutMs?: number;
 }
 "#;
 
@@ -247,8 +259,58 @@ impl WebWallet {
             .send_timeout_ms
             .map(|value| Duration::from_millis(u64::from(value.get())))
             .unwrap_or(DEFAULT_ZERO_INDEXER_SEND_TIMEOUT);
-        let options = wasm_client_options();
+        let options = FetchOptions::default().timeout(ZERO_INDEXER_FETCH_TIMEOUT);
         Ok((urls.into_iter().map(|url| Client::new_with_options(url, options.clone())).collect(), timeout))
+    }
+
+    fn parse_lightwalletd_options(primary_url: &str, value: JsValue) -> Result<(Client, Vec<Client>, Duration, Duration), Error> {
+        let options: LightwalletdOptions = if value.is_null_or_undefined() {
+            LightwalletdOptions::default()
+        } else {
+            for key in js_sys::Reflect::own_keys(&value).map_err(Error::Js)? {
+                if !matches!(
+                    key.as_string().as_deref(),
+                    Some("fallbackUrls" | "requestTimeoutMs" | "streamIdleTimeoutMs" | "streamTotalTimeoutMs")
+                ) {
+                    return Err(Error::Generic("Lightwalletd options contain an unsupported key".into()));
+                }
+            }
+            serde_wasm_bindgen::from_value(value)?
+        };
+        let parse_timeout = |name, timeout_ms: Option<NonZeroU32>, default| -> Result<Duration, Error> {
+            if let Some(timeout_ms) = timeout_ms {
+                // Browser timers use signed 32-bit milliseconds.
+                i32::try_from(timeout_ms.get()).map_err(|_| Error::Generic(format!("Lightwalletd {name} must fit in a signed 32-bit integer")))?;
+                Ok(Duration::from_millis(timeout_ms.get().into()))
+            } else {
+                Ok(default)
+            }
+        };
+        let request_timeout = parse_timeout("requestTimeoutMs", options.request_timeout_ms, DEFAULT_LIGHTWALLETD_REQUEST_TIMEOUT)?;
+        let stream_idle_timeout = parse_timeout("streamIdleTimeoutMs", options.stream_idle_timeout_ms, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT)?;
+        let stream_total_timeout = parse_timeout(
+            "streamTotalTimeoutMs",
+            options.stream_total_timeout_ms,
+            DEFAULT_LIGHTWALLETD_STREAM_TOTAL_TIMEOUT,
+        )?;
+        let primary_url = primary_url.trim().trim_end_matches('/');
+        let mut urls = vec![primary_url.to_owned()];
+        for url in &options.fallback_urls {
+            let url = url.trim().trim_end_matches('/');
+            if url.is_empty() {
+                return Err(Error::Generic("Lightwalletd fallback URL must not be empty".into()));
+            }
+            if !urls.iter().any(|existing| existing == url) {
+                urls.push(url.to_owned());
+            }
+        }
+        let make_client = |url| {
+            Client::new_with_options(url, FetchOptions::default().timeout(request_timeout))
+                .with_lightwalletd_stream_timeouts(request_timeout, stream_total_timeout)
+        };
+        let mut urls = urls.into_iter();
+        let primary = make_client(urls.next().expect("primary URL"));
+        Ok((primary, urls.map(make_client).collect(), request_timeout, stream_idle_timeout))
     }
 
     #[cfg(feature = "voting")]
@@ -298,6 +360,7 @@ impl WebWallet {
         #[wasm_bindgen(unchecked_optional_param_type = "ConfirmationsPolicy | null")] confirmations_policy: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CompactBlockCdnOptions | null")] compact_block_cdn: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "ZeroIndexerOptions | null")] zero_indexer_options: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "LightwalletdOptions | null")] lightwalletd_options: JsValue,
     ) -> Result<WebWallet, Error> {
         let network = Network::from_str(network)?;
         let confirmations_policy = if confirmations_policy.is_null_or_undefined() {
@@ -312,7 +375,7 @@ impl WebWallet {
             let options: ConfirmationsPolicyOptions = serde_wasm_bindgen::from_value(confirmations_policy)?;
             options.try_into()?
         };
-        let client = Client::new_with_options(lightwalletd_url.to_string(), wasm_client_options());
+        let (client, fallback_clients, request_timeout, stream_idle_timeout) = Self::parse_lightwalletd_options(lightwalletd_url, lightwalletd_options)?;
         let compact_block_cdn = if compact_block_cdn.is_null_or_undefined() {
             None
         } else {
@@ -328,16 +391,18 @@ impl WebWallet {
             None => MemoryWalletDb::new(network, PRUNING_DEPTH),
         };
 
+        let mut inner = Wallet::new_with_runtime_config(
+            db,
+            client,
+            zero_indexer_clients,
+            network,
+            confirmations_policy,
+            compact_block_cdn,
+            zero_indexer_send_timeout,
+        )?;
+        inner.set_lightwalletd_options(fallback_clients, request_timeout, stream_idle_timeout);
         Ok(Self {
-            inner: Wallet::new_with_runtime_config(
-                db,
-                client,
-                zero_indexer_clients,
-                network,
-                confirmations_policy,
-                compact_block_cdn,
-                zero_indexer_send_timeout,
-            )?,
+            inner,
             #[cfg(target_arch = "wasm32")]
             sync_download: Rc::default(),
             #[cfg(target_arch = "wasm32")]
@@ -1300,11 +1365,7 @@ impl WebWallet {
     }
 
     pub async fn get_latest_block(&self) -> Result<u64, Error> {
-        self.client()
-            .get_latest_block(ChainSpec {})
-            .await
-            .map(|response| response.into_inner().height)
-            .map_err(Error::from)
+        self.inner.get_latest_block_height().await
     }
 }
 

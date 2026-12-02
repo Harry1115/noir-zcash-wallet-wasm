@@ -68,6 +68,11 @@ impl HistoryRpc {
         self.0.lock().unwrap().push_back((path, body));
     }
 
+    fn fail<M: Message + Send + 'static>(&self, path: &'static str, status: tonic::Status) {
+        let body = response_body(futures_util::stream::iter([Err::<M, _>(status)]));
+        self.0.lock().unwrap().push_back((path, body));
+    }
+
     fn pending(&self, path: &'static str) -> tokio::sync::mpsc::Sender<Result<service::RawTransaction, tonic::Status>> {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         self.0
@@ -149,6 +154,8 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
     let wallet = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(db)),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -184,6 +191,90 @@ fn rewind_and_restore_tip(db: &mut MemoryWalletDb<Network>) {
     // Detect ABA: height alone looks unchanged by the time the old reply arrives.
     db.update_chain_tip(TIP).unwrap();
     assert_eq!(db.chain_height().unwrap(), Some(TIP));
+}
+
+#[tokio::test]
+async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
+    let (mut wallet, _, _) = fixture();
+    let main = HistoryRpc::default();
+    main.fail::<service::BlockId>("/GetLatestBlock", tonic::Status::deadline_exceeded("primary unavailable"));
+    let wrong_network = HistoryRpc::default();
+    wrong_network.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "test".into(),
+            ..Default::default()
+        }],
+    );
+    let backup = HistoryRpc::default();
+    backup.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: u64::from(TIP + 2),
+            ..Default::default()
+        }],
+    );
+    for _ in 0..2 {
+        backup.reply::<service::SubtreeRoot>("/GetSubtreeRoots", vec![]);
+    }
+    backup.reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream", vec![]);
+    backup.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: u64::from(TIP + 3),
+            ..Default::default()
+        }],
+    );
+
+    wallet.client = super::CompactTxStreamerClient::new(main);
+    wallet.set_lightwalletd_options(
+        vec![wrong_network, backup],
+        std::time::Duration::from_secs(1),
+        super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+    );
+    wallet.sync_session_setup().await.unwrap();
+    assert_eq!(wallet.db.read().await.chain_height().unwrap(), Some(TIP + 2));
+    assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP + 3));
+}
+
+#[tokio::test]
+async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
+    let (mut wallet, _, raw) = fixture();
+    let main = HistoryRpc::default();
+    main.fail::<service::SendResponse>("/SendTransaction", tonic::Status::deadline_exceeded("no acknowledgement"));
+    let backup = HistoryRpc::default();
+    backup.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply(
+        "/SendTransaction",
+        vec![service::SendResponse {
+            error_code: -1,
+            error_message: "rejected".into(),
+        }],
+    );
+
+    wallet.client = super::CompactTxStreamerClient::new(main.clone());
+    wallet.set_lightwalletd_options(
+        vec![backup.clone()],
+        std::time::Duration::from_secs(1),
+        super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+    );
+    let status = wallet.submit_to_lightwalletd(raw).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    assert!(main.0.lock().unwrap().is_empty());
+    assert!(backup.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -668,6 +759,8 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
     let no_birthday = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(empty)),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: Network::MainNetwork,
@@ -701,6 +794,8 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
     let no_tip = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(unsynced)),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -850,6 +945,8 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
     let restored = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(restored_db)),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: wallet.network,
@@ -1104,6 +1201,8 @@ async fn snapshot_restore_keeps_pending_requests_retryable() {
     wallet = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(restored_db)),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: wallet.network,

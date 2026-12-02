@@ -3482,6 +3482,7 @@ name = "tonic-web-wasm-client-compat"
 version = "0.8.0"
 dependencies = [
  "http-body",
+ "tokio_with_wasm",
  "tonic",
  "tonic-web-wasm-client",
 ]
