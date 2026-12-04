@@ -5,11 +5,11 @@
 use orchard::ValuePool;
 use pczt::roles::{
     combiner::Combiner,
-    redactor::Redactor,
     signer::{Signer, SpendAuthSignature},
     updater::Updater,
 };
 use serde::Deserialize;
+use zcash_client_backend::data_api::wallet::{SignerView, redact_pczt_for_signer};
 
 use crate::*;
 
@@ -74,9 +74,10 @@ impl Pczt {
     /// Strips prover-only data so the PCZT is small enough to transport to an
     /// external signer (e.g. Keystone) as an animated QR.
     ///
-    /// Mirrors the "redact for signer" role used by Zashi: removes spend
+    /// Uses the `zcash_client_backend` full signer view: removes spend
     /// witnesses (the per-note Merkle authentication paths that dominate the
-    /// serialized size) and the `zcash_client_backend` proprietary metadata.
+    /// serialized size) from the Sapling, Orchard and Ironwood bundles, dummy
+    /// signing keys, and the `zcash_client_backend` proprietary metadata.
     /// The signer only needs the spend randomizers, values and derivation
     /// paths, so the redacted PCZT still produces valid signatures. The
     /// original (full) PCZT must be retained and merged back with [`combine`]
@@ -84,23 +85,7 @@ impl Pczt {
     ///
     /// [`combine`]: Pczt::combine
     pub fn redact_for_signer(&self) -> Pczt {
-        let redacted = Redactor::new(self.0.clone())
-            .redact_global_with(|mut r| r.redact_proprietary("zcash_client_backend:proposal_info"))
-            .redact_orchard_with(|mut r| {
-                r.redact_actions(|mut ar| {
-                    ar.clear_spend_witness();
-                    ar.redact_output_proprietary("zcash_client_backend:output_info");
-                });
-            })
-            .redact_sapling_with(|mut r| {
-                r.redact_spends(|mut sr| sr.clear_witness());
-                r.redact_outputs(|mut or| or.redact_proprietary("zcash_client_backend:output_info"));
-            })
-            .redact_transparent_with(|mut r| {
-                r.redact_outputs(|mut or| or.redact_proprietary("zcash_client_backend:output_info"));
-            })
-            .finish();
-        Pczt(redacted)
+        Pczt(redact_pczt_for_signer(&self.0, SignerView::Full))
     }
 
     /// Produces the structured transaction consumed by Ledger's Zcash signer.
@@ -230,7 +215,7 @@ fn populate_transparent_hash160_preimages(pczt: pczt::Pczt) -> pczt::Pczt {
 
 #[cfg(test)]
 mod tests {
-    use super::{LedgerActionSignature, LedgerSignatures, apply_ledger_signatures_inner};
+    use super::{LedgerActionSignature, LedgerSignatures, Pczt, apply_ledger_signatures_inner};
     use crate::{
         bindgen::sign::{
             pczt_sign_inner,
@@ -295,5 +280,24 @@ mod tests {
             Error::PcztSign(message)
                 if message == "Ledger returned 0 Orchard signatures, expected 1"
         ));
+    }
+
+    fn has_spend_witness(pczt: &pczt::Pczt, pool: OrchardPool, action_index: usize) -> bool {
+        let bundle = match pool {
+            OrchardPool::Orchard => pczt.orchard(),
+            OrchardPool::Ironwood => pczt.ironwood(),
+        };
+        bundle.actions()[action_index].spend().witness().is_some()
+    }
+
+    #[test]
+    fn signer_view_strips_spend_witnesses_from_orchard_and_ironwood() {
+        for pool in [OrchardPool::Orchard, OrchardPool::Ironwood] {
+            let (_, pczt, _, _, spend_index) = orchard_pczt(pool, true);
+            assert!(has_spend_witness(&pczt, pool, spend_index));
+
+            let redacted = Pczt(pczt).redact_for_signer();
+            assert!(!has_spend_witness(&redacted.0, pool, spend_index));
+        }
     }
 }
