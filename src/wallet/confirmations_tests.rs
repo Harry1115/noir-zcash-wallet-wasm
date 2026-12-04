@@ -8,6 +8,25 @@ use zcash_primitives::block::BlockHash;
 
 type TestWallet = Wallet<MemoryWalletDb<Network>, tonic_web_wasm_client::Client>;
 
+/// Marks the outstanding transparent history as read, as a completed history pass would.
+///
+/// A wallet only funds a transaction from transparent inputs once it can vouch for them, and it
+/// cannot until the ranges it knows are unread have been read. These fixtures build that state by
+/// hand, so they settle it explicitly instead of running a sync against a chain data source.
+pub(super) async fn mark_transparent_history_checked_for<N>(wallet: &Wallet<MemoryWalletDb<Network>, N>) {
+    let mut db = wallet.db.write().await;
+    let Some(chain_tip) = db.chain_height().unwrap() else {
+        return;
+    };
+    let requests = db.transaction_data_requests().unwrap();
+    for request in requests {
+        if let TransactionDataRequest::TransactionsInvolvingAddress(request) = request {
+            let as_of_height = request.block_range_end().map_or(chain_tip, |end| end - 1);
+            db.notify_address_checked(request, as_of_height).unwrap();
+        }
+    }
+}
+
 pub(super) fn funded_db_at_confirmations(confirmations: u32) -> (MemoryWalletDb<Network>, crate::bindgen::wallet::AccountId) {
     assert!(confirmations > 0);
     let network = Network::TestNetwork;
@@ -121,6 +140,7 @@ async fn shielding_summary_uses_selection_policy_without_changing_query_or_max()
     for confirmations in [2, 3, 9, 10] {
         let (db, account_id) = funded_db_at_confirmations(confirmations);
         let wallet = TestWallet::new(db, client(), Network::TestNetwork).unwrap();
+        mark_transparent_history_checked_for(&wallet).await;
         let (summary, shieldable) = wallet.get_wallet_summary_with_shieldable_balances().await.unwrap().unwrap();
         let expected_query = if confirmations >= 10 { 200_000 } else { 0 };
         let expected_selection = if confirmations >= 3 { 200_000 } else { 0 };
@@ -138,6 +158,22 @@ async fn shielding_summary_uses_selection_policy_without_changing_query_or_max()
     }
 }
 
+/// The standard-fee shield entry point is bound by the same rule as the dynamic-fee one: it must
+/// not build a transaction from transparent inputs whose history is unread.
+#[tokio::test]
+async fn standard_fee_shield_refuses_unread_transparent_history() {
+    let (db, account_id) = funded_db_at_confirmations(10);
+    let wallet = TestWallet::new(db, client(), Network::TestNetwork).unwrap();
+
+    assert!(matches!(wallet.pczt_shield(account_id).await, Err(crate::Error::TransparentHistoryIncomplete)));
+
+    mark_transparent_history_checked_for(&wallet).await;
+    assert!(
+        wallet.pczt_shield(account_id).await.is_ok(),
+        "the same build is allowed once the history has been read"
+    );
+}
+
 #[tokio::test]
 async fn custom_policy_controls_estimates_and_unsigned_transparent_transfers() {
     let (db, account_id) = funded_db();
@@ -151,6 +187,8 @@ async fn custom_policy_controls_estimates_and_unsigned_transparent_transfers() {
         custom_policy(),
     )
     .unwrap();
+    mark_transparent_history_checked_for(&defaulted).await;
+    mark_transparent_history_checked_for(&custom).await;
     let recipient = zcash_client_backend::address::Address::Transparent(transparent::address::TransparentAddress::PublicKeyHash([42; 20]))
         .to_zcash_address(&Network::TestNetwork);
     for (wallet, spendable) in [(&defaulted, false), (&custom, true)] {
@@ -228,6 +266,7 @@ async fn confirmations_policy_is_runtime_configuration_not_wallet_database_state
 async fn default_policy_keeps_two_confirmation_external_funds_pending() {
     let (db, account_id) = funded_db();
     let wallet = TestWallet::new(db, client(), Network::TestNetwork).unwrap();
+    mark_transparent_history_checked_for(&wallet).await;
     let summary = wallet.get_wallet_summary().await.unwrap().unwrap();
     let balance = summary.account_balances()[&account_id].unshielded_balance();
     assert_eq!(balance.spendable_value(), Zatoshis::ZERO);
@@ -238,6 +277,7 @@ async fn default_policy_keeps_two_confirmation_external_funds_pending() {
 async fn query_keeps_three_confirmation_external_funds_pending_while_selection_spends_them() {
     let (db, account_id) = funded_db_at_confirmations(3);
     let wallet = TestWallet::new(db, client(), Network::TestNetwork).unwrap();
+    mark_transparent_history_checked_for(&wallet).await;
 
     let query_policy = wallet.query_confirmations_policy();
     assert_eq!(u32::from(query_policy.trusted()), 3);

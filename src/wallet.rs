@@ -2,7 +2,9 @@
 // Copyright 2024 ChainSafe Systems
 // Modified by NoirWallet; see THIRD_PARTY_NOTICES.md for licensing.
 
-use crate::compact_block_source::{CdnFallbackBlockSource, CompactBlockCdnConfig};
+use crate::compact_block_source::{
+    BlockDownloadOptions, CdnFallbackBlockSource, CompactBlockCdnConfig, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT, fetch_lightwalletd_chunk, validate_sequence,
+};
 use crate::*;
 
 use bip0039::{English, Mnemonic};
@@ -21,9 +23,11 @@ use std::fmt::Debug;
 use std::future::Future;
 use std::hash::Hash;
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use subtle::ConditionallySelectable;
 use tokio::sync::RwLock;
@@ -31,6 +35,7 @@ use tonic::{
     client::GrpcService,
     codegen::{Body, Bytes, StdError},
 };
+use transparent::address::TransparentAddress;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::error::Error as WalletError;
 use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
@@ -52,6 +57,7 @@ use zcash_client_backend::{
     data_api::{InputSource, WalletCommitmentTrees, WalletRead, WalletWrite},
     proto::service::{self, compact_tx_streamer_client::CompactTxStreamerClient},
 };
+use zcash_primitives::block::BlockHash;
 use zcash_primitives::transaction::fees::{FeeRule, zip317 as prim_zip317};
 use zcash_primitives::transaction::{Transaction, TxId, TxVersion};
 use zcash_proofs::prover::LocalTxProver;
@@ -77,6 +83,9 @@ mod confirmations_tests;
 #[cfg(test)]
 mod fee_tests;
 const BATCH_SIZE: u32 = 10000;
+
+/// How many blocks a re-scan of a caller-chosen range reads in one pass.
+const RESCAN_CHUNK_BLOCKS: u32 = 500;
 pub(crate) const DEFAULT_ZERO_INDEXER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const STANDARD_FEE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -210,6 +219,27 @@ fn requires_zero_indexer(transaction: &Transaction) -> bool {
     transaction.orchard_bundle().is_some()
 }
 
+fn chain_data_call_timed_out(what: &str) -> Error {
+    tonic::Status::deadline_exceeded(format!("Timed out waiting for {what}")).into()
+}
+
+fn is_retryable_transport_error(status: &tonic::Status) -> bool {
+    // Same-endpoint enhancement retries only cover quick transport failures. A timeout can
+    // trigger a retry against a different Lightwalletd endpoint.
+    matches!(status.code(), tonic::Code::Unavailable | tonic::Code::Unknown | tonic::Code::ResourceExhausted)
+}
+
+fn lightwalletd_can_retry(status: &tonic::Status) -> bool {
+    is_retryable_transport_error(status) || status.code() == tonic::Code::DeadlineExceeded
+}
+
+fn lightwalletd_status(error: Error) -> tonic::Status {
+    match error {
+        Error::Grpc(status) => status,
+        other => tonic::Status::unknown(other.to_string()),
+    }
+}
+
 async fn submit_to_first_accepting_endpoint<F, Fut>(
     endpoint_count: usize,
     raw: service::RawTransaction,
@@ -323,6 +353,14 @@ where
         }
     }
     get_from_lightwalletd(filter).await
+}
+
+/// The answer a lookup gives when the chain data source never answered in time.
+///
+/// It is reported like any other transport failure, so the request is deferred and backed off
+/// instead of holding the queue: a server that keeps a request open must not stall a sync.
+fn transaction_lookup_timed_out() -> tonic::Status {
+    tonic::Status::deadline_exceeded("timed out waiting for transaction data")
 }
 
 async fn submit_transfer_transactions_with<F, Fut>(transactions: NonEmpty<TransactionToSubmit>, mut submit: F) -> TransferResult
@@ -472,6 +510,196 @@ pub trait WalletChainRevision {
     fn chain_state_revision(&self) -> Self::Revision;
 }
 
+#[derive(Clone)]
+struct SyncBatchDownload {
+    tree_state: zcash_client_backend::proto::service::TreeState,
+    chain_state: zcash_client_backend::data_api::chain::ChainState,
+    blocks: Vec<zcash_client_backend::proto::compact_formats::CompactBlock>,
+}
+
+pub(crate) enum PreparedSyncBatch {
+    Complete,
+    #[cfg(target_arch = "wasm32")]
+    Interrupted,
+    #[cfg(target_arch = "wasm32")]
+    RefreshInterrupted,
+    #[cfg(target_arch = "wasm32")]
+    CheckpointRequired,
+    #[cfg(target_arch = "wasm32")]
+    Rewound,
+    Journal(Vec<u8>),
+}
+
+impl PreparedSyncBatch {
+    fn into_journal(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Journal(entry) => Some(entry),
+            _ => None,
+        }
+    }
+}
+
+async fn download_sync_batch<T>(
+    mut client: CompactTxStreamerClient<T>,
+    mut block_source: CdnFallbackBlockSource,
+    range: Range<BlockHeight>,
+    timeout: Duration,
+) -> Result<SyncBatchDownload, Error>
+where
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    use zcash_client_backend::proto::service::{self, BlockId};
+
+    let tree_state = match tokio_with_wasm::alias::time::timeout(
+        timeout,
+        client.get_tree_state(BlockId {
+            height: (range.start - 1).into(),
+            hash: vec![],
+        }),
+    )
+    .await
+    {
+        Ok(response) => response?.into_inner(),
+        Err(_) => return Err(chain_data_call_timed_out("the tree state")),
+    };
+    let chain_state = tree_state
+        .to_chain_state()
+        .map_err(|error| Error::Generic(format!("Failed to parse ChainState: {error}")))?;
+    let blocks = block_source
+        .get_block_range(
+            &mut client,
+            service::BlockRange {
+                start: Some(BlockId {
+                    height: range.start.into(),
+                    ..Default::default()
+                }),
+                end: Some(BlockId {
+                    height: (range.end - 1).into(),
+                    ..Default::default()
+                }),
+                pool_types: vec![],
+            },
+            Some(chain_state.block_hash()),
+        )
+        .await?;
+    Ok(SyncBatchDownload {
+        tree_state,
+        chain_state,
+        blocks,
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+mod sync_download {
+    use super::*;
+    use futures_util::future::{AbortHandle, Abortable, FutureExt, LocalBoxFuture, Shared};
+    use std::{cell::RefCell, rc::Rc};
+    use wasm_bindgen::{JsCast, closure::Closure};
+    use web_sys::AbortSignal;
+
+    type DownloadResult = Result<Rc<SyncBatchDownload>, Rc<Error>>;
+    type DownloadFuture = Shared<LocalBoxFuture<'static, DownloadResult>>;
+
+    pub(crate) struct SyncDownloadCache<Revision>(RefCell<Option<(Revision, Range<BlockHeight>, usize, DownloadFuture)>>);
+
+    impl<Revision> Default for SyncDownloadCache<Revision> {
+        fn default() -> Self {
+            Self(RefCell::new(None))
+        }
+    }
+
+    pub(super) struct InterruptibleDownload<'a, Revision> {
+        pub(super) cache: &'a SyncDownloadCache<Revision>,
+        pub(super) signal: &'a AbortSignal,
+    }
+
+    pub(super) async fn wait_for<Value>(signal: &AbortSignal, stage: impl Future<Output = Result<Value, Error>>) -> Result<Option<Value>, Error> {
+        if signal.aborted() {
+            return Ok(None);
+        }
+        let (handle, registration) = AbortHandle::new_pair();
+        let callback = Closure::<dyn FnMut()>::new(move || handle.abort());
+        signal
+            .add_event_listener_with_callback("abort", callback.as_ref().unchecked_ref())
+            .map_err(Error::Js)?;
+        let result = Abortable::new(stage, registration).await;
+        let _ = signal.remove_event_listener_with_callback("abort", callback.as_ref().unchecked_ref());
+        match result {
+            Ok(result) => result.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
+    impl<Revision: Eq> InterruptibleDownload<'_, Revision> {
+        pub(super) async fn run(
+            &self,
+            revision: Revision,
+            range: Range<BlockHeight>,
+            endpoint: usize,
+            download: impl Future<Output = Result<SyncBatchDownload, Error>> + 'static,
+        ) -> Result<Option<SyncBatchDownload>, Error> {
+            if self.signal.aborted() {
+                return Ok(None);
+            }
+
+            let (handle, registration) = AbortHandle::new_pair();
+            let callback = Closure::<dyn FnMut()>::new(move || handle.abort());
+            self.signal
+                .add_event_listener_with_callback("abort", callback.as_ref().unchecked_ref())
+                .map_err(Error::Js)?;
+
+            let shared = {
+                let mut pending = self.cache.0.borrow_mut();
+                match pending.as_ref() {
+                    Some((pending_revision, pending_range, pending_endpoint, future))
+                        if pending_revision == &revision && pending_range == &range && *pending_endpoint == endpoint =>
+                    {
+                        future.clone()
+                    }
+                    _ => {
+                        let future = async move { download.await.map(Rc::new).map_err(Rc::new) }.boxed_local().shared();
+                        *pending = Some((revision, range, endpoint, future.clone()));
+                        future
+                    }
+                }
+            };
+
+            let result = Abortable::new(shared, registration).await;
+            let _ = self.signal.remove_event_listener_with_callback("abort", callback.as_ref().unchecked_ref());
+            if self.signal.aborted() || result.is_err() {
+                return Ok(None);
+            }
+
+            self.cache.0.borrow_mut().take();
+            match result {
+                Ok(Ok(download)) => Ok(Some(Rc::unwrap_or_clone(download))),
+                Ok(Err(error)) => Err(Rc::try_unwrap(error).unwrap_or_else(|error| match error.as_ref() {
+                    Error::Grpc(status) => Error::Grpc(status.clone()),
+                    other => Error::Generic(other.to_string()),
+                })),
+                Err(_) => Ok(None),
+            }
+        }
+    }
+}
+
+async fn await_sync_stage<Value>(
+    stage: impl Future<Output = Result<Value, Error>>,
+    #[cfg(target_arch = "wasm32")] signal: Option<&web_sys::AbortSignal>,
+) -> Result<Option<Value>, Error> {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(signal) = signal {
+        return sync_download::wait_for(signal, stage).await;
+    }
+    stage.await.map(Some)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) use sync_download::SyncDownloadCache;
+
 impl<P: Parameters> WalletChainRevision for MemoryWalletDb<P> {
     type Revision = zcash_client_memory::ChainStateRevision;
 
@@ -488,11 +716,102 @@ fn ensure_chain_revision<W: WalletChainRevision>(db: &W, expected: &W::Revision)
     }
 }
 
+/// Why a transaction's enhancement has not completed, in the coarsest terms a caller needs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EnhancementFailureKind {
+    /// The transaction could not be fetched from the chain data source.
+    Fetch,
+    /// The transaction bytes could not be decoded, or did not match the requested txid.
+    Decode,
+}
+
+/// A transaction whose enhancement has not completed yet.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeferredEnhancement {
+    /// The transaction id, in the canonical (byte-reversed) hexadecimal form.
+    pub txid: String,
+    /// Why the most recent attempt failed, absent when the request has not been attempted by this
+    /// instance yet (for example immediately after a snapshot restore).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<EnhancementFailureKind>,
+    /// How many attempts this instance has made and seen fail.
+    pub attempts: u32,
+}
+
+/// The transactions that still need enhancement, as of the latest sync.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncDiagnostics {
+    pub deferred_enhancements: Vec<DeferredEnhancement>,
+    /// Whether the wallet knows of transparent address history it has not read yet.
+    ///
+    /// Transparent outputs that were spent while the wallet was not looking are only discovered by
+    /// the address history query, so an output on an unread address may still look spendable. This
+    /// is a statement about the wallet, not about any one payment: only a transaction that draws
+    /// on such an address is refused, while one funded entirely from addresses whose history is
+    /// current, or from shielded funds, is built as usual.
+    pub transparent_history_incomplete: bool,
+}
+
+/// Bookkeeping for a request this instance has seen fail.
+#[derive(Clone)]
+struct TrackedEnhancementFailure {
+    kind: EnhancementFailureKind,
+    attempts: u32,
+}
+
+/// What a request achieved when it completed without a failure.
+enum RequestOutcome {
+    /// The request's data was fetched and applied, or its status was recorded.
+    Applied,
+    /// The chain data source could not provide the transaction and the wallet has no mined
+    /// observation of it, so the request was settled without any data.
+    NotFound,
+}
+
+/// The outcome of attempting one transaction request.
+enum RequestFailure {
+    /// The chain moved underneath the snapshot the request came from: every request in the batch
+    /// is unusable, not just this one.
+    Stale,
+    /// The request's data could not be fetched or decoded. Nothing was written to the wallet, so
+    /// the request stays queued and a later sync retries it.
+    Deferred { kind: EnhancementFailureKind, error: Error },
+    /// Applying the request failed while writing to the wallet. The wallet may hold a partial
+    /// update, so this must reach the caller instead of being reported as a deferred request.
+    Fatal(Error),
+}
+
+impl RequestFailure {
+    fn deferred(kind: EnhancementFailureKind, error: impl Into<Error>) -> Self {
+        Self::Deferred { kind, error: error.into() }
+    }
+
+    fn fatal(error: impl Into<Error>) -> Self {
+        Self::Fatal(error.into())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LightwalletdTimeouts {
+    request: Duration,
+    stream_idle: Duration,
+}
+
+struct LightwalletdFallback<T> {
+    clients: Vec<CompactTxStreamerClient<T>>,
+    preferred: AtomicUsize,
+}
+
 pub struct Wallet<W, T> {
     /// Internal database used to maintain wallet data (e.g. accounts, transactions, cached blocks)
     pub(crate) db: Arc<RwLock<W>>,
     // gRPC client used to connect to a lightwalletd instance for network data
     pub(crate) client: CompactTxStreamerClient<T>,
+    lightwalletd_fallback: Option<Arc<LightwalletdFallback<T>>>,
+    lightwalletd_timeouts: Option<LightwalletdTimeouts>,
     zero_indexer_clients: Vec<CompactTxStreamerClient<T>>,
     zero_indexer_send_timeout: Duration,
     pub(crate) network: Network,
@@ -504,9 +823,64 @@ pub struct Wallet<W, T> {
     pub(crate) target_note_count: usize,
     /// Note management: the minimum allowed value for split change amounts
     pub(crate) min_split_output_value: u64,
+    /// Enhancement requests this instance has seen fail. This is presentation state only: the
+    /// requests themselves live in the wallet database, which is what drives retries.
+    enhancement_failures: std::sync::Mutex<BTreeMap<TxId, TrackedEnhancementFailure>>,
+    /// How many times this instance has processed its request queue. Used to space out requests
+    /// that keep failing, so a broken transaction costs one attempt every few syncs instead of one
+    /// per sync.
+    request_cycles: std::sync::atomic::AtomicU64,
 }
 
 impl<W, T> Wallet<W, T> {
+    /// Records that enhancing `txid` failed, keeping the attempt count for reporting.
+    fn record_enhancement_failure(&self, txid: TxId, kind: EnhancementFailureKind) {
+        let mut failures = self.lock_enhancement_failures();
+        let entry = failures.entry(txid).or_insert(TrackedEnhancementFailure { kind, attempts: 0 });
+        entry.kind = kind;
+        entry.attempts = entry.attempts.saturating_add(1);
+    }
+
+    /// Forgets the recorded failure for `txid`, once its enhancement has completed.
+    fn clear_enhancement_failure(&self, txid: TxId) {
+        self.lock_enhancement_failures().remove(&txid);
+    }
+
+    fn lock_enhancement_failures(&self) -> std::sync::MutexGuard<'_, BTreeMap<TxId, TrackedEnhancementFailure>> {
+        // The map is presentation state updated from a single critical section, so a poisoned
+        // lock carries no corrupted wallet data behind it.
+        self.enhancement_failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Counts one pass over the request queue.
+    fn begin_request_cycle(&self) -> u64 {
+        self.request_cycles.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// Whether a request that keeps failing should be left for a later cycle.
+    ///
+    /// A transaction whose data cannot be obtained yet would otherwise cost an attempt on every
+    /// sync, including the sync that precedes building a transaction. The request is never
+    /// dropped; it is only spaced out, and the spacing doubles with each failure up to a cap.
+    /// The state driving it lives with the failure report, so it resets with the wallet instance
+    /// and the next cycle tries again rather than skipping.
+    fn request_backoff_hit(&self, txid: TxId, cycle: u64) -> bool {
+        /// Attempts are made freely up to this count, so an intermittent failure still recovers
+        /// within a sync or two.
+        const ATTEMPTS_BEFORE_BACKOFF: u32 = 2;
+        /// The spacing between attempts doubles with each further failure, up to this exponent
+        /// (a window of eight request cycles).
+        const MAX_BACKOFF_EXPONENT: u32 = 3;
+
+        match self.lock_enhancement_failures().get(&txid) {
+            Some(failure) if failure.attempts >= ATTEMPTS_BEFORE_BACKOFF => {
+                let window = 1u64 << u32::min(failure.attempts - 1, MAX_BACKOFF_EXPONENT);
+                cycle % window != 0
+            }
+            _ => false,
+        }
+    }
+
     fn query_confirmations_policy(&self) -> ConfirmationsPolicy {
         self.confirmations_policy
     }
@@ -523,6 +897,8 @@ impl<W, T: Clone> Clone for Wallet<W, T> {
         Self {
             db: self.db.clone(),
             client: self.client.clone(),
+            lightwalletd_fallback: self.lightwalletd_fallback.clone(),
+            lightwalletd_timeouts: self.lightwalletd_timeouts,
             zero_indexer_clients: self.zero_indexer_clients.clone(),
             zero_indexer_send_timeout: self.zero_indexer_send_timeout,
             network: self.network,
@@ -530,6 +906,8 @@ impl<W, T: Clone> Clone for Wallet<W, T> {
             compact_block_cdn: self.compact_block_cdn.clone(),
             target_note_count: self.target_note_count,
             min_split_output_value: self.min_split_output_value,
+            enhancement_failures: std::sync::Mutex::new(self.lock_enhancement_failures().clone()),
+            request_cycles: std::sync::atomic::AtomicU64::new(self.request_cycles.load(std::sync::atomic::Ordering::Relaxed)),
         }
     }
 }
@@ -590,6 +968,105 @@ where
         self.zero_indexer_send_timeout = send_timeout;
     }
 
+    pub(crate) fn set_lightwalletd_options(&mut self, clients: Vec<T>, request: Duration, stream_idle: Duration) {
+        self.lightwalletd_timeouts = Some(LightwalletdTimeouts { request, stream_idle });
+        self.lightwalletd_fallback = (!clients.is_empty()).then(|| {
+            Arc::new(LightwalletdFallback {
+                clients: clients.into_iter().map(CompactTxStreamerClient::new).collect(),
+                preferred: AtomicUsize::new(0),
+            })
+        });
+    }
+
+    fn chain_data_timeout(&self) -> Duration {
+        self.lightwalletd_timeouts.map_or(self.zero_indexer_send_timeout, |timeouts| timeouts.request)
+    }
+
+    fn block_source(&self) -> CdnFallbackBlockSource {
+        let idle_timeout = self
+            .lightwalletd_timeouts
+            .map_or(DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT, |timeouts| timeouts.stream_idle);
+        let options = BlockDownloadOptions {
+            idle_timeout,
+            failover: self.lightwalletd_fallback.is_some(),
+        };
+        CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone(), options)
+    }
+
+    async fn with_lightwalletd<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>) -> Result<R, Error> {
+        self.with_lightwalletd_interruptible(
+            request,
+            #[cfg(target_arch = "wasm32")]
+            None,
+        )
+        .await
+    }
+
+    async fn with_lightwalletd_interruptible<R>(
+        &self,
+        mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>,
+        #[cfg(target_arch = "wasm32")] signal: Option<&web_sys::AbortSignal>,
+    ) -> Result<R, Error> {
+        let Some(fallback) = &self.lightwalletd_fallback else {
+            return request(self.client.clone(), 0, false).await;
+        };
+        let preferred = fallback.preferred.load(Ordering::Relaxed);
+        let client_at = |index: usize| {
+            if index == 0 {
+                self.client.clone()
+            } else {
+                fallback.clients[index - 1].clone()
+            }
+        };
+        let mut last_error = match request(client_at(preferred), preferred, false).await {
+            Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => status,
+            result => return result,
+        };
+
+        for index in (0..=fallback.clients.len()).filter(|index| *index != preferred) {
+            let mut client = client_at(index);
+            if index != 0 {
+                let expected = match self.network {
+                    Network::MainNetwork => "main",
+                    Network::TestNetwork => "test",
+                };
+                let info = await_sync_stage(
+                    async {
+                        let response = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_lightd_info(service::Empty {}))
+                            .await
+                            .map_err(|_| chain_data_call_timed_out("Lightwalletd network information"))??;
+                        Ok(response.into_inner())
+                    },
+                    #[cfg(target_arch = "wasm32")]
+                    signal,
+                )
+                .await;
+                match info {
+                    Ok(Some(info)) if info.chain_name == expected => {}
+                    Ok(Some(_)) => {
+                        tracing::warn!("Skipping Lightwalletd endpoint {} on a different network", index + 1);
+                        continue;
+                    }
+                    Ok(None) => return Err(tonic::Status::cancelled("Synchronization interrupted").into()),
+                    Err(error) => {
+                        tracing::warn!("Could not verify Lightwalletd endpoint {}: {error}", index + 1);
+                        continue;
+                    }
+                }
+            }
+            match request(client, index, true).await {
+                Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => last_error = status,
+                result => {
+                    if result.is_ok() {
+                        let _ = fallback.preferred.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
+                    }
+                    return result;
+                }
+            }
+        }
+        Err(last_error.into())
+    }
+
     fn transfer_confirmations_policy(&self, db: &W, expiry_delta_blocks: Option<u32>) -> Result<ConfirmationsPolicy, Error> {
         expiry_delta_blocks.map(validate_expiry_delta_blocks).transpose()?;
         if expiry_delta_blocks.is_some() {
@@ -624,6 +1101,8 @@ where
         Ok(Wallet {
             db: Arc::new(RwLock::new(db)),
             client: CompactTxStreamerClient::new(client),
+            lightwalletd_fallback: None,
+            lightwalletd_timeouts: None,
             zero_indexer_clients: zero_indexer_clients.into_iter().map(CompactTxStreamerClient::new).collect(),
             zero_indexer_send_timeout,
             network,
@@ -631,6 +1110,8 @@ where
             compact_block_cdn,
             target_note_count: 4,
             min_split_output_value: 10000000,
+            enhancement_failures: std::sync::Mutex::new(BTreeMap::new()),
+            request_cycles: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -638,16 +1119,15 @@ where
     where
         W: WalletChainRevision,
     {
-        let mut client = self.client.clone();
-        // TODO: This should be held in the Wallet struct so we can download in parallel
-        let db_cache = MemBlockCache::new();
-        let mut block_source = CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone());
-
-        let mut db = self.db.write().await;
-        run_with_block_source(&mut client, &mut block_source, &self.network.clone(), &db_cache, &mut *db, BATCH_SIZE)
-            .await
-            .map_err(|error| -> Error { error.into() })?;
-        drop(db);
+        self.with_lightwalletd(async |mut client, _, _| {
+            let db_cache = MemBlockCache::new();
+            let mut block_source = self.block_source();
+            let mut db = self.db.write().await;
+            run_with_block_source(&mut client, &mut block_source, &self.network, &db_cache, &mut *db, BATCH_SIZE)
+                .await
+                .map_err(|error| -> Error { error.into() })
+        })
+        .await?;
         self.process_pending_transaction_requests().await
     }
 
@@ -657,46 +1137,34 @@ where
     where
         W: WalletChainRevision,
     {
-        let mut client = self.client.clone();
-        let db_cache = MemBlockCache::new();
-        let mut block_source = CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone());
-
-        let mut db = self.db.write().await;
-        let did_work = run_next_batch_with_block_source(
-            &mut client,
-            &mut block_source,
-            &self.network.clone(),
-            &db_cache,
-            &mut *db,
-            batch_size.unwrap_or(BATCH_SIZE),
-        )
-        .await
-        .map_err(|error| -> Error { error.into() })?;
-        drop(db);
-        self.process_pending_transaction_requests().await?;
-        Ok(did_work)
+        self.sync_next_batch_with_mode(batch_size, false).await
     }
 
     pub async fn sync_next_batch_optimized(&self, batch_size: Option<u32>) -> Result<bool, Error>
     where
         W: WalletChainRevision,
     {
-        let mut client = self.client.clone();
-        let db_cache = MemBlockCache::new();
-        let mut block_source = CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone());
+        self.sync_next_batch_with_mode(batch_size, true).await
+    }
 
-        let mut db = self.db.write().await;
-        let did_work = run_next_batch_optimized_with_block_source(
-            &mut client,
-            &mut block_source,
-            &self.network.clone(),
-            &db_cache,
-            &mut *db,
-            batch_size.unwrap_or(BATCH_SIZE),
-        )
-        .await
-        .map_err(|error| -> Error { error.into() })?;
-        drop(db);
+    async fn sync_next_batch_with_mode(&self, batch_size: Option<u32>, optimized: bool) -> Result<bool, Error>
+    where
+        W: WalletChainRevision,
+    {
+        let did_work = self
+            .with_lightwalletd(async |mut client, _, _| {
+                let db_cache = MemBlockCache::new();
+                let mut block_source = self.block_source();
+                let mut db = self.db.write().await;
+                let batch_size = batch_size.unwrap_or(BATCH_SIZE);
+                if optimized {
+                    run_next_batch_optimized_with_block_source(&mut client, &mut block_source, &self.network, &db_cache, &mut *db, batch_size).await
+                } else {
+                    run_next_batch_with_block_source(&mut client, &mut block_source, &self.network, &db_cache, &mut *db, batch_size).await
+                }
+                .map_err(|error| -> Error { error.into() })
+            })
+            .await?;
         self.process_pending_transaction_requests().await?;
         Ok(did_work)
     }
@@ -713,22 +1181,152 @@ where
     }
 
     async fn get_transaction_with_fallback(&self, filter: service::TxFilter, prefer_zero_indexer: bool) -> Result<service::RawTransaction, tonic::Status> {
-        let mut lightwalletd = self.client.clone();
+        let get_from_lightwalletd = |filter: service::TxFilter| async move {
+            self.with_lightwalletd(async |mut client, _, _| {
+                match tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_transaction(filter.clone())).await {
+                    Ok(result) => Ok(result?.into_inner()),
+                    Err(_) => Err(transaction_lookup_timed_out().into()),
+                }
+            })
+            .await
+            .map_err(lightwalletd_status)
+        };
         if prefer_zero_indexer && !self.zero_indexer_clients.is_empty() {
-            let clients = self.zero_indexer_clients.clone();
+            let clients = &self.zero_indexer_clients;
             get_from_zero_indexers_with_fallback(
                 clients.len(),
                 filter,
                 self.zero_indexer_send_timeout,
-                move |index, filter| {
+                |index, filter| {
                     let mut client = clients[index].clone();
                     async move { client.get_transaction(filter).await.map(tonic::Response::into_inner) }
                 },
-                |filter| async move { lightwalletd.get_transaction(filter).await.map(tonic::Response::into_inner) },
+                get_from_lightwalletd,
             )
             .await
         } else {
-            lightwalletd.get_transaction(filter).await.map(tonic::Response::into_inner)
+            get_from_lightwalletd(filter).await
+        }
+    }
+
+    /// Fetches the raw data for one transaction request and applies it to the wallet.
+    ///
+    /// A failure is classified before it reaches the caller: only [`RequestFailure::Stale`]
+    /// invalidates the batch the request came from, because every other failure is about this
+    /// transaction's own data and leaves its request queued for a later attempt.
+    async fn process_transaction_request(&self, requested_txid: TxId, needs_enhancement: bool, revision: &W::Revision) -> Result<RequestOutcome, RequestFailure>
+    where
+        W: WalletChainRevision,
+    {
+        let prefer_zero_indexer = if needs_enhancement {
+            false
+        } else {
+            let db = self.db.read().await;
+            matches!(db.get_transaction(requested_txid), Ok(Some(tx)) if requires_zero_indexer(&tx))
+        };
+        let response = self.fetch_transaction_for_request(requested_txid, prefer_zero_indexer).await;
+        let mut db = self.checked_history_write(revision).await.map_err(|error| match error {
+            // The chain moved underneath the snapshot: nothing in this batch can be trusted.
+            Error::HistoryQueryStale => RequestFailure::Stale,
+            // The wallet could not even be opened for writing.
+            other => RequestFailure::fatal(other),
+        })?;
+        let raw = match response {
+            Ok(raw) => raw,
+            Err(status) if status.code() == tonic::Code::NotFound => {
+                // The chain data source cannot provide this transaction. Recording the answer ends
+                // enhancement, which is right for a transaction no wallet observation vouches for.
+                // For one the wallet has seen mined, the backend keeps the mined status instead:
+                // the transaction must exist, so the answer describes the server's lagging view and
+                // the request is retried rather than dropped.
+                if let Err(error) = db.set_transaction_status(requested_txid, TransactionStatus::TxidNotRecognized) {
+                    let error = Error::from(error);
+                    // A transaction the wallet never recorded has no status to write. The answer
+                    // still settles the request, and a caller asking by hand is told the
+                    // transaction was not found rather than shown a local bookkeeping error.
+                    if !matches!(&error, Error::MemoryClient(zcash_client_memory::Error::TransactionNotFound(_))) {
+                        // Any other failure may have written part of the status, so the caller
+                        // must not be told the sync completed.
+                        return Err(RequestFailure::fatal(error));
+                    }
+                }
+                let still_pending = db
+                    .transaction_data_requests()
+                    .map_err(RequestFailure::fatal)?
+                    .into_iter()
+                    .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if id == requested_txid));
+                if still_pending {
+                    return Err(RequestFailure::deferred(
+                        EnhancementFailureKind::Fetch,
+                        Error::Generic(format!(
+                            "The chain data source cannot provide transaction {requested_txid}, which the wallet has seen mined"
+                        )),
+                    ));
+                }
+                return Ok(RequestOutcome::NotFound);
+            }
+            Err(status) => return Err(RequestFailure::deferred(EnhancementFailureKind::Fetch, status)),
+        };
+
+        let status =
+            transaction_status_from_raw_height(requested_txid, raw.height).map_err(|error| RequestFailure::deferred(EnhancementFailureKind::Decode, error))?;
+        if !needs_enhancement {
+            // A status write is this request's only effect, and it can fail part-way through.
+            db.set_transaction_status(requested_txid, status).map_err(RequestFailure::fatal)?;
+            return Ok(RequestOutcome::Applied);
+        }
+
+        let mined_height = match status {
+            TransactionStatus::Mined(height) => Some(height),
+            TransactionStatus::NotInMainChain => None,
+            TransactionStatus::TxidNotRecognized => unreachable!(),
+        };
+        let parse_height = match mined_height {
+            Some(height) => height,
+            None => db
+                .chain_height()
+                .map_err(|error| RequestFailure::deferred(EnhancementFailureKind::Decode, error))?
+                .map(|height| height + 1)
+                .or_else(|| self.network.activation_height(NetworkUpgrade::Sapling))
+                .ok_or_else(|| {
+                    RequestFailure::deferred(
+                        EnhancementFailureKind::Decode,
+                        Error::Generic(format!("Unable to determine consensus branch for transaction {requested_txid}")),
+                    )
+                })?,
+        };
+        let tx = zcash_primitives::transaction::Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, parse_height))
+            .map_err(|error| RequestFailure::deferred(EnhancementFailureKind::Decode, error))?;
+        if tx.txid() != requested_txid {
+            return Err(RequestFailure::deferred(
+                EnhancementFailureKind::Decode,
+                Error::Generic(format!("Transaction data mismatch: requested {requested_txid}, received {}", tx.txid())),
+            ));
+        }
+
+        // Storing is not atomic in this backend: the transaction row and its status are written
+        // before the outputs are. A failure here therefore leaves a partial update, which must be
+        // reported rather than deferred, so that no caller builds on a half-applied transaction.
+        decrypt_and_store_transaction(&self.network, &mut *db, &tx, mined_height).map_err(RequestFailure::fatal)?;
+        Ok(RequestOutcome::Applied)
+    }
+
+    /// Fetches the raw data for a request, retrying once when the transport itself failed.
+    ///
+    /// A single failed round-trip is not evidence that the transaction cannot be enhanced, and
+    /// deferring the request for it would cost a whole sync cycle.
+    async fn fetch_transaction_for_request(&self, requested_txid: TxId, prefer_zero_indexer: bool) -> Result<service::RawTransaction, tonic::Status> {
+        let filter = || service::TxFilter {
+            block: None,
+            index: 0,
+            hash: requested_txid.as_ref().to_vec(),
+        };
+        match self.get_transaction_with_fallback(filter(), prefer_zero_indexer).await {
+            Err(error) if self.lightwalletd_fallback.is_none() && is_retryable_transport_error(&error) => {
+                tracing::warn!("Retrying transaction fetch for {requested_txid} after transport error: {error}");
+                self.get_transaction_with_fallback(filter(), prefer_zero_indexer).await
+            }
+            other => other,
         }
     }
 
@@ -756,62 +1354,32 @@ where
             (db.chain_state_revision(), requests)
         };
 
-        let mut client = self.client.clone();
+        // One transaction must not be able to stall the rest of the queue: a request whose data
+        // the wallet cannot fetch, decode or store stays queued for a later sync, while the
+        // requests after it are still handled. Only a chain that moved underneath the snapshot
+        // invalidates the batch, since then no reply can be trusted.
+        let cycle = self.begin_request_cycle();
         for (requested_txid, needs_enhancement) in transaction_requests {
-            let prefer_zero_indexer = if needs_enhancement {
-                false
-            } else {
-                let db = self.db.read().await;
-                matches!(db.get_transaction(requested_txid), Ok(Some(tx)) if requires_zero_indexer(&tx))
-            };
-            let response = self
-                .get_transaction_with_fallback(
-                    service::TxFilter {
-                        block: None,
-                        index: 0,
-                        hash: requested_txid.as_ref().to_vec(),
-                    },
-                    prefer_zero_indexer,
-                )
-                .await;
-            let mut db = self.checked_history_write(&revision).await?;
-            let raw = match response {
-                Ok(raw) => raw,
-                Err(status) if !needs_enhancement && status.code() == tonic::Code::NotFound => {
-                    db.set_transaction_status(requested_txid, TransactionStatus::TxidNotRecognized)?;
-                    continue;
-                }
-                Err(status) => return Err(status.into()),
-            };
-
-            let status = transaction_status_from_raw_height(requested_txid, raw.height)?;
-            if !needs_enhancement {
-                db.set_transaction_status(requested_txid, status)?;
+            if self.request_backoff_hit(requested_txid, cycle) {
+                tracing::debug!("Leaving transaction request {requested_txid} for a later sync");
                 continue;
             }
-
-            let mined_height = match status {
-                TransactionStatus::Mined(height) => Some(height),
-                TransactionStatus::NotInMainChain => None,
-                TransactionStatus::TxidNotRecognized => unreachable!(),
-            };
-            let parse_height = match mined_height {
-                Some(height) => height,
-                None => db
-                    .chain_height()?
-                    .map(|height| height + 1)
-                    .or_else(|| self.network.activation_height(NetworkUpgrade::Sapling))
-                    .ok_or_else(|| Error::Generic(format!("Unable to determine consensus branch for transaction {requested_txid}")))?,
-            };
-            let tx = zcash_primitives::transaction::Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, parse_height))?;
-            if tx.txid() != requested_txid {
-                return Err(Error::Generic(format!(
-                    "Transaction data mismatch: requested {requested_txid}, received {}",
-                    tx.txid()
-                )));
+            match self.process_transaction_request(requested_txid, needs_enhancement, &revision).await {
+                Ok(_) => {
+                    if needs_enhancement {
+                        self.clear_enhancement_failure(requested_txid);
+                    }
+                }
+                Err(RequestFailure::Stale) => return Err(Error::HistoryQueryStale),
+                Err(RequestFailure::Fatal(error)) => return Err(error),
+                Err(RequestFailure::Deferred { kind, error }) => {
+                    tracing::warn!("Deferring transaction request {requested_txid}: {error}");
+                    // A status query that keeps failing is spaced out like any other request; only
+                    // enhancement failures are reported, since that is what leaves a transaction
+                    // short of data.
+                    self.record_enhancement_failure(requested_txid, kind);
+                }
             }
-
-            decrypt_and_store_transaction(&self.network, &mut *db, &tx, mined_height)?;
         }
 
         // Processing change history may advance the recovery gap and discover
@@ -855,41 +1423,58 @@ where
                 let as_of_height = block_range_end - 1;
                 consume_transparent_history_budget(&mut remaining_address_requests)?;
 
-                let mut transactions = client
-                    .get_taddress_txids(service::TransparentAddressBlockFilter {
-                        address: request.address().encode(&self.network),
-                        range: Some(service::BlockRange {
-                            start: Some(service::BlockId {
-                                height: u64::from(request.block_range_start()),
-                                hash: vec![],
-                            }),
-                            end: Some(service::BlockId {
-                                height: u64::from(as_of_height),
-                                hash: vec![],
-                            }),
-                            pool_types: vec![],
+                let filter = service::TransparentAddressBlockFilter {
+                    address: request.address().encode(&self.network),
+                    range: Some(service::BlockRange {
+                        start: Some(service::BlockId {
+                            height: u64::from(request.block_range_start()),
+                            hash: vec![],
                         }),
-                    })
-                    .await?
-                    .into_inner();
-
-                while let Some(raw) = transactions.try_next().await? {
-                    let mut db = self.checked_history_write(&revision).await?;
-                    let mined_height = match raw.height {
-                        0 | u64::MAX => {
-                            return Err(Error::Generic(format!(
-                                "Transparent transaction query returned unmined transaction at height {}",
-                                raw.height
-                            )));
+                        end: Some(service::BlockId {
+                            height: u64::from(as_of_height),
+                            hash: vec![],
+                        }),
+                        pool_types: vec![],
+                    }),
+                };
+                let results = self
+                    .with_lightwalletd(async |mut client, _, _| {
+                        let mut transactions = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_taddress_txids(filter.clone()))
+                            .await
+                            .map_err(|_| chain_data_call_timed_out("transparent history"))??
+                            .into_inner();
+                        let idle_timeout = self
+                            .lightwalletd_timeouts
+                            .map_or(self.zero_indexer_send_timeout, |timeouts| timeouts.stream_idle);
+                        while let Some(raw) = tokio_with_wasm::alias::time::timeout(idle_timeout, transactions.try_next())
+                            .await
+                            .map_err(|_| chain_data_call_timed_out("the transparent history stream"))??
+                        {
+                            let mut db = self.checked_history_write(&revision).await?;
+                            let mined_height = match raw.height {
+                                0 | u64::MAX => {
+                                    return Err(Error::Generic(format!(
+                                        "Transparent transaction query returned unmined transaction at height {}",
+                                        raw.height
+                                    )));
+                                }
+                                height => BlockHeight::from_u32(
+                                    u32::try_from(height)
+                                        .map_err(|_| Error::Generic(format!("Invalid mined height {height} returned for transparent transaction")))?,
+                                ),
+                            };
+                            let tx = Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, mined_height))?;
+                            decrypt_and_store_transaction(&self.network, &mut *db, &tx, Some(mined_height))?;
                         }
-                        height => BlockHeight::from_u32(
-                            u32::try_from(height).map_err(|_| Error::Generic(format!("Invalid mined height {height} returned for transparent transaction")))?,
-                        ),
-                    };
-                    let tx = zcash_primitives::transaction::Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, mined_height))?;
-
-                    decrypt_and_store_transaction(&self.network, &mut *db, &tx, Some(mined_height))?;
+                        Ok(())
+                    })
+                    .await;
+                if matches!(&results, Err(Error::Grpc(status)) if status.code() == tonic::Code::DeadlineExceeded) {
+                    // Leave the cursor in place until a reply covers the whole range.
+                    tracing::warn!("Transparent history timed out; deferring the remaining requests");
+                    break;
                 }
+                results?;
 
                 let mut db = self.checked_history_write(&revision).await?;
                 db.notify_address_checked(request.clone(), as_of_height)?;
@@ -904,37 +1489,271 @@ where
         Ok(())
     }
 
+    /// Fills pending scan ranges within `start..end` and commits them together on success.
+    pub async fn rescan_range(&self, start: BlockHeight, end: BlockHeight) -> Result<(), Error>
+    where
+        W: WalletChainRevision + Clone,
+    {
+        let (bounds, revision, ranges) = {
+            let db = self.db.read().await;
+            let birthday = db
+                .get_wallet_birthday()?
+                .ok_or_else(|| Error::Generic("Range sync needs an account".to_owned()))?;
+            let chain_tip = db
+                .chain_height()?
+                .ok_or_else(|| Error::Generic("Sync the wallet once before requesting a range".to_owned()))?;
+            let bounds = start.max(birthday)..end.min(chain_tip + 1);
+            let ranges = Self::pending_ranges_with_successors(&*db, &bounds)?;
+            (bounds, db.chain_state_revision(), ranges)
+        };
+        if ranges.is_empty() {
+            return Ok(());
+        }
+
+        let mut block_source = self.block_source();
+        let mut downloaded = Vec::new();
+        for (range, successor_hash) in &ranges {
+            let mut chunk_start = range.start;
+            while chunk_start < range.end {
+                let chunk_end = chunk_start + (range.end - chunk_start).min(RESCAN_CHUNK_BLOCKS);
+                let anchor_height = chunk_start - 1;
+                let (chain_state, blocks) = self
+                    .with_lightwalletd(async |mut client, _, _| {
+                        let chain_state = Self::fetch_chain_state(&mut client, anchor_height, self.chain_data_timeout()).await?;
+                        if chain_state.block_height() != anchor_height {
+                            return Err(Error::Generic(format!(
+                                "Expected tree state at {anchor_height}, received {}",
+                                chain_state.block_height()
+                            )));
+                        }
+
+                        // A stored successor anchors the other side of a gap. Fetch it for verification
+                        // and exclude it from the scan.
+                        let expected_successor = successor_hash.filter(|_| chunk_end == range.end);
+                        let download_end = u64::from(chunk_end) + u64::from(expected_successor.is_some());
+                        let request = service::BlockRange {
+                            start: Some(service::BlockId {
+                                height: chunk_start.into(),
+                                hash: vec![],
+                            }),
+                            end: Some(service::BlockId {
+                                height: download_end - 1,
+                                hash: vec![],
+                            }),
+                            pool_types: vec![],
+                        };
+                        let mut blocks = block_source.get_block_range(&mut client, request, Some(chain_state.block_hash())).await?;
+                        validate_sequence(&blocks, chunk_start.into(), download_end, Some(chain_state.block_hash()))
+                            .map_err(|e| Error::Generic(format!("Invalid block range: {e}")))?;
+                        if let Some(expected_hash) = expected_successor
+                            && blocks.pop().is_none_or(|block| block.hash() != expected_hash)
+                        {
+                            return Err(Error::Generic(format!("Downloaded range does not match the stored block at {chunk_end}")));
+                        }
+                        Ok((chain_state, blocks))
+                    })
+                    .await?;
+                downloaded.push((chunk_start..chunk_end, chain_state, blocks));
+                chunk_start = chunk_end;
+            }
+        }
+
+        let mut db = self.checked_history_write(&revision).await?;
+        if Self::pending_ranges_with_successors(&*db, &bounds)? != ranges {
+            return Err(Error::HistoryQueryStale);
+        }
+
+        // The scanner can write before reporting a tree or storage error. Stage the changes on
+        // the current wallet under the write lock so concurrent wallet updates are preserved.
+        let mut staged = db.clone();
+        for (chunk, chain_state, blocks) in downloaded {
+            if staged
+                .block_metadata(chain_state.block_height())?
+                .is_some_and(|anchor| anchor.block_hash() != chain_state.block_hash())
+            {
+                return Err(Error::Generic(format!(
+                    "Downloaded range does not match the stored block at {}",
+                    chain_state.block_height()
+                )));
+            }
+            for block in &blocks {
+                if staged.block_metadata(block.height())?.is_some_and(|stored| stored.block_hash() != block.hash()) {
+                    return Err(Error::Generic(format!(
+                        "Downloaded block does not match the stored block at {}",
+                        block.height()
+                    )));
+                }
+            }
+            let block_count = blocks.len();
+            let cache = MemBlockCache::new();
+            cache.insert(blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
+            let scanned = zcash_client_backend::data_api::chain::scan_cached_blocks(&self.network, &cache, &mut staged, chunk.start, &chain_state, block_count)
+                .map_err(|e| Error::Generic(format!("Scan error: {e}")))?;
+            if scanned.scanned_range() != chunk {
+                return Err(Error::Generic(format!("Could not scan the full range {}..{}", chunk.start, chunk.end)));
+            }
+        }
+        *db = staged;
+        Ok(())
+    }
+
+    fn pending_ranges_with_successors(db: &W, bounds: &Range<BlockHeight>) -> Result<Vec<(Range<BlockHeight>, Option<BlockHash>)>, Error> {
+        let mut ranges = Vec::new();
+        for pending in db.suggest_scan_ranges()? {
+            let range = pending.block_range().start.max(bounds.start)..pending.block_range().end.min(bounds.end);
+            if !range.is_empty() {
+                let successor_hash = db.block_metadata(range.end)?.map(|block| block.block_hash());
+                ranges.push((range, successor_hash));
+            }
+        }
+        ranges.sort_unstable_by_key(|(range, _)| range.start);
+        Ok(ranges)
+    }
+
+    /// Refuses to fund a transaction from transparent inputs whose address history is unread.
+    ///
+    /// A transparent output spent in an unread part of its address's history still looks unspent
+    /// to the wallet, so selecting it produces a transaction the network rejects. The answer comes
+    /// from the database rather than from this instance, so it holds for every handle on the same
+    /// wallet and survives a snapshot restore. Only the addresses this transaction draws on are
+    /// consulted: another account's unread history has no bearing on these inputs.
+    fn ensure_transparent_addresses_checked(&self, db: &W, addresses: &[TransparentAddress]) -> Result<(), Error> {
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let history_pending = db.transaction_data_requests()?.into_iter().any(|request| match request {
+            TransactionDataRequest::TransactionsInvolvingAddress(request) => addresses.contains(&request.address()),
+            _ => false,
+        });
+        if history_pending { Err(Error::TransparentHistoryIncomplete) } else { Ok(()) }
+    }
+
+    /// Applies [`Self::ensure_transparent_addresses_checked`] to the inputs a proposal selected.
+    fn ensure_transparent_proposal_allowed<FeeRuleT, ProposalNoteRef>(
+        &self,
+        db: &W,
+        proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, ProposalNoteRef>,
+    ) -> Result<(), Error> {
+        let selected = proposal
+            .steps()
+            .iter()
+            .flat_map(|step| step.transparent_inputs().iter())
+            .map(|input| *input.recipient_address())
+            .collect::<Vec<_>>();
+        self.ensure_transparent_addresses_checked(db, &selected)
+    }
+
+    /// Reports the transactions whose enhancement has not completed.
+    ///
+    /// The persistent request queue is the source of truth, so this list survives a snapshot
+    /// restore even though the failure details recorded here do not; the next sync repopulates
+    /// them. Requests are retried by this queue, not by this report.
+    pub async fn sync_diagnostics(&self) -> Result<SyncDiagnostics, Error>
+    where
+        W: WalletChainRevision,
+    {
+        let requests = {
+            let db = self.db.read().await;
+            db.transaction_data_requests()?
+        };
+        let pending = requests
+            .iter()
+            .filter_map(|request| match request {
+                TransactionDataRequest::Enhancement(txid) => Some(*txid),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+
+        let transparent_history_incomplete = requests
+            .iter()
+            .any(|request| matches!(request, TransactionDataRequest::TransactionsInvolvingAddress(_)));
+
+        let mut failures = self.lock_enhancement_failures();
+        // Only what is still queued is still deferred: a request also disappears from here when it
+        // was resolved through another path, such as a manual retry or a snapshot restore. Both
+        // kinds count here, because both are backed off using these attempt counts.
+        let pending_any = requests
+            .iter()
+            .filter_map(|request| match request {
+                TransactionDataRequest::Enhancement(txid) | TransactionDataRequest::GetStatus(txid) => Some(*txid),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        failures.retain(|txid, _| pending_any.contains(txid));
+
+        Ok(SyncDiagnostics {
+            deferred_enhancements: pending
+                .into_iter()
+                .map(|txid| {
+                    let failure = failures.get(&txid);
+                    DeferredEnhancement {
+                        txid: txid.as_hex(),
+                        kind: failure.map(|failure| failure.kind),
+                        attempts: failure.map_or(0, |failure| failure.attempts),
+                    }
+                })
+                .collect(),
+            transparent_history_incomplete,
+        })
+    }
+
+    /// Attempts to enhance `txid` immediately and reports the outcome to the caller.
+    ///
+    /// This is the manual counterpart of the automatic retry a later sync performs, for a user
+    /// who knows about a transaction the wallet has not picked up yet.
+    pub async fn enhance_transaction(&self, txid: TxId) -> Result<(), Error>
+    where
+        W: WalletChainRevision,
+    {
+        let revision = {
+            let db = self.db.read().await;
+            db.chain_state_revision()
+        };
+        match self.process_transaction_request(txid, true, &revision).await {
+            // A caller asking by hand is told when the transaction could not be found, rather than
+            // being told the call succeeded with nothing to show for it.
+            Ok(RequestOutcome::NotFound) => {
+                self.clear_enhancement_failure(txid);
+                Err(Error::TransactionNotFound(txid))
+            }
+            Ok(RequestOutcome::Applied) => {
+                self.clear_enhancement_failure(txid);
+                Ok(())
+            }
+            Err(RequestFailure::Stale) => Err(Error::HistoryQueryStale),
+            Err(RequestFailure::Fatal(error)) => Err(error),
+            Err(RequestFailure::Deferred { kind, error }) => {
+                self.record_enhancement_failure(txid, kind);
+                Err(error)
+            }
+        }
+    }
+
     /// Benchmark helper: download a contiguous block range over gRPC-web and
     /// discard it (no DB write, no scan). Returns the number of blocks fetched.
     /// Used to measure raw download throughput and concurrency scaling.
     pub async fn bench_download_range(&self, start_height: u32, count: u32) -> Result<u32, Error> {
-        use zcash_client_backend::proto::compact_formats::CompactBlock;
         use zcash_client_backend::proto::service;
 
-        let mut client = self.client.clone();
-        let start_id = service::BlockId {
-            height: start_height as u64,
-            ..Default::default()
+        let range = service::BlockRange {
+            start: Some(service::BlockId {
+                height: start_height.into(),
+                ..Default::default()
+            }),
+            end: Some(service::BlockId {
+                height: (start_height + count - 1).into(),
+                ..Default::default()
+            }),
+            pool_types: vec![],
         };
-        let end_id = service::BlockId {
-            height: (start_height + count - 1) as u64,
-            ..Default::default()
-        };
-
-        let blocks: Vec<CompactBlock> = client
-            .get_block_range(service::BlockRange {
-                start: Some(start_id),
-                end: Some(end_id),
-                pool_types: vec![],
-            })
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-            .into_inner()
-            .try_collect()
-            .await
-            .map_err(|e| Error::Generic(format!("Stream error: {e}")))?;
-
-        Ok(blocks.len() as u32)
+        let idle_timeout = self
+            .lightwalletd_timeouts
+            .map_or(DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT, |timeouts| timeouts.stream_idle);
+        self.with_lightwalletd(async |mut client, _, _| {
+            let blocks = fetch_lightwalletd_chunk(&mut client, range.clone(), idle_timeout).await?;
+            Ok(blocks.len() as u32)
+        })
+        .await
     }
 
     /// Execute a full journal-aware sync cycle:
@@ -984,8 +1803,34 @@ where
     pub async fn prepare_sync_batch(&self, batch_size: Option<u32>, refresh: bool) -> Result<Option<Vec<u8>>, Error>
     where
         W: WalletChainRevision,
+        T: 'static,
     {
-        self.prepare_sync_batch_impl(batch_size, false, refresh, None).await
+        self.prepare_sync_batch_impl(
+            batch_size,
+            false,
+            refresh,
+            None,
+            #[cfg(target_arch = "wasm32")]
+            None,
+        )
+        .await
+        .map(PreparedSyncBatch::into_journal)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn prepare_sync_batch_interruptible(
+        &self,
+        batch_size: Option<u32>,
+        refresh: bool,
+        signal: &web_sys::AbortSignal,
+        cache: &SyncDownloadCache<W::Revision>,
+    ) -> Result<PreparedSyncBatch, Error>
+    where
+        W: WalletChainRevision,
+        T: 'static,
+    {
+        let interruption = sync_download::InterruptibleDownload { cache, signal };
+        self.prepare_sync_batch_impl(batch_size, false, refresh, None, Some(interruption)).await
     }
 
     /// Run the session-level setup (subtree roots, chain tip, transparent UTXOs)
@@ -994,24 +1839,17 @@ where
     pub async fn sync_session_setup(&self) -> Result<(), Error> {
         use zcash_client_backend::proto::service;
 
-        let mut client = self.client.clone();
-        let mut db = self.db.write().await;
-
-        let tip_height: zcash_protocol::consensus::BlockHeight = client
-            .get_latest_block(service::ChainSpec::default())
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-            .get_ref()
-            .height
-            .try_into()
-            .map_err(|_| Error::Generic("Invalid tip height".into()))?;
-        db.update_chain_tip(tip_height).map_err(|e| Error::Generic(format!("DB error: {e}")))?;
-
-        self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
-
-        self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db).await?;
-
-        Ok(())
+        self.with_lightwalletd(async |mut client, _, _| {
+            let mut db = self.db.write().await;
+            let response = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_latest_block(service::ChainSpec::default()))
+                .await
+                .map_err(|_| chain_data_call_timed_out("the chain tip"))??;
+            let tip_height = response.get_ref().height.try_into().map_err(|_| Error::Generic("Invalid tip height".into()))?;
+            db.update_chain_tip(tip_height).map_err(|e| Error::Generic(format!("DB error: {e}")))?;
+            self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
+            self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db).await
+        })
+        .await
     }
 
     /// Optimized journal-aware batch: identical to [`prepare_sync_batch`] but uses
@@ -1020,8 +1858,18 @@ where
     pub async fn prepare_sync_batch_optimized(&self, batch_size: Option<u32>) -> Result<Option<Vec<u8>>, Error>
     where
         W: WalletChainRevision,
+        T: 'static,
     {
-        self.prepare_sync_batch_impl(batch_size, true, true, None).await
+        self.prepare_sync_batch_impl(
+            batch_size,
+            true,
+            true,
+            None,
+            #[cfg(target_arch = "wasm32")]
+            None,
+        )
+        .await
+        .map(PreparedSyncBatch::into_journal)
     }
 
     /// Benchmark helper: run one baseline journal batch and return per-stage
@@ -1031,10 +1879,20 @@ where
     pub async fn bench_prepare_sync_batch_timed(&self, batch_size: Option<u32>, refresh: bool) -> Result<Option<String>, Error>
     where
         W: WalletChainRevision,
+        T: 'static,
     {
         let mut t = [0.0f64; 4];
-        let r = self.prepare_sync_batch_impl(batch_size, false, refresh, Some(&mut t)).await?;
-        Ok(r.map(|_| {
+        let r = self
+            .prepare_sync_batch_impl(
+                batch_size,
+                false,
+                refresh,
+                Some(&mut t),
+                #[cfg(target_arch = "wasm32")]
+                None,
+            )
+            .await?;
+        Ok(r.into_journal().map(|_| {
             format!(
                 "{{\"subtree\":{:.0},\"setup\":{:.0},\"download\":{:.0},\"scan\":{:.0}}}",
                 t[0], t[1], t[2], t[3]
@@ -1047,36 +1905,104 @@ where
         batch_size: Option<u32>,
         optimized: bool,
         refresh: bool,
-        timings: Option<&mut [f64; 4]>,
-    ) -> Result<Option<Vec<u8>>, Error>
+        mut timings: Option<&mut [f64; 4]>,
+        #[cfg(target_arch = "wasm32")] interruption: Option<sync_download::InterruptibleDownload<'_, W::Revision>>,
+    ) -> Result<PreparedSyncBatch, Error>
     where
         W: WalletChainRevision,
+        T: 'static,
+    {
+        let result = self
+            .with_lightwalletd_interruptible(
+                async |client, _endpoint, switched| {
+                    let result = self
+                        .prepare_sync_batch_on(
+                            client,
+                            #[cfg(target_arch = "wasm32")]
+                            _endpoint,
+                            batch_size,
+                            optimized,
+                            refresh || switched,
+                            timings.as_deref_mut(),
+                            #[cfg(target_arch = "wasm32")]
+                            interruption.as_ref(),
+                        )
+                        .await;
+                    #[cfg(target_arch = "wasm32")]
+                    if switched && matches!(result, Ok(PreparedSyncBatch::Interrupted)) {
+                        return Ok(PreparedSyncBatch::RefreshInterrupted);
+                    }
+                    result
+                },
+                #[cfg(target_arch = "wasm32")]
+                interruption.as_ref().map(|context| context.signal),
+            )
+            .await;
+        #[cfg(target_arch = "wasm32")]
+        if matches!(&result, Err(Error::Grpc(status)) if status.code() == tonic::Code::Cancelled)
+            && interruption.as_ref().is_some_and(|context| context.signal.aborted())
+        {
+            // The previous endpoint could have completed some of the refresh before failing.
+            return Ok(PreparedSyncBatch::RefreshInterrupted);
+        }
+        result
+    }
+
+    async fn prepare_sync_batch_on(
+        &self,
+        mut client: CompactTxStreamerClient<T>,
+        #[cfg(target_arch = "wasm32")] endpoint: usize,
+        batch_size: Option<u32>,
+        optimized: bool,
+        refresh: bool,
+        timings: Option<&mut [f64; 4]>,
+        #[cfg(target_arch = "wasm32")] interruption: Option<&sync_download::InterruptibleDownload<'_, W::Revision>>,
+    ) -> Result<PreparedSyncBatch, Error>
+    where
+        W: WalletChainRevision,
+        T: 'static,
     {
         use prost::Message;
         use zcash_client_backend::data_api::scanning::{ScanPriority, ScanRange};
-        use zcash_client_backend::proto::compact_formats::CompactBlock;
-        use zcash_client_backend::proto::service::{self, BlockId};
+        use zcash_client_backend::proto::service;
+
+        #[cfg(target_arch = "wasm32")]
+        let signal = interruption.as_ref().map(|context| context.signal);
+        #[cfg(target_arch = "wasm32")]
+        if signal.is_some_and(web_sys::AbortSignal::aborted) {
+            return Ok(PreparedSyncBatch::Interrupted);
+        }
 
         let batch_size = batch_size.unwrap_or(BATCH_SIZE);
-        let mut client = self.client.clone();
-        let mut block_source = CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone());
+        let mut block_source = self.block_source();
 
         // We need a write lock for update_chain_tip, suggest_scan_ranges, etc.
         let mut db = self.db.write().await;
 
         let t_stage0 = js_sys::Date::now();
+        #[cfg(target_arch = "wasm32")]
+        let mut has_unjournaled_changes = refresh;
 
         let tip_height = if refresh {
-            Some(
-                client
-                    .get_latest_block(service::ChainSpec::default())
-                    .await
-                    .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-                    .get_ref()
-                    .height
-                    .try_into()
-                    .map_err(|_| Error::Generic("Invalid tip height".into()))?,
+            let tip = await_sync_stage(
+                async {
+                    tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_latest_block(service::ChainSpec::default()))
+                        .await
+                        .map_err(|_| chain_data_call_timed_out("the chain tip"))??
+                        .get_ref()
+                        .height
+                        .try_into()
+                        .map_err(|_| Error::Generic("Invalid tip height".into()))
+                },
+                #[cfg(target_arch = "wasm32")]
+                signal,
             )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if tip.is_none() {
+                return Ok(PreparedSyncBatch::Interrupted);
+            }
+            tip
         } else {
             None
         };
@@ -1087,8 +2013,17 @@ where
         // window. When `refresh` is false the caller has run them once via
         // `sync_session_setup`, so we skip the per-batch network round-trips.
         if let Some(tip_height) = tip_height {
-            // 1. Update subtree roots
-            self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
+            let roots = await_sync_stage(
+                self.do_update_subtree_roots(&mut client, &mut *db, tip_height),
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if roots.is_none() {
+                return Ok(PreparedSyncBatch::RefreshInterrupted);
+            }
+            let _ = roots;
         }
 
         let t_sub = js_sys::Date::now();
@@ -1098,7 +2033,17 @@ where
             db.update_chain_tip(tip_height).map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
             // 2.5. Refresh transparent UTXOs for all accounts
-            self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db).await?;
+            let utxos = await_sync_stage(
+                self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db),
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await?;
+            #[cfg(target_arch = "wasm32")]
+            if utxos.is_none() {
+                return Ok(PreparedSyncBatch::RefreshInterrupted);
+            }
+            let _ = utxos;
         }
 
         // 3. Handle verify-priority ranges inline (not journaled, they're small)
@@ -1108,8 +2053,26 @@ where
                 let scan_ranges = db.suggest_scan_ranges().map_err(|e| Error::Generic(format!("{e}")))?;
                 match scan_ranges.first() {
                     Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
-                        let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1).await?;
-                        Self::download_and_insert_blocks(&mut client, &mut block_source, &db_cache, scan_range, chain_state.block_hash()).await?;
+                        let chain_state = await_sync_stage(
+                            async {
+                                let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1, self.chain_data_timeout()).await?;
+                                Self::download_and_insert_blocks(&mut client, &mut block_source, &db_cache, scan_range, chain_state.block_hash()).await?;
+                                Ok(chain_state)
+                            },
+                            #[cfg(target_arch = "wasm32")]
+                            signal,
+                        )
+                        .await?;
+                        let Some(chain_state) = chain_state else {
+                            #[cfg(target_arch = "wasm32")]
+                            return Ok(if has_unjournaled_changes {
+                                PreparedSyncBatch::CheckpointRequired
+                            } else {
+                                PreparedSyncBatch::Interrupted
+                            });
+                            #[cfg(not(target_arch = "wasm32"))]
+                            unreachable!();
+                        };
                         let rewound = Self::scan_with_reorg_handling(
                             &self.network,
                             &db_cache,
@@ -1119,6 +2082,13 @@ where
                             scan_range.len(),
                             optimized,
                         )?;
+                        #[cfg(target_arch = "wasm32")]
+                        if interruption.is_some() {
+                            if rewound {
+                                return Ok(PreparedSyncBatch::Rewound);
+                            }
+                            has_unjournaled_changes = true;
+                        }
                         db_cache.delete(scan_range.clone()).await.map_err(|e| Error::Generic(format!("{e}")))?;
                         if rewound {
                             continue;
@@ -1156,71 +2126,63 @@ where
             Some(r) => r,
             None => {
                 drop(db);
-                self.process_pending_transaction_requests().await?;
-                return Ok(None);
+                let pending = await_sync_stage(
+                    self.process_pending_transaction_requests(),
+                    #[cfg(target_arch = "wasm32")]
+                    signal,
+                )
+                .await?;
+                #[cfg(target_arch = "wasm32")]
+                if pending.is_none() {
+                    return Ok(PreparedSyncBatch::CheckpointRequired);
+                }
+                let _ = pending;
+                return Ok(PreparedSyncBatch::Complete);
             }
         };
 
-        // 5. Download tree state for range.start - 1. This anchors CDN data to
-        // lightwalletd before the blocks are inserted or scanned.
-        let tree_state_proto = client
-            .get_tree_state(BlockId {
-                height: (scan_range.block_range().start - 1).into(),
-                hash: vec![],
-            })
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
-            .into_inner();
-        let chain_state = tree_state_proto
-            .to_chain_state()
-            .map_err(|e| Error::Generic(format!("Failed to parse ChainState: {e}")))?;
-
-        // 6. Download compact blocks for the range.
-        let start_id = service::BlockId {
-            height: scan_range.block_range().start.into(),
-            ..Default::default()
+        let range = scan_range.block_range().clone();
+        let download = download_sync_batch(client, block_source, range.clone(), self.chain_data_timeout());
+        #[cfg(target_arch = "wasm32")]
+        let prepared = match interruption.as_ref() {
+            Some(context) => match context.run(db.chain_state_revision(), range, endpoint, download).await? {
+                Some(prepared) => prepared,
+                None => {
+                    return Ok(if has_unjournaled_changes {
+                        PreparedSyncBatch::CheckpointRequired
+                    } else {
+                        PreparedSyncBatch::Interrupted
+                    });
+                }
+            },
+            None => download.await?,
         };
-        let end_id = service::BlockId {
-            height: (scan_range.block_range().end - 1).into(),
-            ..Default::default()
-        };
-        let compact_blocks: Vec<CompactBlock> = block_source
-            .get_block_range(
-                &mut client,
-                service::BlockRange {
-                    start: Some(start_id),
-                    end: Some(end_id),
-                    pool_types: vec![],
-                },
-                Some(chain_state.block_hash()),
-            )
-            .await
-            .map_err(|e| Error::Generic(format!("Block download error: {e}")))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepared = download.await?;
+        let SyncBatchDownload {
+            tree_state: tree_state_proto,
+            chain_state,
+            blocks: compact_blocks,
+        } = prepared;
 
-        // 7. Serialize into journal entry format:
-        //    [range_start:u32 | range_end:u32 | tree_state_len:u32 | tree_state_bytes | (block_len:u32 + block_bytes)*]
         let range_start: u32 = scan_range.block_range().start.into();
         let range_end: u32 = scan_range.block_range().end.into();
         let tree_state_bytes = tree_state_proto.encode_to_vec();
         let ts_len = tree_state_bytes.len() as u32;
 
-        let mut blocks_bytes = Vec::new();
-        for cb in &compact_blocks {
-            let encoded = cb.encode_to_vec();
-            blocks_bytes.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-            blocks_bytes.extend_from_slice(&encoded);
-        }
-
-        let mut journal_data = Vec::with_capacity(12 + tree_state_bytes.len() + blocks_bytes.len());
+        let mut journal_data = Vec::new();
         journal_data.extend_from_slice(&range_start.to_le_bytes());
         journal_data.extend_from_slice(&range_end.to_le_bytes());
         journal_data.extend_from_slice(&ts_len.to_le_bytes());
         journal_data.extend_from_slice(&tree_state_bytes);
-        journal_data.extend_from_slice(&blocks_bytes);
+        for block in &compact_blocks {
+            journal_data.extend_from_slice(&(block.encoded_len() as u32).to_le_bytes());
+            block
+                .encode(&mut journal_data)
+                .map_err(|error| Error::Generic(format!("Failed to encode compact block: {error}")))?;
+        }
 
         let t_stage_dl = js_sys::Date::now();
-
-        // 8. Now scan the blocks we just downloaded (with reorg handling)
         let db_cache = MemBlockCache::new();
         db_cache.insert(compact_blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
         let rewound = Self::scan_with_reorg_handling(
@@ -1234,21 +2196,30 @@ where
         )?;
         if rewound {
             drop(db);
+            #[cfg(target_arch = "wasm32")]
+            if interruption.is_some() {
+                return Ok(PreparedSyncBatch::Rewound);
+            }
             self.process_pending_transaction_requests().await?;
-            return Ok(None);
+            return Ok(PreparedSyncBatch::Complete);
         }
 
         let t_stage_scan = js_sys::Date::now();
         if let Some(t) = timings {
-            t[0] = t_sub - t_after_tip; // subtree roots
-            t[1] = (t_after_tip - t_stage0) + (t_stage_setup - t_sub); // chain tip + UTXO refresh + verify
-            t[2] = t_stage_dl - t_stage_setup; // block + tree-state download
-            t[3] = t_stage_scan - t_stage_dl; // scan + put_blocks
+            t[0] = t_sub - t_after_tip;
+            t[1] = (t_after_tip - t_stage0) + (t_stage_setup - t_sub);
+            t[2] = t_stage_dl - t_stage_setup;
+            t[3] = t_stage_scan - t_stage_dl;
         }
 
         drop(db);
-        self.process_pending_transaction_requests().await?;
-        Ok(Some(journal_data))
+        await_sync_stage(
+            self.process_pending_transaction_requests(),
+            #[cfg(target_arch = "wasm32")]
+            signal,
+        )
+        .await?;
+        Ok(PreparedSyncBatch::Journal(journal_data))
     }
 
     /// Scan a journal entry (for recovery from base snapshot + journal).
@@ -1348,10 +2319,7 @@ where
             end: Some(end),
             pool_types: vec![],
         };
-        let compact_blocks = block_source
-            .get_block_range(client, range, Some(expected_prev_hash))
-            .await
-            .map_err(|e| Error::Generic(format!("Block download error: {e}")))?;
+        let compact_blocks = block_source.get_block_range(client, range, Some(expected_prev_hash)).await?;
         db_cache.insert(compact_blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
         Ok(())
     }
@@ -1360,15 +2328,21 @@ where
     async fn fetch_chain_state(
         client: &mut CompactTxStreamerClient<T>,
         height: zcash_protocol::consensus::BlockHeight,
+        call_timeout: Duration,
     ) -> Result<zcash_client_backend::data_api::chain::ChainState, Error> {
         use zcash_client_backend::proto::service::BlockId;
-        let tree_state = client
-            .get_tree_state(BlockId {
+        let tree_state = match tokio_with_wasm::alias::time::timeout(
+            call_timeout,
+            client.get_tree_state(BlockId {
                 height: height.into(),
                 hash: vec![],
-            })
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?;
+            }),
+        )
+        .await
+        {
+            Ok(response) => response?,
+            Err(_) => return Err(chain_data_call_timed_out("the tree state")),
+        };
         tree_state
             .into_inner()
             .to_chain_state()
@@ -1383,11 +2357,13 @@ where
 
         let mut request = service::GetSubtreeRootsArg::default();
         request.set_shielded_protocol(service::ShieldedProtocol::Sapling);
-        let sapling_roots: Vec<CommitmentTreeRoot<sapling::Node>> = client
-            .get_subtree_roots(request)
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+        let sapling_roots: Vec<CommitmentTreeRoot<sapling::Node>> =
+            match tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_subtree_roots(request)).await {
+                Ok(response) => response?,
+                Err(_) => return Err(chain_data_call_timed_out("the Sapling subtree roots")),
+            }
             .into_inner()
+            .map_err(Error::Grpc)
             .and_then(|root| async move {
                 let root_hash = sapling::Node::read(&root.root_hash[..])?;
                 Ok(CommitmentTreeRoot::from_parts(
@@ -1396,18 +2372,19 @@ where
                 ))
             })
             .try_collect()
-            .await
-            .map_err(|e| Error::Generic(format!("Stream error: {e}")))?;
+            .await?;
         db.put_sapling_subtree_roots(0, &sapling_roots)
             .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
         let mut request = service::GetSubtreeRootsArg::default();
         request.set_shielded_protocol(service::ShieldedProtocol::Orchard);
-        let orchard_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> = client
-            .get_subtree_roots(request)
-            .await
-            .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+        let orchard_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> =
+            match tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_subtree_roots(request)).await {
+                Ok(response) => response?,
+                Err(_) => return Err(chain_data_call_timed_out("the Orchard subtree roots")),
+            }
             .into_inner()
+            .map_err(Error::Grpc)
             .and_then(|root| async move {
                 let root_hash = orchard::tree::MerkleHashOrchard::read(&root.root_hash[..])?;
                 Ok(CommitmentTreeRoot::from_parts(
@@ -1416,19 +2393,20 @@ where
                 ))
             })
             .try_collect()
-            .await
-            .map_err(|e| Error::Generic(format!("Stream error: {e}")))?;
+            .await?;
         db.put_orchard_subtree_roots(0, &orchard_roots)
             .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
         if self.network.is_nu_active(NetworkUpgrade::Nu6_3, tip_height) {
             let mut request = service::GetSubtreeRootsArg::default();
             request.set_shielded_protocol(service::ShieldedProtocol::Ironwood);
-            let ironwood_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> = client
-                .get_subtree_roots(request)
-                .await
-                .map_err(|e| Error::Generic(format!("gRPC error: {e}")))?
+            let ironwood_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> =
+                match tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_subtree_roots(request)).await {
+                    Ok(response) => response?,
+                    Err(_) => return Err(chain_data_call_timed_out("the Ironwood subtree roots")),
+                }
                 .into_inner()
+                .map_err(Error::Grpc)
                 .and_then(|root| async move {
                     let root_hash = orchard::tree::MerkleHashOrchard::read(&root.root_hash[..])?;
                     Ok(CommitmentTreeRoot::from_parts(
@@ -1437,8 +2415,7 @@ where
                     ))
                 })
                 .try_collect()
-                .await
-                .map_err(|e| Error::Generic(format!("Stream error: {e}")))?;
+                .await?;
             db.put_ironwood_subtree_roots(0, &ironwood_roots)
                 .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
         }
@@ -1458,7 +2435,10 @@ where
 
             zcash_client_backend::sync::refresh_utxos(&self.network, client, db, account_id, start_height)
                 .await
-                .map_err(|e: zcash_client_backend::sync::Error<(), _, ()>| Error::Generic(format!("Failed to refresh UTXOs: {e:?}")))?;
+                .map_err(|error: zcash_client_backend::sync::Error<(), _, ()>| match error {
+                    zcash_client_backend::sync::Error::Server(status) => status.into(),
+                    other => Error::Generic(format!("Failed to refresh UTXOs: {other:?}")),
+                })?;
         }
 
         Ok(())
@@ -1528,27 +2508,27 @@ where
         use tonic::Request;
         use zcash_client_backend::proto::service::BlockId;
 
-        let mut client = self.client.clone();
-        let block = client
-            .get_block(Request::new(BlockId {
-                height: height as u64,
-                hash: vec![],
-            }))
-            .await?
-            .into_inner();
-        Ok(block.time)
+        self.with_lightwalletd(async |mut client, _, _| {
+            let block = client
+                .get_block(Request::new(BlockId {
+                    height: height.into(),
+                    hash: vec![],
+                }))
+                .await?
+                .into_inner();
+            Ok(block.time)
+        })
+        .await
     }
 
     /// Get the latest block height from the chain
     pub async fn get_latest_height(&self) -> Result<u32, Error> {
-        use tonic::Request;
-        use zcash_client_backend::proto::service::ChainSpec;
+        self.get_latest_block_height().await.map(|height| height as u32)
+    }
 
-        let mut client = self.client.clone();
-        let chainspec = ChainSpec {};
-        let rep = client.get_latest_block(Request::new(chainspec)).await?;
-        let block_id = rep.into_inner();
-        Ok(block_id.height as u32)
+    pub(crate) async fn get_latest_block_height(&self) -> Result<u64, Error> {
+        self.with_lightwalletd(async |mut client, _, _| Ok(client.get_latest_block(service::ChainSpec {}).await?.into_inner().height))
+            .await
     }
 
     /// Find the block height closest to a given Unix timestamp using binary search
@@ -1646,8 +2626,21 @@ where
     }
 
     async fn submit_to_lightwalletd(&self, raw: service::RawTransaction) -> Result<service::SendResponse, tonic::Status> {
-        let mut client = self.client.clone();
-        client.send_transaction(raw).await.map(tonic::Response::into_inner)
+        let mut uncertain = None;
+        let result = self
+            .with_lightwalletd(async |mut client, _, _| match client.send_transaction(raw.clone()).await {
+                Ok(response) => Ok(response.into_inner()),
+                Err(status) => {
+                    uncertain = Some(status.clone());
+                    Err(status.into())
+                }
+            })
+            .await;
+        match (result, uncertain) {
+            (Ok(response), _) if response.error_code == 0 => Ok(response),
+            (_, Some(status)) => Err(status),
+            (result, None) => result.map_err(lightwalletd_status),
+        }
     }
 
     async fn submit_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
@@ -1931,6 +2924,8 @@ mod tests {
         let mut wallet = super::Wallet {
             db: Arc::new(tokio::sync::RwLock::new(db)),
             client: super::CompactTxStreamerClient::new(PendingHistory(request_started.clone())),
+            lightwalletd_fallback: None,
+            lightwalletd_timeouts: None,
             zero_indexer_clients: vec![],
             zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
             network,
@@ -1938,6 +2933,8 @@ mod tests {
             compact_block_cdn: None,
             target_note_count: 4,
             min_split_output_value: 10_000_000,
+            enhancement_failures: Default::default(),
+            request_cycles: Default::default(),
         };
         let zero_request_started = Arc::new(tokio::sync::Notify::new());
         wallet.set_zero_indexer_options(vec![PendingHistory(zero_request_started.clone())], std::time::Duration::from_millis(50));

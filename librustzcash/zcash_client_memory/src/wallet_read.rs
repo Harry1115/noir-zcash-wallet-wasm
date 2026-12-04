@@ -551,15 +551,12 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
 
     fn get_memo(&self, id_note: NoteId) -> Result<Option<Memo>, Self::Error> {
         tracing::debug!("get_memo: {:?}", id_note);
-        // look in both the received and sent notes
-        Ok(self
-            .get_received_note(id_note)
-            .map(|note| note.memo.clone())
-            .or_else(|| {
-                self.sent_notes
-                    .get_sent_note(&id_note)
-                    .map(|note| note.memo.clone())
-            }))
+        // Memos are stored exactly as received, as the sqlite backend does, so decoding belongs
+        // here. A sender can write a text memo whose body is not UTF-8; that is a reason for this
+        // read to fail, not for storing the note to fail.
+        self.get_stored_memo(id_note)
+            .map(|memo| Memo::try_from(&memo).map_err(Error::from))
+            .transpose()
     }
 
     fn get_transaction(&self, txid: TxId) -> Result<Option<Transaction>, Self::Error> {
@@ -981,9 +978,26 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             .iter()
             .cloned()
             .collect::<Vec<_>>();
+        // A status observation for a transaction the wallet has already seen mined needs no
+        // answer: the height came from a block, and the chain data source's view cannot improve on
+        // it. The request itself stays queued so that a rewind, which unmines the transaction,
+        // makes it active again.
+        requests.retain(|request| match request {
+            TransactionDataRequest::GetStatus(txid) => !matches!(
+                self.tx_table.tx_status(txid),
+                Some(TransactionStatus::Mined(_))
+            ),
+            _ => true,
+        });
 
+        // Enhancement requests are queued when a transaction is discovered, so this is only a
+        // backstop: it recovers the request for a transaction row that has no raw data and no
+        // queue entry, which an older snapshot (whose reader derived the request) can contain.
+        // A terminal answer still ends the request, and a transaction whose data has been stored
+        // is not offered.
         for (txid, entry) in self.tx_table.iter() {
             if entry.raw().is_none()
+                && !matches!(entry.status(), TransactionStatus::TxidNotRecognized)
                 && !requests.iter().any(
                     |request| matches!(request, TransactionDataRequest::Enhancement(id) if id == txid),
                 )

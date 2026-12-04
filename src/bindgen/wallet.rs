@@ -3,6 +3,8 @@
 // Modified by NoirWallet; see THIRD_PARTY_NOTICES.md for licensing.
 
 use std::cell::RefCell;
+#[cfg(target_arch = "wasm32")]
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -10,13 +12,13 @@ use std::time::Duration;
 
 use crate::bindgen::sign::pczt_sign_inner;
 use crate::bindgen::{Pczt as WasmPczt, ProofGenerationKey, SeedFingerprint};
-use crate::compact_block_source::CompactBlockCdnConfig;
+use crate::compact_block_source::{CompactBlockCdnConfig, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT};
 use crate::wallet::{DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, TransferFundingSource};
 use crate::{Error, Network, PRUNING_DEPTH, Wallet};
 
 use nonempty::NonEmpty;
 use serde::{Deserialize, Serialize};
-use tonic_web_wasm_client::Client;
+use tonic_web_wasm_client::{Client, options::FetchOptions};
 use wasm_bindgen::prelude::*;
 
 mod fund_core;
@@ -25,13 +27,33 @@ use fund_core::*;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
 use zcash_client_backend::fees::StandardFeeRule;
-use zcash_client_backend::proto::service::ChainSpec;
 use zcash_client_backend::{
     data_api::{InputSource, WalletRead, WalletWrite},
     proto::service::compact_tx_streamer_client::CompactTxStreamerClient,
 };
 use zcash_client_memory::MemoryWalletDb;
 use zcash_primitives::transaction::TxId;
+
+#[cfg(target_arch = "wasm32")]
+type AppliedSyncJournal = (zcash_client_memory::ChainStateRevision, [u8; 32]);
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(typescript_type = "Uint8Array | 'interrupted' | 'refresh-interrupted' | 'checkpoint-required' | 'rewound' | undefined")]
+    pub type InterruptibleSyncBatchResult;
+}
+
+#[cfg(target_arch = "wasm32")]
+fn sync_journal_digest(entry: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(entry).into()
+}
+
+// Backstop for the ZeroIndexer fetch client. Wallet operations bound its individual attempts.
+const ZERO_INDEXER_FETCH_TIMEOUT: Duration = Duration::from_secs(600);
+const DEFAULT_LIGHTWALLETD_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_LIGHTWALLETD_STREAM_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub type MemoryWallet<T> = Wallet<MemoryWalletDb<Network>, T>;
 pub type AccountId = <MemoryWalletDb<Network> as WalletRead>::AccountId;
@@ -58,6 +80,16 @@ struct CompactBlockCdnOptions {
 struct ZeroIndexerOptions {
     urls: Vec<String>,
     send_timeout_ms: Option<NonZeroU32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LightwalletdOptions {
+    #[serde(default)]
+    fallback_urls: Vec<String>,
+    request_timeout_ms: Option<NonZeroU32>,
+    stream_idle_timeout_ms: Option<NonZeroU32>,
+    stream_total_timeout_ms: Option<NonZeroU32>,
 }
 
 impl TryFrom<CompactBlockCdnOptions> for CompactBlockCdnConfig {
@@ -112,8 +144,24 @@ export interface CompactBlockCdnOptions {
 export interface ZeroIndexerOptions {
     /** Ordered endpoints for Orchard transaction broadcast and status lookup. */
     urls: string[];
-    /** Positive per-endpoint timeout for send and GetTransaction, in milliseconds. Defaults to 30000. */
+    /**
+     * Positive per-endpoint timeout for send and GetTransaction, in milliseconds. Defaults to 30000.
+     * It also bounds transaction lookups that go straight to lightwalletd, so a server that never
+     * answers cannot hold a sync.
+     */
     sendTimeoutMs?: number;
+}
+
+/** Runtime Lightwalletd settings. Supply them again when restoring wallet bytes. */
+export interface LightwalletdOptions {
+    /** Ordered fallback gRPC-Web endpoints for the wallet's network. */
+    fallbackUrls?: string[];
+    /** Timeout for unary requests and for the first message of a stream, in milliseconds. Defaults to 10000. */
+    requestTimeoutMs?: number;
+    /** Timeout between messages in a block or transparent history stream, in milliseconds. Defaults to 30000. */
+    streamIdleTimeoutMs?: number;
+    /** Total timeout per streaming RPC, in milliseconds. Defaults to 600000. */
+    streamTotalTimeoutMs?: number;
 }
 "#;
 
@@ -153,9 +201,39 @@ export interface TransferEstimate {
 #[derive(Clone)]
 pub struct WebWallet {
     inner: MemoryWallet<tonic_web_wasm_client::Client>,
+    #[cfg(target_arch = "wasm32")]
+    sync_download: Rc<crate::wallet::SyncDownloadCache<zcash_client_memory::ChainStateRevision>>,
+    #[cfg(target_arch = "wasm32")]
+    applied_sync_journal: Rc<RefCell<VecDeque<AppliedSyncJournal>>>,
 }
 
 impl WebWallet {
+    #[cfg(target_arch = "wasm32")]
+    async fn has_applied_sync_journal(&self, entry: &[u8]) -> Result<bool, Error> {
+        use zcash_protocol::consensus::BlockHeight;
+
+        if self.applied_sync_journal.borrow().is_empty() || entry.len() < 12 {
+            return Ok(false);
+        }
+        let db = self.inner.db.read().await;
+        let revision = db.chain_state_revision();
+        let digest = sync_journal_digest(entry);
+        if !self
+            .applied_sync_journal
+            .borrow()
+            .iter()
+            .any(|(applied_revision, applied_digest)| applied_revision == &revision && *applied_digest == digest)
+        {
+            return Ok(false);
+        }
+        let start = BlockHeight::from_u32(u32::from_le_bytes(entry[..4].try_into().unwrap()));
+        let end = BlockHeight::from_u32(u32::from_le_bytes(entry[4..8].try_into().unwrap()));
+        Ok(!db
+            .suggest_scan_ranges()?
+            .iter()
+            .any(|pending| start < pending.block_range().end && pending.block_range().start < end))
+    }
+
     fn parse_zero_indexer_options(value: JsValue) -> Result<(Vec<Client>, Duration), Error> {
         if value.is_null_or_undefined() {
             return Ok((vec![], DEFAULT_ZERO_INDEXER_SEND_TIMEOUT));
@@ -181,7 +259,58 @@ impl WebWallet {
             .send_timeout_ms
             .map(|value| Duration::from_millis(u64::from(value.get())))
             .unwrap_or(DEFAULT_ZERO_INDEXER_SEND_TIMEOUT);
-        Ok((urls.into_iter().map(Client::new).collect(), timeout))
+        let options = FetchOptions::default().timeout(ZERO_INDEXER_FETCH_TIMEOUT);
+        Ok((urls.into_iter().map(|url| Client::new_with_options(url, options.clone())).collect(), timeout))
+    }
+
+    fn parse_lightwalletd_options(primary_url: &str, value: JsValue) -> Result<(Client, Vec<Client>, Duration, Duration), Error> {
+        let options: LightwalletdOptions = if value.is_null_or_undefined() {
+            LightwalletdOptions::default()
+        } else {
+            for key in js_sys::Reflect::own_keys(&value).map_err(Error::Js)? {
+                if !matches!(
+                    key.as_string().as_deref(),
+                    Some("fallbackUrls" | "requestTimeoutMs" | "streamIdleTimeoutMs" | "streamTotalTimeoutMs")
+                ) {
+                    return Err(Error::Generic("Lightwalletd options contain an unsupported key".into()));
+                }
+            }
+            serde_wasm_bindgen::from_value(value)?
+        };
+        let parse_timeout = |name, timeout_ms: Option<NonZeroU32>, default| -> Result<Duration, Error> {
+            if let Some(timeout_ms) = timeout_ms {
+                // Browser timers use signed 32-bit milliseconds.
+                i32::try_from(timeout_ms.get()).map_err(|_| Error::Generic(format!("Lightwalletd {name} must fit in a signed 32-bit integer")))?;
+                Ok(Duration::from_millis(timeout_ms.get().into()))
+            } else {
+                Ok(default)
+            }
+        };
+        let request_timeout = parse_timeout("requestTimeoutMs", options.request_timeout_ms, DEFAULT_LIGHTWALLETD_REQUEST_TIMEOUT)?;
+        let stream_idle_timeout = parse_timeout("streamIdleTimeoutMs", options.stream_idle_timeout_ms, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT)?;
+        let stream_total_timeout = parse_timeout(
+            "streamTotalTimeoutMs",
+            options.stream_total_timeout_ms,
+            DEFAULT_LIGHTWALLETD_STREAM_TOTAL_TIMEOUT,
+        )?;
+        let primary_url = primary_url.trim().trim_end_matches('/');
+        let mut urls = vec![primary_url.to_owned()];
+        for url in &options.fallback_urls {
+            let url = url.trim().trim_end_matches('/');
+            if url.is_empty() {
+                return Err(Error::Generic("Lightwalletd fallback URL must not be empty".into()));
+            }
+            if !urls.iter().any(|existing| existing == url) {
+                urls.push(url.to_owned());
+            }
+        }
+        let make_client = |url| {
+            Client::new_with_options(url, FetchOptions::default().timeout(request_timeout))
+                .with_lightwalletd_stream_timeouts(request_timeout, stream_total_timeout)
+        };
+        let mut urls = urls.into_iter();
+        let primary = make_client(urls.next().expect("primary URL"));
+        Ok((primary, urls.map(make_client).collect(), request_timeout, stream_idle_timeout))
     }
 
     #[cfg(feature = "voting")]
@@ -231,6 +360,7 @@ impl WebWallet {
         #[wasm_bindgen(unchecked_optional_param_type = "ConfirmationsPolicy | null")] confirmations_policy: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "CompactBlockCdnOptions | null")] compact_block_cdn: JsValue,
         #[wasm_bindgen(unchecked_optional_param_type = "ZeroIndexerOptions | null")] zero_indexer_options: JsValue,
+        #[wasm_bindgen(unchecked_optional_param_type = "LightwalletdOptions | null")] lightwalletd_options: JsValue,
     ) -> Result<WebWallet, Error> {
         let network = Network::from_str(network)?;
         let confirmations_policy = if confirmations_policy.is_null_or_undefined() {
@@ -245,7 +375,7 @@ impl WebWallet {
             let options: ConfirmationsPolicyOptions = serde_wasm_bindgen::from_value(confirmations_policy)?;
             options.try_into()?
         };
-        let client = Client::new(lightwalletd_url.to_string());
+        let (client, fallback_clients, request_timeout, stream_idle_timeout) = Self::parse_lightwalletd_options(lightwalletd_url, lightwalletd_options)?;
         let compact_block_cdn = if compact_block_cdn.is_null_or_undefined() {
             None
         } else {
@@ -261,16 +391,22 @@ impl WebWallet {
             None => MemoryWalletDb::new(network, PRUNING_DEPTH),
         };
 
+        let mut inner = Wallet::new_with_runtime_config(
+            db,
+            client,
+            zero_indexer_clients,
+            network,
+            confirmations_policy,
+            compact_block_cdn,
+            zero_indexer_send_timeout,
+        )?;
+        inner.set_lightwalletd_options(fallback_clients, request_timeout, stream_idle_timeout);
         Ok(Self {
-            inner: Wallet::new_with_runtime_config(
-                db,
-                client,
-                zero_indexer_clients,
-                network,
-                confirmations_policy,
-                compact_block_cdn,
-                zero_indexer_send_timeout,
-            )?,
+            inner,
+            #[cfg(target_arch = "wasm32")]
+            sync_download: Rc::default(),
+            #[cfg(target_arch = "wasm32")]
+            applied_sync_journal: Rc::default(),
         })
     }
 
@@ -300,6 +436,55 @@ impl WebWallet {
             )
             .await
             .map(|id| *id)
+    }
+
+    /// Reports the transactions whose enhancement has not completed, so that a caller can tell the
+    /// user that some transaction data still needs refreshing instead of showing a stale history.
+    ///
+    /// The list is derived from the wallet's persistent request queue, so it survives a snapshot
+    /// restore; the per-transaction failure details are remembered only for this instance.
+    ///
+    /// # Returns
+    ///
+    /// `{ deferredEnhancements: [{ txid, kind?, attempts }] }`, where `txid` is canonical
+    /// (byte-reversed) hexadecimal and `kind` is `"fetch"` when the transaction could not be
+    /// downloaded or `"decode"` when its bytes were unusable.
+    ///
+    /// A failure while writing the wallet is reported by the sync itself, not here, because the
+    /// wallet may hold a partial update that a caller must not build on.
+    ///
+    /// `transparentHistoryIncomplete` is set while the wallet knows of transparent address history
+    /// it has not read yet, so an output on one of those addresses may already have been spent.
+    /// It does not mean transparent payments are unavailable: a build is only refused when it
+    /// would draw on one of the addresses still being read, and it succeeds again once that
+    /// history is read.
+    ///
+    /// That refusal is thrown as an `Error` whose `name` is `"TransparentHistoryIncomplete"`; the
+    /// message carries the reason. Only errors a caller is expected to handle carry a name this
+    /// way (`"TransparentHistoryIncomplete"`, `"TransactionNotFound"` with a `txId` property, and
+    /// `"TransactionSubmissionUnknown"`); everything else arrives as a plain `Error` whose message
+    /// describes what went wrong.
+    ///
+    /// A transaction that keeps failing is retried less often as `attempts` grows, so a stuck
+    /// request cannot cost an attempt on every sync; it is never dropped, and
+    /// `enhance_transaction` retries it immediately on request.
+    pub async fn get_sync_diagnostics(&self) -> Result<JsValue, Error> {
+        let diagnostics = self.inner.sync_diagnostics().await?;
+        serde_wasm_bindgen::to_value(&diagnostics).map_err(|error| Error::Generic(format!("Unable to serialize sync diagnostics: {error}")))
+    }
+
+    /// Attempts to enhance the given transaction immediately, and reports any failure to the
+    /// caller.
+    ///
+    /// Ordinary syncing retries a queued request by itself; this is for a user who knows about a
+    /// transaction (for example from an exchange) that the wallet has not picked up yet.
+    ///
+    /// # Arguments
+    ///
+    /// * `txid` - The transaction id in canonical (byte-reversed) hexadecimal.
+    pub async fn enhance_transaction(&self, txid: String) -> Result<(), Error> {
+        let txid = TxId::from_hex(&txid).ok_or_else(|| Error::InvalidTransactionId(txid.clone()))?;
+        self.inner.enhance_transaction(txid).await
     }
 
     pub async fn sync(&self) -> Result<(), Error> {
@@ -431,6 +616,20 @@ impl WebWallet {
         self.inner.ironwood_activation_height()
     }
 
+    /// Scans the pending blocks within the requested range and commits the results together.
+    ///
+    /// The range is half-open and is clamped to the wallet birthday and known chain tip.
+    /// The wallet needs an account and a known chain tip. An already scanned or empty range
+    /// requires no sync. If the call fails, the wallet keeps its prior scan results.
+    pub async fn rescan_range(&self, start_height: u32, end_height: u32) -> Result<(), Error> {
+        self.inner
+            .rescan_range(
+                zcash_protocol::consensus::BlockHeight::from_u32(start_height),
+                zcash_protocol::consensus::BlockHeight::from_u32(end_height),
+            )
+            .await
+    }
+
     /// Find the block height closest to a given Unix timestamp
     ///
     /// Uses binary search to efficiently locate the block height corresponding
@@ -494,6 +693,39 @@ impl WebWallet {
         }
 
         Ok(result.map(|v| v.into_boxed_slice()))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub async fn prepare_sync_batch_interruptible(
+        &self,
+        batch_size: Option<u32>,
+        refresh: bool,
+        signal: &web_sys::AbortSignal,
+    ) -> Result<InterruptibleSyncBatchResult, Error> {
+        use crate::wallet::PreparedSyncBatch;
+        use wasm_bindgen::JsCast;
+
+        let result = self
+            .inner
+            .prepare_sync_batch_interruptible(batch_size, refresh, signal, &self.sync_download)
+            .await?;
+        let value = match result {
+            PreparedSyncBatch::Complete => JsValue::UNDEFINED,
+            PreparedSyncBatch::Interrupted => JsValue::from_str("interrupted"),
+            PreparedSyncBatch::RefreshInterrupted => JsValue::from_str("refresh-interrupted"),
+            PreparedSyncBatch::CheckpointRequired => JsValue::from_str("checkpoint-required"),
+            PreparedSyncBatch::Rewound => JsValue::from_str("rewound"),
+            PreparedSyncBatch::Journal(entry) => {
+                let revision = self.inner.db.read().await.chain_state_revision();
+                let mut applied = self.applied_sync_journal.borrow_mut();
+                if applied.len() == 32 {
+                    applied.pop_front();
+                }
+                applied.push_back((revision, sync_journal_digest(&entry)));
+                js_sys::Uint8Array::from(entry.as_slice()).into()
+            }
+        };
+        Ok(value.unchecked_into())
     }
 
     /// Benchmark helper: download a block range over gRPC-web without scanning.
@@ -560,7 +792,14 @@ impl WebWallet {
         let start_time = js_sys::Date::now();
         tracing::info!("Replaying {} journal entries...", entries.len());
 
+        #[cfg(not(target_arch = "wasm32"))]
         self.inner.replay_journal_entries(entries).await?;
+        #[cfg(target_arch = "wasm32")]
+        for entry in entries {
+            if !self.has_applied_sync_journal(&entry).await? {
+                self.inner.scan_journal_entry(&entry).await?;
+            }
+        }
 
         let elapsed_seconds = (js_sys::Date::now() - start_time) / 1000.0;
         tracing::info!("⏱️ Journal replay completed in {:.2}s", elapsed_seconds);
@@ -1126,11 +1365,7 @@ impl WebWallet {
     }
 
     pub async fn get_latest_block(&self) -> Result<u64, Error> {
-        self.client()
-            .get_latest_block(ChainSpec {})
-            .await
-            .map(|response| response.into_inner().height)
-            .map_err(Error::from)
+        self.inner.get_latest_block_height().await
     }
 }
 

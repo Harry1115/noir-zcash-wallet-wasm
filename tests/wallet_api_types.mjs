@@ -22,10 +22,23 @@ function constructorContract(Wallet) {
     new Wallet('test', 'https://example.invalid', undefined, policy, cdn),
     new Wallet('test', 'https://example.invalid', undefined, undefined, cdn),
     new Wallet('test', 'https://example.invalid', undefined, policy, cdn, zeroIndexer),
+    new Wallet('test', 'https://example.invalid', undefined, policy, cdn, zeroIndexer, {
+      fallbackUrls: ['https://backup.example.invalid'],
+      requestTimeoutMs: 5000,
+      streamIdleTimeoutMs: 30000,
+      streamTotalTimeoutMs: 600000,
+    }),
+    new Wallet('test', 'https://example.invalid', undefined, undefined, undefined, undefined, {
+      requestTimeoutMs: 5000,
+    }),
   ];
   wallets[0].set_zero_indexer_options(zeroIndexer);
   wallets[0].set_zero_indexer_options(null);
   for (const wallet of wallets) wallet.free();
+  // @ts-expect-error Lightwalletd timeout must be a number.
+  new Wallet('test', 'https://example.invalid', undefined, policy, cdn, zeroIndexer, { requestTimeoutMs: '5000' });
+  // @ts-expect-error Lightwalletd fallbacks must be an array of strings.
+  new Wallet('test', 'https://example.invalid', undefined, policy, cdn, zeroIndexer, { fallbackUrls: 'https://backup.example.invalid' });
   // @ts-expect-error Confirmation counts must be numbers.
   new Wallet('test', 'https://example.invalid', undefined, { ...policy, trusted: '1' });
   // @ts-expect-error A supplied policy must specify both confirmation counts.

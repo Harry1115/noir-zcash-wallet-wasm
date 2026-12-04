@@ -75,7 +75,7 @@ impl<P: Parameters> MemoryWalletDb<P> {
             ));
         }
         let mut notes = Vec::new();
-        for received in &self.received_notes.0 {
+        for received in &self.received_notes.notes {
             if received.account_id != account_id {
                 continue;
             }
@@ -293,8 +293,8 @@ mod tests {
         st.wallet().encode(&mut bytes).unwrap();
         drop(st);
         let mut db = MemoryWalletDb::decode_new(bytes.as_slice(), network, 100).unwrap();
-        db.received_notes.0.truncate(1);
-        let entry = &mut db.received_notes.0[0];
+        db.received_notes.notes.truncate(1);
+        let entry = &mut db.received_notes.notes[0];
         let Note::Orchard { note, .. } = entry.note else {
             panic!("Orchard fixture")
         };
@@ -445,7 +445,7 @@ mod tests {
                 orchard::note::Nullifier::from_bytes(&[1; 32]).unwrap(),
             )),
         ] {
-            db.received_notes.0[0].nf = invalid;
+            db.received_notes.notes[0].nf = invalid;
             assert_invalid(&db);
         }
     }
@@ -470,12 +470,12 @@ mod tests {
             MemoryWalletDb::decode_new(original_bytes.as_slice(), network, 100).unwrap();
         let db = &mut wallet;
         db.ironwood_tree = MemoryWalletDb::new(network, 100).ironwood_tree;
-        let template = db.received_notes.0[0].clone();
+        let template = db.received_notes.notes[0].clone();
         let tx_template = db.tx_table.get(&template.txid).unwrap().clone();
         let Note::Orchard { note: original, .. } = template.note else {
             panic!("Orchard fixture")
         };
-        db.received_notes.0.clear();
+        db.received_notes.notes.clear();
         let mut frontier = Frontier::<MerkleHashOrchard, DEPTH>::empty();
         // Eligible: 0 unspent, 1 later spend, 2 unmined spend. Excluded: 3
         // spent at snapshot, 4 spent before, 5 later receipt, 6 unmined receipt,
@@ -549,7 +549,7 @@ mod tests {
                 db.tx_table.set_transaction_status(&spend, status).unwrap();
                 db.received_note_spends.insert_spend(entry.note_id, spend);
             }
-            db.received_notes.0.push(entry);
+            db.received_notes.notes.push(entry);
         }
         db.ironwood_tree.checkpoint(height).unwrap();
         // Retained note shards must still support an old snapshot after its
@@ -613,22 +613,22 @@ mod tests {
         let mut after = Vec::new();
         db.encode(&mut after).unwrap();
         assert_eq!(before, after);
-        let original_note = db.received_notes.0[0].note.clone();
-        let original_nf = db.received_notes.0[0].nf;
-        db.received_notes.0[0].note = db.received_notes.0[1].note.clone();
-        db.received_notes.0[0].nf = db.received_notes.0[1].nf;
+        let original_note = db.received_notes.notes[0].note.clone();
+        let original_nf = db.received_notes.notes[0].nf;
+        db.received_notes.notes[0].note = db.received_notes.notes[1].note.clone();
+        db.received_notes.notes[0].nf = db.received_notes.notes[1].nf;
         assert!(
             db.voting_snapshot(account_id, height, frontier.clone().take().unwrap())
                 .is_err()
         );
-        db.received_notes.0[0].note = original_note;
-        db.received_notes.0[0].nf = original_nf;
-        db.received_notes.0[0].commitment_tree_position = Some(9.into());
+        db.received_notes.notes[0].note = original_note;
+        db.received_notes.notes[0].nf = original_nf;
+        db.received_notes.notes[0].commitment_tree_position = Some(9.into());
         assert!(
             db.voting_snapshot(account_id, height, frontier.clone().take().unwrap())
                 .is_err()
         );
-        db.received_notes.0[0].commitment_tree_position = Some(0.into());
+        db.received_notes.notes[0].commitment_tree_position = Some(0.into());
         // Eligibility does not depend on a tree or create a witness cache.
         db.ironwood_tree = MemoryWalletDb::new(*db.params(), 100).ironwood_tree;
         assert_eq!(

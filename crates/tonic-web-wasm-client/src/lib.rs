@@ -1,9 +1,10 @@
 //! Compatibility wrapper for browser gRPC-Web responses.
 
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     pin::Pin,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use http_body::{Body as HttpBody, Frame, SizeHint};
@@ -19,26 +20,41 @@ pub use upstream::{Error, options};
 #[derive(Debug, Clone)]
 pub struct Client {
     inner: upstream::Client,
+    fetch_options: options::FetchOptions,
+    stream_timeouts: Option<StreamTimeouts>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StreamTimeouts {
+    first_message: Duration,
+    total: Duration,
 }
 
 impl Client {
     /// Creates a new client.
     pub fn new(base_url: String) -> Self {
-        Self {
-            inner: upstream::Client::new(base_url),
-        }
+        Self::new_with_options(base_url, options::FetchOptions::default())
     }
 
     /// Creates a new client with fetch options.
     pub fn new_with_options(base_url: String, options: options::FetchOptions) -> Self {
         Self {
-            inner: upstream::Client::new_with_options(base_url, options),
+            inner: upstream::Client::new_with_options(base_url, options.clone()),
+            fetch_options: options,
+            stream_timeouts: None,
         }
     }
 
     /// Sets the options for the underlying fetch call.
     pub fn with_options(&mut self, options: options::FetchOptions) -> &mut Self {
-        self.inner.with_options(options);
+        self.inner.with_options(options.clone());
+        self.fetch_options = options;
+        self
+    }
+
+    /// Applies separate first-message and total timeouts to Lightwalletd server streams.
+    pub fn with_lightwalletd_stream_timeouts(mut self, first_message: Duration, total: Duration) -> Self {
+        self.stream_timeouts = Some(StreamTimeouts { first_message, total });
         self
     }
 }
@@ -53,20 +69,67 @@ impl Service<http::Request<Body>> for Client {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        let response = self.inner.call(request);
+        let stream = self.stream_timeouts.filter(|_| is_lightwalletd_server_stream(request.uri().path()));
+        let response = match stream {
+            Some(timeouts) => self
+                .inner
+                .clone()
+                .with_options(self.fetch_options.clone().timeout(timeouts.total))
+                .call(request),
+            None => self.inner.call(request),
+        };
 
-        Box::pin(async move {
+        let read_response = async move {
             let response = response.await?;
             let allow_empty_response = is_explicit_successful_empty_response(&response);
-
-            Ok(response.map(|body| ResponseBody {
+            let has_error_status = tonic::Status::from_header_map(response.headers()).is_some_and(|status| status.code() != tonic::Code::Ok);
+            let read_first_message = stream.is_some() && response.status().is_success() && !has_error_status && !allow_empty_response;
+            let mut response = response.map(|body| ResponseBody {
                 inner: Box::pin(body),
+                buffered: None,
                 allow_empty_response,
                 emitted_frame: false,
                 completed: false,
-            }))
+            });
+
+            // Include the time before response headers in the first-message budget. Buffer the
+            // first parsed frame so tonic still consumes exactly the original response.
+            if read_first_message {
+                let body = response.body_mut();
+                match poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await {
+                    Some(Ok(frame)) => body.buffered = Some(frame),
+                    Some(Err(error)) => return Err(error),
+                    None => body.completed = true,
+                }
+            }
+            Ok(response)
+        };
+        Box::pin(async move {
+            match stream {
+                Some(timeouts) => tokio_with_wasm::alias::time::timeout(timeouts.first_message, read_response)
+                    .await
+                    .map_err(|_| tonic::Status::deadline_exceeded("Lightwalletd stream did not return its first message"))?,
+                None => read_response.await,
+            }
         })
     }
+}
+
+fn is_lightwalletd_server_stream(path: &str) -> bool {
+    let Some(method) = path.strip_prefix("/cash.z.wallet.sdk.rpc.CompactTxStreamer/") else {
+        return false;
+    };
+    matches!(
+        method,
+        "GetBlockRange"
+            | "GetBlockRangeNullifiers"
+            | "GetTaddressTxids"
+            | "GetTaddressTransactions"
+            | "GetMempoolTx"
+            | "GetMempoolStream"
+            | "GetSubtreeRoots"
+            | "GetAddressUtxosStream"
+    )
 }
 
 fn is_explicit_successful_empty_response<B>(response: &http::Response<B>) -> bool {
@@ -97,6 +160,7 @@ fn is_grpc_web_content_type(value: &str) -> bool {
 /// Response body returned by [`Client`].
 pub struct ResponseBody {
     inner: Pin<Box<upstream::ResponseBody>>,
+    buffered: Option<Frame<Bytes>>,
     allow_empty_response: bool,
     emitted_frame: bool,
     completed: bool,
@@ -109,6 +173,9 @@ impl HttpBody for ResponseBody {
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
 
+        if let Some(frame) = this.buffered.take() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
         if this.completed {
             return Poll::Ready(None);
         }
@@ -128,11 +195,17 @@ impl HttpBody for ResponseBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.completed || self.inner.is_end_stream()
+        self.buffered.is_none() && (self.completed || self.inner.is_end_stream())
     }
 
     fn size_hint(&self) -> SizeHint {
-        if self.completed { SizeHint::with_exact(0) } else { self.inner.size_hint() }
+        if self.buffered.is_some() {
+            SizeHint::default()
+        } else if self.completed {
+            SizeHint::with_exact(0)
+        } else {
+            self.inner.size_hint()
+        }
     }
 }
 

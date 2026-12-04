@@ -145,6 +145,61 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     pub(crate) output_locks: BTreeMap<OutputRef, crate::output_locks::OutputLock>,
 }
 
+impl<P: consensus::Parameters> Clone for MemoryWalletDb<P> {
+    fn clone(&self) -> Self {
+        Self {
+            chain_state_revision: self.chain_state_revision.clone(),
+            params: self.params.clone(),
+            accounts: self.accounts.clone(),
+            blocks: self.blocks.clone(),
+            tx_table: self.tx_table.clone(),
+            received_notes: self.received_notes.clone(),
+            received_note_spends: self.received_note_spends.clone(),
+            nullifiers: self.nullifiers.clone(),
+            sent_notes: self.sent_notes.clone(),
+            tx_locator: self.tx_locator.clone(),
+            sapling_tree: clone_tree(&self.sapling_tree),
+            sapling_tree_shard_end_heights: self.sapling_tree_shard_end_heights.clone(),
+            #[cfg(feature = "orchard")]
+            orchard_tree: clone_tree(&self.orchard_tree),
+            #[cfg(feature = "orchard")]
+            orchard_tree_shard_end_heights: self.orchard_tree_shard_end_heights.clone(),
+            #[cfg(feature = "orchard")]
+            ironwood_tree: clone_tree(&self.ironwood_tree),
+            #[cfg(feature = "orchard")]
+            ironwood_tree_shard_end_heights: self.ironwood_tree_shard_end_heights.clone(),
+            transparent_received_outputs: self.transparent_received_outputs.clone(),
+            transparent_received_output_spends: self.transparent_received_output_spends.clone(),
+            transparent_spend_map: self.transparent_spend_map.clone(),
+            transaction_data_request_queue: self.transaction_data_request_queue.clone(),
+            scan_queue: self.scan_queue.clone(),
+            output_locks: self.output_locks.clone(),
+        }
+    }
+}
+
+fn clone_tree<H: incrementalmerkletree::Hashable + Clone + PartialEq, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
+) -> ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT> {
+    let source = tree.store();
+    let mut store = MemoryShardStore::empty();
+    store.put_cap(source.get_cap().unwrap()).unwrap();
+    for address in source.get_shard_roots().unwrap() {
+        if let Some(shard) = source.get_shard(address).unwrap() {
+            store.put_shard(shard).unwrap();
+        }
+    }
+    source
+        .for_each_checkpoint(usize::MAX, |height, checkpoint| {
+            store.add_checkpoint(*height, checkpoint.clone())
+        })
+        .unwrap();
+    for height in source.retained_checkpoints().unwrap() {
+        store.add_retained_checkpoint(height).unwrap();
+    }
+    ShardTree::new(store, tree.max_checkpoints())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SpendabilityDiagnostics {
     incomplete_note_count: usize,
@@ -526,10 +581,25 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         &self.received_notes
     }
 
+    /// Returns the memo bytes stored for `note_id`, exactly as they were received.
+    ///
+    /// Nothing here decodes the memo: ZIP 302 tags the leading byte, but a sender can still
+    /// write a "text" memo whose body is not valid UTF-8, and such a memo must cost its display
+    /// text and nothing more.
+    pub(crate) fn get_stored_memo(&self, note_id: NoteId) -> Option<zcash_protocol::memo::MemoBytes> {
+        self.get_received_note(note_id)
+            .map(|note| note.memo.clone())
+            .or_else(|| {
+                self.sent_notes
+                    .get_sent_note(&note_id)
+                    .map(|note| note.memo.clone())
+            })
+    }
+
     // TODO: Update this if we switch from using a vec to store received notes to
     // someething with more efficient lookups
     pub(crate) fn get_received_note(&self, note_id: NoteId) -> Option<&ReceivedNote> {
-        self.received_notes.iter().find(|v| v.note_id() == note_id)
+        self.received_notes.get(&note_id)
     }
 
     pub(crate) fn mark_sapling_note_spent(
@@ -1580,6 +1650,17 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         // insert a new tx into the transactions table for the one that spent this output. If there is already one then do an update
         self.tx_table
             .put_tx_partial(&txid, &block, output.mined_height());
+        // A transaction discovered this way has no data of its own yet, so its enhancement is
+        // queued here rather than derived from "raw data is missing" at read time: a request that
+        // only exists as a derivation disappears the moment a half-finished store writes the raw
+        // data, and then nothing retries it.
+        if self
+            .tx_table
+            .get(&txid)
+            .is_none_or(|entry| entry.raw().is_none())
+        {
+            self.transaction_data_request_queue.queue_enhancement(&txid);
+        }
 
         // look for a spent_height for this output by querying transparent_received_output_spends.
         // If there isn't one then return None (this is an unspent output)
@@ -1737,20 +1818,14 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 .received_notes
                 .iter()
                 .filter(|n| n.txid() == *txid && n.account_id() == account_id && !n.is_change)
-                .find_map(|n| match &n.memo {
-                    zcash_protocol::memo::Memo::Text(t) => Some(t.to_string()),
-                    _ => None,
-                })
+                .find_map(|n| crate::memo::memo_text(&n.memo))
                 .or_else(|| {
                     self.sent_notes
                         .iter()
                         .filter(|(note_id, note)| {
                             note_id.txid() == txid && note.from_account_id == account_id
                         })
-                        .find_map(|(_, note)| match &note.memo {
-                            zcash_protocol::memo::Memo::Text(t) => Some(t.to_string()),
-                            _ => None,
-                        })
+                        .find_map(|(_, note)| crate::memo::memo_text(&note.memo))
                 });
 
             entries.push(TransactionHistoryEntry {
@@ -1844,7 +1919,7 @@ mod tests {
         let target_height = TargetHeight::from(wallet.chain_height().unwrap().unwrap() + 1);
         let birthday_height = wallet.get_wallet_birthday().unwrap().unwrap();
         let policy = ConfirmationsPolicy::default();
-        wallet.received_notes.0[0].commitment_tree_position = None;
+        wallet.received_notes.notes[0].commitment_tree_position = None;
         assert_eq!(
             wallet
                 .spendability_diagnostics(account_id, policy)
@@ -1855,7 +1930,7 @@ mod tests {
         assert!(
             !wallet
                 .note_is_spendable(
-                    &wallet.received_notes.0[0],
+                    &wallet.received_notes.notes[0],
                     birthday_height,
                     target_height,
                     policy,
@@ -1866,7 +1941,7 @@ mod tests {
         assert!(
             wallet
                 .note_is_spendable(
-                    &wallet.received_notes.0[1],
+                    &wallet.received_notes.notes[1],
                     birthday_height,
                     target_height,
                     policy,
@@ -1892,10 +1967,10 @@ mod tests {
             selected
                 .orchard()
                 .iter()
-                .all(|note| *note.txid() != wallet.received_notes.0[0].txid())
+                .all(|note| *note.txid() != wallet.received_notes.notes[0].txid())
         );
 
-        let txid = wallet.received_notes.0[0].txid;
+        let txid = wallet.received_notes.notes[0].txid;
         let mut transaction: crate::proto::memwallet::TransactionEntry =
             wallet.tx_table.0[&txid].clone().into();
         transaction.tx_status = crate::proto::memwallet::TransactionStatus::NotInMainChain as i32;
@@ -1915,7 +1990,7 @@ mod tests {
         assert!(
             !wallet
                 .note_is_spendable(
-                    &wallet.received_notes.0[0],
+                    &wallet.received_notes.notes[0],
                     birthday_height,
                     target_height,
                     policy,
@@ -1958,21 +2033,15 @@ mod tests {
                     output_pool: PoolType::Shielded(ShieldedPool::Sapling),
                 },
                 value: Zatoshis::from_u64(260_000).unwrap(),
-                memo: "ZNS:CLAIM:test".parse::<Memo>().unwrap(),
+                memo: "ZNS:CLAIM:test".parse::<Memo>().unwrap().into(),
             },
         );
 
         let history = wallet.get_transaction_history(account_id);
-        let requests = wallet.transaction_data_requests().unwrap();
 
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].kind, "send");
         assert_eq!(history[0].memo.as_deref(), Some("ZNS:CLAIM:test"));
-        assert!(
-            requests.contains(
-                &zcash_client_backend::data_api::TransactionDataRequest::Enhancement(txid)
-            )
-        );
     }
 
     #[test]

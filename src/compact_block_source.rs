@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fmt, time::Duration};
 
-use futures_util::{TryStreamExt, future::join_all};
+use futures_util::{StreamExt as _, future::join_all, stream};
 use prost::Message;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -155,10 +155,11 @@ enum SourceSegment {
 }
 
 #[derive(Debug)]
-enum CdnError {
+pub(crate) enum CdnError {
     Http(String),
     Invalid(String),
     Unsupported(String),
+    Lightwalletd(tonic::Status),
 }
 
 impl fmt::Display for CdnError {
@@ -167,6 +168,22 @@ impl fmt::Display for CdnError {
             Self::Http(message) => write!(f, "HTTP error: {message}"),
             Self::Invalid(message) => write!(f, "invalid CDN data: {message}"),
             Self::Unsupported(message) => write!(f, "unsupported CDN data: {message}"),
+            Self::Lightwalletd(status) => write!(f, "Lightwalletd error: {status}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BlockDownloadOptions {
+    pub(crate) idle_timeout: Duration,
+    pub(crate) failover: bool,
+}
+
+impl Default for BlockDownloadOptions {
+    fn default() -> Self {
+        Self {
+            idle_timeout: DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+            failover: false,
         }
     }
 }
@@ -178,10 +195,11 @@ pub struct CdnFallbackBlockSource {
     indexes: BTreeMap<String, ChunkIndex>,
     disabled: bool,
     failures: u8,
+    lightwalletd: BlockDownloadOptions,
 }
 
 impl CdnFallbackBlockSource {
-    pub fn new(network: Network, config: Option<CompactBlockCdnConfig>) -> Self {
+    pub fn new(network: Network, config: Option<CompactBlockCdnConfig>, lightwalletd: BlockDownloadOptions) -> Self {
         let network = match network {
             Network::MainNetwork => "main",
             Network::TestNetwork => "test",
@@ -193,6 +211,7 @@ impl CdnFallbackBlockSource {
             indexes: BTreeMap::new(),
             disabled: false,
             failures: 0,
+            lightwalletd,
         }
     }
 
@@ -203,14 +222,14 @@ impl CdnFallbackBlockSource {
         expected_prev_hash: Option<BlockHash>,
     ) -> Result<Vec<CompactBlock>, tonic::Status>
     where
-        ChT: GrpcService<TonicBody>,
+        ChT: GrpcService<TonicBody> + Clone,
         ChT::Error: Into<StdError>,
         ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
         <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
     {
         let (start, end_exclusive) = range_bounds(&range)?;
         if self.config.is_none() || self.disabled || !range.pool_types.is_empty() || start >= end_exclusive {
-            return fetch_lightwalletd(client, range).await;
+            return fetch_lightwalletd(client, range, expected_prev_hash, self.lightwalletd).await;
         }
 
         if self.manifest.is_none()
@@ -218,7 +237,7 @@ impl CdnFallbackBlockSource {
         {
             tracing::warn!("Compact block CDN disabled for this sync: {error}");
             self.disabled = true;
-            return fetch_lightwalletd(client, range).await;
+            return fetch_lightwalletd(client, range, expected_prev_hash, self.lightwalletd).await;
         }
 
         let result = self.fetch_mixed(client, start, end_exclusive).await.and_then(|blocks| {
@@ -228,19 +247,18 @@ impl CdnFallbackBlockSource {
 
         match result {
             Ok(blocks) => Ok(blocks),
+            Err(CdnError::Lightwalletd(status)) if self.lightwalletd.failover => Err(status),
             Err(error) => {
                 tracing::warn!("Compact block CDN batch rejected; retrying from lightwalletd: {error}");
                 self.record_failure();
-                let blocks = fetch_lightwalletd(client, range).await?;
-                validate_sequence(&blocks, start, end_exclusive, expected_prev_hash).map_err(|error| tonic::Status::data_loss(error.to_string()))?;
-                Ok(blocks)
+                fetch_lightwalletd(client, range, expected_prev_hash, self.lightwalletd).await
             }
         }
     }
 
     async fn fetch_mixed<ChT>(&mut self, client: &mut CompactTxStreamerClient<ChT>, start: u64, end_exclusive: u64) -> Result<Vec<CompactBlock>, CdnError>
     where
-        ChT: GrpcService<TonicBody>,
+        ChT: GrpcService<TonicBody> + Clone,
         ChT::Error: Into<StdError>,
         ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
         <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
@@ -258,18 +276,18 @@ impl CdnFallbackBlockSource {
             match segments[segment_index] {
                 SourceSegment::Lightwalletd { start, end_exclusive } => {
                     blocks.extend(
-                        fetch_lightwalletd_bounds(client, start, end_exclusive)
+                        fetch_lightwalletd_bounds(client, start, end_exclusive, self.lightwalletd)
                             .await
-                            .map_err(|error| CdnError::Http(error.to_string()))?,
+                            .map_err(CdnError::Lightwalletd)?,
                     );
                     segment_index += 1;
                 }
                 SourceSegment::Cdn { .. } if self.disabled => {
                     let (start, end_exclusive, consumed) = contiguous_cdn_range(&segments[segment_index..]);
                     blocks.extend(
-                        fetch_lightwalletd_bounds(client, start, end_exclusive)
+                        fetch_lightwalletd_bounds(client, start, end_exclusive, self.lightwalletd)
                             .await
-                            .map_err(|error| CdnError::Http(error.to_string()))?,
+                            .map_err(CdnError::Lightwalletd)?,
                     );
                     segment_index += consumed;
                 }
@@ -328,9 +346,9 @@ impl CdnFallbackBlockSource {
                                 );
                                 self.record_failure();
                                 blocks.extend(
-                                    fetch_lightwalletd_bounds(client, start, end_exclusive)
+                                    fetch_lightwalletd_bounds(client, start, end_exclusive, self.lightwalletd)
                                         .await
-                                        .map_err(|grpc_error| CdnError::Http(grpc_error.to_string()))?,
+                                        .map_err(CdnError::Lightwalletd)?,
                                 );
                             }
                         }
@@ -500,7 +518,7 @@ async fn fetch_prepared_chunk(
 #[async_trait::async_trait(?Send)]
 impl<ChT> CompactBlockSource<ChT> for CdnFallbackBlockSource
 where
-    ChT: GrpcService<TonicBody>,
+    ChT: GrpcService<TonicBody> + Clone,
     ChT::Error: Into<StdError>,
     ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
@@ -534,19 +552,176 @@ fn range_bounds(range: &service::BlockRange) -> Result<(u64, u64), tonic::Status
     Ok((start.height, end_exclusive))
 }
 
-async fn fetch_lightwalletd<ChT>(client: &mut CompactTxStreamerClient<ChT>, range: service::BlockRange) -> Result<Vec<CompactBlock>, tonic::Status>
+/// The longest silence tolerated while a block range is streaming.
+///
+/// A range is bounded by the gap between messages rather than by its total duration: a slow link
+/// that keeps delivering must be allowed to finish, since an abandoned range is downloaded again
+/// by the next sync. A server that stops sending is a different matter, and is cut here.
+pub(crate) const DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest span asked for in a single block range call.
+///
+/// Every call also carries a total budget (the transport's own deadline), and the scanner may ask
+/// for a batch far larger than a slow link can deliver within it. Splitting the download keeps
+/// each call well inside that budget, so the time a batch takes is bounded by the link rather than
+/// by the batch size, and a slow transfer makes progress instead of being restarted.
+const MAX_BLOCKS_PER_BLOCK_RANGE_REQUEST: usize = 500;
+const MAX_CONCURRENT_BLOCK_RANGE_REQUESTS: usize = 4;
+const PREFERRED_STREAM_MIN_BLOCKS: u64 = 2_500;
+const PREFERRED_STREAM_MAX_BLOCKS: u64 = 5_000;
+const PREFERRED_STREAM_FIRST_BLOCK_BUDGET: Duration = Duration::from_secs(8);
+
+/// Attempts per chunk before the whole download is given up.
+///
+/// A retry keeps the chunks that already arrived and asks only for the one that failed, so a
+/// transient failure does not throw away the rest of the batch.
+const BLOCK_RANGE_CHUNK_ATTEMPTS: usize = 2;
+
+/// Builds the request for one chunk of `range`, preserving everything the caller asked for.
+fn chunk_range(range: &service::BlockRange, start: u64, end_exclusive: u64) -> service::BlockRange {
+    service::BlockRange {
+        start: Some(service::BlockId {
+            height: start,
+            hash: range.start.as_ref().map(|id| id.hash.clone()).unwrap_or_default(),
+        }),
+        end: Some(service::BlockId {
+            height: end_exclusive - 1,
+            hash: range.end.as_ref().map(|id| id.hash.clone()).unwrap_or_default(),
+        }),
+        pool_types: range.pool_types.clone(),
+    }
+}
+
+async fn fetch_lightwalletd<ChT>(
+    client: &CompactTxStreamerClient<ChT>,
+    range: service::BlockRange,
+    expected_prev_hash: Option<BlockHash>,
+    options: BlockDownloadOptions,
+) -> Result<Vec<CompactBlock>, tonic::Status>
+where
+    ChT: GrpcService<TonicBody> + Clone,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    let (start, end_exclusive) = range_bounds(&range)?;
+    let span = end_exclusive - start;
+    let validate = |blocks: Vec<CompactBlock>| {
+        validate_sequence(&blocks, start, end_exclusive, expected_prev_hash)
+            .map_err(|error| tonic::Status::unavailable(format!("Invalid Lightwalletd block range: {error}")))?;
+        Ok(blocks)
+    };
+    if (PREFERRED_STREAM_MIN_BLOCKS..=PREFERRED_STREAM_MAX_BLOCKS).contains(&span) {
+        let mut preferred_client = client.clone();
+        let start_stream = async {
+            let mut stream = preferred_client.get_block_range(range.clone()).await?.into_inner();
+            let first = stream.message().await?;
+            Ok::<_, tonic::Status>((stream, first))
+        };
+        let first_block = if options.failover {
+            Some(start_stream.await)
+        } else {
+            tokio_with_wasm::alias::time::timeout(PREFERRED_STREAM_FIRST_BLOCK_BUDGET, start_stream)
+                .await
+                .ok()
+        };
+        let result = match first_block {
+            Some(Ok((stream, Some(first)))) => collect_block_stream(stream, vec![first], options.idle_timeout).await,
+            Some(Ok((_, None))) => Ok(Vec::new()),
+            Some(Err(error)) => Err(error),
+            None => Err(tonic::Status::deadline_exceeded("Lightwalletd block stream did not start")),
+        };
+        match result.and_then(&validate) {
+            Ok(blocks) => return Ok(blocks),
+            Err(error) if options.failover || matches!(error.code(), tonic::Code::Unauthenticated | tonic::Code::PermissionDenied) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    let chunks = stream::iter((start..end_exclusive).step_by(MAX_BLOCKS_PER_BLOCK_RANGE_REQUEST))
+        .map(|chunk_start| {
+            let chunk_end = chunk_start.saturating_add(MAX_BLOCKS_PER_BLOCK_RANGE_REQUEST as u64).min(end_exclusive);
+            let chunk = chunk_range(&range, chunk_start, chunk_end);
+            fetch_lightwalletd_chunk_with_retry(client.clone(), chunk, chunk_start, chunk_end, options)
+        })
+        .buffered(MAX_CONCURRENT_BLOCK_RANGE_REQUESTS);
+    futures_util::pin_mut!(chunks);
+
+    let mut collected = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        collected.extend(chunk?);
+    }
+    validate(collected)
+}
+
+async fn fetch_lightwalletd_chunk_with_retry<ChT>(
+    mut client: CompactTxStreamerClient<ChT>,
+    chunk: service::BlockRange,
+    chunk_start: u64,
+    chunk_end: u64,
+    options: BlockDownloadOptions,
+) -> Result<Vec<CompactBlock>, tonic::Status>
 where
     ChT: GrpcService<TonicBody>,
     ChT::Error: Into<StdError>,
     ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
-    client.get_block_range(range).await?.into_inner().try_collect().await
+    let mut remaining_attempts = BLOCK_RANGE_CHUNK_ATTEMPTS;
+    loop {
+        match fetch_lightwalletd_chunk(&mut client, chunk.clone(), options.idle_timeout).await {
+            Ok(blocks) => return Ok(blocks),
+            Err(error) => {
+                remaining_attempts -= 1;
+                if options.failover || remaining_attempts == 0 {
+                    return Err(error);
+                }
+                tracing::warn!("Retrying block range {chunk_start}..{chunk_end} after: {error}");
+            }
+        }
+    }
 }
 
-async fn fetch_lightwalletd_bounds<ChT>(client: &mut CompactTxStreamerClient<ChT>, start: u64, end_exclusive: u64) -> Result<Vec<CompactBlock>, tonic::Status>
+pub(crate) async fn fetch_lightwalletd_chunk<ChT>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    range: service::BlockRange,
+    idle_timeout: Duration,
+) -> Result<Vec<CompactBlock>, tonic::Status>
 where
     ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    let blocks = client.get_block_range(range).await?.into_inner();
+    collect_block_stream(blocks, Vec::new(), idle_timeout).await
+}
+
+async fn collect_block_stream(
+    mut blocks: tonic::Streaming<CompactBlock>,
+    mut collected: Vec<CompactBlock>,
+    idle_timeout: Duration,
+) -> Result<Vec<CompactBlock>, tonic::Status> {
+    loop {
+        match tokio_with_wasm::alias::time::timeout(idle_timeout, blocks.message()).await {
+            Ok(Ok(Some(block))) => collected.push(block),
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(tonic::Status::deadline_exceeded("block range stream went silent"));
+            }
+        }
+    }
+    Ok(collected)
+}
+
+async fn fetch_lightwalletd_bounds<ChT>(
+    client: &CompactTxStreamerClient<ChT>,
+    start: u64,
+    end_exclusive: u64,
+    options: BlockDownloadOptions,
+) -> Result<Vec<CompactBlock>, tonic::Status>
+where
+    ChT: GrpcService<TonicBody> + Clone,
     ChT::Error: Into<StdError>,
     ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
@@ -561,6 +736,8 @@ where
             }),
             pool_types: vec![],
         },
+        None,
+        options,
     )
     .await
 }
@@ -647,7 +824,7 @@ fn validate_chunk(chunk: &CompactBlockChunk, chunk_ref: &ChunkRef, network: &str
     Ok(())
 }
 
-fn validate_sequence(blocks: &[CompactBlock], start: u64, end_exclusive: u64, expected_prev_hash: Option<BlockHash>) -> Result<(), CdnError> {
+pub(crate) fn validate_sequence(blocks: &[CompactBlock], start: u64, end_exclusive: u64, expected_prev_hash: Option<BlockHash>) -> Result<(), CdnError> {
     let expected_len = end_exclusive
         .checked_sub(start)
         .ok_or_else(|| CdnError::Invalid("descending block range".to_owned()))?;
@@ -778,6 +955,14 @@ async fn fetch_bytes(_url: &str, _timeout: Duration, _max_bytes: usize) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use tonic::{
+        Streaming,
+        body::Body,
+        codec::{DecodeBuf, Decoder, EncodeBody},
+        codegen::BoxFuture,
+    };
 
     fn block(height: u64, hash_byte: u8, prev_hash_byte: u8) -> CompactBlock {
         CompactBlock {
@@ -785,6 +970,236 @@ mod tests {
             hash: vec![hash_byte; 32],
             prev_hash: vec![prev_hash_byte; 32],
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn downloads_chunks_in_a_bounded_window_and_returns_them_in_height_order() {
+        let release_first = Arc::new(Notify::new());
+        let rpc = ChunkRpc {
+            hold_first: Some(release_first.clone()),
+            ..Default::default()
+        };
+        let client = CompactTxStreamerClient::new(rpc.clone());
+        let download = fetch_lightwalletd(&client, range(1_000, 3_200), None, BlockDownloadOptions::default());
+        futures_util::pin_mut!(download);
+
+        assert!(futures_util::poll!(download.as_mut()).is_pending());
+        {
+            let state = rpc.state.lock().unwrap();
+            assert_eq!(
+                state.attempts,
+                BTreeMap::from([((1_000, 1_500), 1), ((1_500, 2_000), 1), ((2_000, 2_500), 1), ((2_500, 3_000), 1)])
+            );
+            assert_eq!(state.responses, vec![1_500, 2_000, 2_500]);
+        }
+
+        release_first.notify_one();
+        let blocks = download.await.unwrap();
+        assert_eq!(rpc.state.lock().unwrap().attempts.get(&(3_000, 3_200)), Some(&1));
+        validate_sequence(&blocks, 1_000, 3_200, Some(BlockHash([999u64 as u8; 32]))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_chunk_is_retried_without_restarting_the_download() {
+        let rpc = ChunkRpc {
+            fail_first_range: Some((1_500, 2_000)),
+            ..Default::default()
+        };
+        let client = CompactTxStreamerClient::new(rpc.clone());
+
+        let blocks = fetch_lightwalletd(&client, range(1_000, 2_200), None, BlockDownloadOptions::default())
+            .await
+            .expect("a chunk that fails once must be retried");
+
+        validate_sequence(&blocks, 1_000, 2_200, None).unwrap();
+        assert_eq!(
+            rpc.state.lock().unwrap().attempts,
+            BTreeMap::from([((1_000, 1_500), 1), ((1_500, 2_000), 2), ((2_000, 2_200), 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_chunk_is_returned_to_wallet_failover_after_one_attempt() {
+        let rpc = ChunkRpc {
+            fail_first_range: Some((1_000, 1_500)),
+            ..Default::default()
+        };
+        let client = CompactTxStreamerClient::new(rpc.clone());
+        let options = BlockDownloadOptions {
+            failover: true,
+            ..Default::default()
+        };
+
+        let error = fetch_lightwalletd(&client, range(1_000, 1_500), None, options).await.unwrap_err();
+
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert_eq!(rpc.state.lock().unwrap().attempts, BTreeMap::from([((1_000, 1_500), 1)]));
+    }
+
+    #[tokio::test]
+    async fn a_short_rpc_range_is_returned_to_wallet_failover() {
+        for end_exclusive in [1_500, 3_500] {
+            let requested = (1_000, end_exclusive);
+            let rpc = ChunkRpc {
+                short_range: Some(requested),
+                ..Default::default()
+            };
+            let mut client = CompactTxStreamerClient::new(rpc.clone());
+            let mut source = CdnFallbackBlockSource::new(
+                Network::MainNetwork,
+                None,
+                BlockDownloadOptions {
+                    failover: true,
+                    ..Default::default()
+                },
+            );
+
+            let error = source.fetch_range(&mut client, range(1_000, end_exclusive), None).await.unwrap_err();
+
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            assert!(error.message().contains("received 1"));
+            assert_eq!(rpc.state.lock().unwrap().attempts, BTreeMap::from([(requested, 1)]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_healthy_large_range_uses_a_single_stream() {
+        let rpc = ChunkRpc::default();
+        let client = CompactTxStreamerClient::new(rpc.clone());
+        let blocks = fetch_lightwalletd(&client, range(1_000, 6_000), None, BlockDownloadOptions::default())
+            .await
+            .unwrap();
+        validate_sequence(&blocks, 1_000, 6_000, None).unwrap();
+        assert_eq!(rpc.state.lock().unwrap().attempts, BTreeMap::from([((1_000, 6_000), 1)]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_large_stream_falls_back_to_bounded_chunks() {
+        let rpc = ChunkRpc {
+            fail_first_range: Some((1_000, 3_500)),
+            ..Default::default()
+        };
+        let client = CompactTxStreamerClient::new(rpc.clone());
+        let blocks = fetch_lightwalletd(&client, range(1_000, 3_500), None, BlockDownloadOptions::default())
+            .await
+            .unwrap();
+        validate_sequence(&blocks, 1_000, 3_500, None).unwrap();
+        assert_eq!(
+            rpc.state.lock().unwrap().attempts,
+            BTreeMap::from([
+                ((1_000, 3_500), 1),
+                ((1_000, 1_500), 1),
+                ((1_500, 2_000), 1),
+                ((2_000, 2_500), 1),
+                ((2_500, 3_000), 1),
+                ((3_000, 3_500), 1)
+            ])
+        );
+    }
+
+    /// Splitting a download must keep every field of the request the caller made.
+    #[test]
+    fn a_chunk_preserves_the_callers_request() {
+        let mut original = range(1_000, 5_000);
+        original.pool_types = vec![service::PoolType::Sapling as i32];
+
+        let chunk = chunk_range(&original, 1_500, 2_000);
+
+        assert_eq!(chunk.start.as_ref().map(|id| id.height), Some(1_500));
+        assert_eq!(chunk.end.as_ref().map(|id| id.height), Some(1_999));
+        assert_eq!(chunk.pool_types, original.pool_types);
+    }
+
+    fn range(start: u64, end_exclusive: u64) -> service::BlockRange {
+        service::BlockRange {
+            start: Some(service::BlockId { height: start, hash: vec![] }),
+            end: Some(service::BlockId {
+                height: end_exclusive - 1,
+                hash: vec![],
+            }),
+            pool_types: vec![],
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ChunkRpc {
+        state: Arc<Mutex<ChunkRpcState>>,
+        hold_first: Option<Arc<Notify>>,
+        fail_first_range: Option<(u64, u64)>,
+        short_range: Option<(u64, u64)>,
+    }
+
+    #[derive(Default)]
+    struct ChunkRpcState {
+        attempts: BTreeMap<(u64, u64), usize>,
+        responses: Vec<u64>,
+    }
+
+    struct RangeDecoder;
+
+    impl Decoder for RangeDecoder {
+        type Item = service::BlockRange;
+        type Error = tonic::Status;
+
+        fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+            service::BlockRange::decode(src)
+                .map(Some)
+                .map_err(|error| tonic::Status::internal(error.to_string()))
+        }
+    }
+
+    struct BlockEncoder;
+
+    impl tonic::codec::Encoder for BlockEncoder {
+        type Item = CompactBlock;
+        type Error = tonic::Status;
+
+        fn encode(&mut self, item: Self::Item, dst: &mut tonic::codec::EncodeBuf<'_>) -> Result<(), Self::Error> {
+            prost::Message::encode(&item, dst).map_err(|error| tonic::Status::internal(error.to_string()))
+        }
+    }
+
+    impl tonic::client::GrpcService<Body> for ChunkRpc {
+        type ResponseBody = Body;
+        type Error = std::io::Error;
+        type Future = BoxFuture<tonic::codegen::http::Response<Body>, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: tonic::codegen::http::Request<Body>) -> Self::Future {
+            let rpc = self.clone();
+            Box::pin(async move {
+                let mut request = Streaming::new_request(RangeDecoder, request.into_body(), None, None);
+                let (start, end_exclusive) = range_bounds(&request.message().await.unwrap().unwrap()).unwrap();
+                let attempt = {
+                    let mut state = rpc.state.lock().unwrap();
+                    let attempts = state.attempts.entry((start, end_exclusive)).or_default();
+                    *attempts += 1;
+                    *attempts
+                };
+                if start == 1_000
+                    && let Some(release_first) = rpc.hold_first
+                {
+                    release_first.notified().await;
+                }
+                rpc.state.lock().unwrap().responses.push(start);
+                let make_block = |height: u64| block(height, height as u8, (height - 1) as u8);
+                let blocks = if rpc.fail_first_range == Some((start, end_exclusive)) && attempt == 1 {
+                    stream::iter([Ok(make_block(start)), Err(tonic::Status::unavailable("synthetic chunk failure"))]).boxed()
+                } else if rpc.short_range == Some((start, end_exclusive)) {
+                    stream::iter([Ok(make_block(start))]).boxed()
+                } else {
+                    stream::iter((start..end_exclusive).map(move |height| Ok(make_block(height)))).boxed()
+                };
+                let body = Body::new(EncodeBody::new_server(BlockEncoder, blocks, None, Default::default(), None));
+                Ok(tonic::codegen::http::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .body(body)
+                    .unwrap())
+            })
         }
     }
 

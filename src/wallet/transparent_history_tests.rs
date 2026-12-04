@@ -2,6 +2,7 @@
 
 use std::{
     collections::VecDeque,
+    marker::PhantomData,
     sync::{Arc, Mutex},
 };
 
@@ -19,7 +20,10 @@ use transparent::{
 };
 use zcash_client_backend::{
     data_api::{AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletWrite, chain::ChainState},
-    proto::service,
+    proto::{
+        compact_formats::{ChainMetadata, CompactBlock},
+        service,
+    },
 };
 use zcash_client_memory::MemoryWalletDb;
 use zcash_keys::keys::UnifiedSpendingKey;
@@ -38,10 +42,10 @@ use crate::Network;
 const BIRTHDAY: BlockHeight = BlockHeight::from_u32(3_000_000);
 const TIP: BlockHeight = BlockHeight::from_u32(3_000_010);
 
-struct RawEncoder;
+struct MessageEncoder<M>(PhantomData<M>);
 
-impl Encoder for RawEncoder {
-    type Item = service::RawTransaction;
+impl<M: Message + Send + 'static> Encoder for MessageEncoder<M> {
+    type Item = M;
     type Error = tonic::Status;
 
     fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
@@ -54,11 +58,21 @@ type Replies = Arc<Mutex<VecDeque<(&'static str, Body)>>>;
 #[derive(Clone, Default)]
 struct HistoryRpc(Replies);
 
-fn response_body(stream: impl futures_util::Stream<Item = Result<service::RawTransaction, tonic::Status>> + Send + 'static) -> Body {
-    Body::new(EncodeBody::new_server(RawEncoder, stream, None, Default::default(), None))
+fn response_body<M: Message + Send + 'static>(stream: impl futures_util::Stream<Item = Result<M, tonic::Status>> + Send + 'static) -> Body {
+    Body::new(EncodeBody::new_server(MessageEncoder(PhantomData), stream, None, Default::default(), None))
 }
 
 impl HistoryRpc {
+    fn reply<M: Message + Send + 'static>(&self, path: &'static str, messages: Vec<M>) {
+        let body = response_body(futures_util::stream::iter(messages.into_iter().map(Ok)));
+        self.0.lock().unwrap().push_back((path, body));
+    }
+
+    fn fail<M: Message + Send + 'static>(&self, path: &'static str, status: tonic::Status) {
+        let body = response_body(futures_util::stream::iter([Err::<M, _>(status)]));
+        self.0.lock().unwrap().push_back((path, body));
+    }
+
     fn pending(&self, path: &'static str) -> tokio::sync::mpsc::Sender<Result<service::RawTransaction, tonic::Status>> {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         self.0
@@ -84,7 +98,7 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| ("/GetTaddressTxids", response_body(futures_util::stream::empty())));
+            .unwrap_or_else(|| ("/GetTaddressTxids", response_body::<service::RawTransaction>(futures_util::stream::empty())));
         assert!(request.uri().path().ends_with(path), "unexpected RPC: {}", request.uri());
         Box::pin(async move { Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap()) })
     }
@@ -140,6 +154,8 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
     let wallet = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(db)),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -147,6 +163,8 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         compact_block_cdn: None,
         target_note_count: 4,
         min_split_output_value: 10_000_000,
+        enhancement_failures: Default::default(),
+        request_cycles: Default::default(),
     };
     (wallet, tx, raw)
 }
@@ -176,6 +194,90 @@ fn rewind_and_restore_tip(db: &mut MemoryWalletDb<Network>) {
 }
 
 #[tokio::test]
+async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
+    let (mut wallet, _, _) = fixture();
+    let main = HistoryRpc::default();
+    main.fail::<service::BlockId>("/GetLatestBlock", tonic::Status::deadline_exceeded("primary unavailable"));
+    let wrong_network = HistoryRpc::default();
+    wrong_network.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "test".into(),
+            ..Default::default()
+        }],
+    );
+    let backup = HistoryRpc::default();
+    backup.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: u64::from(TIP + 2),
+            ..Default::default()
+        }],
+    );
+    for _ in 0..2 {
+        backup.reply::<service::SubtreeRoot>("/GetSubtreeRoots", vec![]);
+    }
+    backup.reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream", vec![]);
+    backup.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: u64::from(TIP + 3),
+            ..Default::default()
+        }],
+    );
+
+    wallet.client = super::CompactTxStreamerClient::new(main);
+    wallet.set_lightwalletd_options(
+        vec![wrong_network, backup],
+        std::time::Duration::from_secs(1),
+        super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+    );
+    wallet.sync_session_setup().await.unwrap();
+    assert_eq!(wallet.db.read().await.chain_height().unwrap(), Some(TIP + 2));
+    assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP + 3));
+}
+
+#[tokio::test]
+async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
+    let (mut wallet, _, raw) = fixture();
+    let main = HistoryRpc::default();
+    main.fail::<service::SendResponse>("/SendTransaction", tonic::Status::deadline_exceeded("no acknowledgement"));
+    let backup = HistoryRpc::default();
+    backup.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply(
+        "/SendTransaction",
+        vec![service::SendResponse {
+            error_code: -1,
+            error_message: "rejected".into(),
+        }],
+    );
+
+    wallet.client = super::CompactTxStreamerClient::new(main.clone());
+    wallet.set_lightwalletd_options(
+        vec![backup.clone()],
+        std::time::Duration::from_secs(1),
+        super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+    );
+    let status = wallet.submit_to_lightwalletd(raw).await.unwrap_err();
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    assert!(main.0.lock().unwrap().is_empty());
+    assert!(backup.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
     let (mut wallet, tx, raw) = fixture();
     let rpc = HistoryRpc::default();
@@ -196,10 +298,8 @@ async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
     }
     drop(processing);
     drop(sender);
-    // Receiving a wallet output also queues a transaction status lookup.
-    let status = rpc.pending("/GetTransaction");
-    status.send(Ok(raw)).await.unwrap();
-    drop(status);
+    // The transaction is known to be mined, so no status observation for it is offered: the height
+    // came from a block, and a query could not improve on it.
     wallet.process_pending_transaction_requests().await.unwrap();
     let db = wallet.db.read().await;
     assert!(db.get_transaction(tx.txid()).unwrap().is_some());
@@ -382,6 +482,86 @@ async fn get_transaction_enhancement_from_before_rewind_is_rejected() {
     stale_transaction_reply_is_rejected(TransactionQuery::Enhancement, false).await;
 }
 
+/// A transaction whose data the wallet cannot decode must not make sync fail for the whole
+/// wallet: its own request stays queued and is retried, and the retry completes normally.
+#[tokio::test]
+async fn undecodable_transaction_data_defers_only_its_own_request() {
+    let (mut wallet, tx, raw) = fixture();
+    {
+        let mut db = wallet.db.write().await;
+        let account_id = db.get_account_ids().unwrap()[0];
+        let output = zcash_client_backend::wallet::WalletTransparentOutput::from_parts(
+            OutPoint::new(tx.txid().into(), 0),
+            tx.transparent_bundle().unwrap().vout[0].clone(),
+            Some(TIP),
+            Some(account_id),
+            Some(transparent::keys::TransparentKeyScope::INTERNAL),
+            None,
+        )
+        .unwrap();
+        db.put_received_transparent_utxo(&output).unwrap();
+        assert!(
+            db.transaction_data_requests()
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == tx.txid())),
+            "the fixture must queue an enhancement request"
+        );
+    }
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    // Chain state names a transaction the wallet cannot decode.
+    sender
+        .send(Ok(service::RawTransaction {
+            data: vec![0x05, 0xff, 0x00],
+            height: u64::from(TIP),
+        }))
+        .await
+        .unwrap();
+    drop(sender);
+    wallet
+        .process_pending_transaction_requests()
+        .await
+        .expect("one undecodable transaction must not fail the sync");
+
+    let enhancement_queued = |db: &MemoryWalletDb<Network>| {
+        db.transaction_data_requests()
+            .unwrap()
+            .iter()
+            .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == tx.txid()))
+    };
+    assert!(
+        enhancement_queued(&*wallet.db.read().await),
+        "a deferred request must stay queued for a later attempt"
+    );
+    let diagnostics = wallet.sync_diagnostics().await.unwrap();
+    let deferred = diagnostics
+        .deferred_enhancements
+        .iter()
+        .find(|deferred| deferred.txid == tx.txid().as_hex())
+        .expect("the deferred transaction must be reported");
+    assert_eq!(deferred.kind, Some(super::EnhancementFailureKind::Decode));
+    assert_eq!(deferred.attempts, 1);
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender.send(Ok(raw)).await.unwrap();
+    drop(sender);
+    wallet.process_pending_transaction_requests().await.unwrap();
+
+    let db = wallet.db.read().await;
+    assert!(!enhancement_queued(&db), "a retry must clear the request once the data is usable");
+    assert!(db.get_transaction(tx.txid()).unwrap().is_some());
+    drop(db);
+    assert!(
+        wallet.sync_diagnostics().await.unwrap().deferred_enhancements.is_empty(),
+        "a request that completed must leave the report"
+    );
+}
+
 #[tokio::test]
 async fn history_stream_error_does_not_mark_partial_history_complete() {
     let (mut wallet, tx, raw) = fixture();
@@ -396,9 +576,720 @@ async fn history_stream_error_does_not_mark_partial_history_complete() {
     drop(sender);
     assert!(matches!(processing.await, Err(crate::Error::Grpc(_))));
     assert_eq!(first_history_start(&*wallet.db.read().await), Some(BIRTHDAY));
-    let status = rpc.pending("/GetTransaction");
-    status.send(Ok(raw)).await.unwrap();
-    drop(status);
     wallet.process_pending_transaction_requests().await.unwrap();
     assert_eq!(first_history_start(&*wallet.db.read().await), None);
+}
+
+/// A status query that keeps failing is spaced out like any other request, so it cannot cost a
+/// lookup on every sync; the observation itself is never dropped.
+#[tokio::test]
+async fn failing_status_query_backs_off_without_being_dropped() {
+    let (mut wallet, tx, _) = fixture();
+    {
+        let mut db = wallet.db.write().await;
+        // Storing a transparent-only, unmined transaction leaves its mined status to be learned
+        // from a status query.
+        zcash_client_backend::data_api::wallet::decrypt_and_store_transaction(&wallet.network, &mut *db, &tx, None).unwrap();
+        assert!(
+            db.transaction_data_requests()
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::GetStatus(id) if *id == tx.txid())),
+            "the fixture must queue a status observation"
+        );
+    }
+
+    // Attempted on cycles 1, 2 and 4 and skipped in between; a cycle without a queued reply fails
+    // the test if the wallet queries anyway.
+    for cycle in 1..=4 {
+        if cycle != 3 {
+            let rpc = HistoryRpc::default();
+            let sender = rpc.pending("/GetTransaction");
+            wallet.client = super::CompactTxStreamerClient::new(rpc);
+            sender.send(Err(tonic::Status::internal("synthetic lookup failure"))).await.unwrap();
+            drop(sender);
+        } else {
+            wallet.client = super::CompactTxStreamerClient::new(HistoryRpc::default());
+        }
+        wallet
+            .process_pending_transaction_requests()
+            .await
+            .unwrap_or_else(|error| panic!("cycle {cycle} must not fail the sync: {error:?}"));
+    }
+
+    let db = wallet.db.read().await;
+    assert!(
+        db.transaction_data_requests()
+            .unwrap()
+            .iter()
+            .any(|request| matches!(request, TransactionDataRequest::GetStatus(id) if *id == tx.txid())),
+        "a backed-off status observation must stay queued"
+    );
+}
+
+/// A history stream that keeps delivering, however slowly, must be read to its end: the bound is
+/// on the gap between messages, not on the total time, so a slow transfer is not abandoned and
+/// then repeated.
+#[tokio::test]
+async fn a_slow_but_progressing_history_stream_is_read_to_the_end() {
+    let (mut wallet, tx, raw) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+    // The gap bound; each delivery below stays well inside it.
+    wallet.set_zero_indexer_options(vec![], std::time::Duration::from_millis(200));
+
+    let rpc = HistoryRpc::default();
+    let enhancement = rpc.pending("/GetTransaction");
+    let history = rpc.pending("/GetTaddressTxids");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    enhancement.send(Ok(raw.clone())).await.unwrap();
+    drop(enhancement);
+    // Feed the stream a message at a time while the request is processed, so the gaps are real
+    // rather than buffered.
+    let feed = async move {
+        for _ in 0..3 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            history.send(Ok(raw.clone())).await.unwrap();
+        }
+        // End of stream: the range was read completely, so the cursor may advance.
+        drop(history);
+    };
+    let (result, ()) = tokio::join!(wallet.process_pending_transaction_requests(), feed);
+    result.expect("a slow stream must not be treated as a failure");
+    assert_eq!(
+        first_history_start(&*wallet.db.read().await),
+        None,
+        "a fully read range must be marked as checked"
+    );
+}
+
+/// A unary chain-data call that never answers must fail its setup within the configured bound
+/// rather than holding the sync.
+#[tokio::test]
+async fn unresponsive_chain_tip_lookup_fails_the_session_setup() {
+    let (mut wallet, _, _) = fixture();
+    wallet.set_zero_indexer_options(vec![], std::time::Duration::from_millis(50));
+
+    let rpc = HistoryRpc::default();
+    // The server accepts the call and never answers.
+    let stalled = rpc.pending("/GetLatestBlock");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+
+    let setup = tokio::time::timeout(std::time::Duration::from_secs(5), wallet.sync_session_setup()).await;
+    let result = setup.expect("a chain tip lookup that never answers must not hold the setup");
+    assert!(result.is_err(), "the lookup must report its deadline");
+    drop(stalled);
+}
+
+fn empty_range_block(height: BlockHeight, hash: u8, prev_hash: u8) -> CompactBlock {
+    CompactBlock {
+        height: height.into(),
+        hash: vec![hash; 32],
+        prev_hash: vec![prev_hash; 32],
+        chain_metadata: Some(ChainMetadata::default()),
+        ..Default::default()
+    }
+}
+
+fn empty_range_anchor(height: BlockHeight, hash: u8) -> service::TreeState {
+    service::TreeState {
+        height: height.into(),
+        hash: hex::encode([hash; 32]),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn range_sync_commits_only_complete_ranges_and_skips_covered_blocks() {
+    let (mut wallet, _, _) = fixture();
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let middle = empty_range_block(BIRTHDAY + 1, 2, 1);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY, 1)]);
+    rpc.reply("/GetBlockRange", vec![middle.clone()]);
+    wallet.rescan_range(BIRTHDAY + 1, BIRTHDAY + 2).await.unwrap();
+    let before = wallet.db_to_bytes().await.unwrap();
+
+    let first = empty_range_block(BIRTHDAY, 1, 0);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", vec![first.clone(), middle.clone()]);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY + 1, 2)]);
+    rpc.reply("/GetBlockRange", Vec::<CompactBlock>::new());
+
+    wallet
+        .rescan_range(BIRTHDAY, BIRTHDAY + 3)
+        .await
+        .expect_err("a short download must fail the range sync");
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
+
+    // Full downloads can still fail during scanning. The first gap must stay uncommitted.
+    let mut inconsistent = empty_range_block(BIRTHDAY + 2, 3, 2);
+    inconsistent.chain_metadata.as_mut().unwrap().sapling_commitment_tree_size = 1;
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", vec![first.clone(), middle.clone()]);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY + 1, 2)]);
+    rpc.reply("/GetBlockRange", vec![inconsistent]);
+    let error = wallet.rescan_range(BIRTHDAY, BIRTHDAY + 3).await.expect_err("scan must fail");
+    assert!(error.to_string().contains("Sapling note commitment tree size"), "{error}");
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
+
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", vec![first, middle]);
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY + 1, 2)]);
+    rpc.reply("/GetBlockRange", vec![empty_range_block(BIRTHDAY + 2, 3, 2)]);
+    wallet.rescan_range(BIRTHDAY, BIRTHDAY + 3).await.unwrap();
+    let after = wallet.db_to_bytes().await.unwrap();
+    {
+        let db = wallet.db.read().await;
+        assert_eq!(db.block_fully_scanned().unwrap().unwrap().block_height(), BIRTHDAY + 2);
+        assert!(db.block_metadata(BIRTHDAY + 3).unwrap().is_none());
+    }
+
+    // The mock rejects any further range RPC.
+    wallet.rescan_range(BIRTHDAY, BIRTHDAY + 3).await.unwrap();
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), after);
+}
+
+/// A wallet that cannot say what the range means refuses the call instead of putting itself in a
+/// state its readers do not expect.
+#[tokio::test]
+async fn rescan_range_needs_an_account_and_a_chain_tip() {
+    // No account at all: there is no birthday to clamp to.
+    let empty = MemoryWalletDb::<Network>::new(Network::MainNetwork, 100);
+    let no_birthday = Wallet {
+        db: Arc::new(tokio::sync::RwLock::new(empty)),
+        client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
+        zero_indexer_clients: vec![],
+        zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        network: Network::MainNetwork,
+        confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
+        compact_block_cdn: None,
+        target_note_count: 4,
+        min_split_output_value: 10_000_000,
+        enhancement_failures: Default::default(),
+        request_cycles: Default::default(),
+    };
+    assert!(
+        no_birthday.rescan_range(BIRTHDAY, BIRTHDAY + 10).await.is_err(),
+        "a wallet without an account cannot re-scan"
+    );
+
+    // An account, but nothing scanned yet: there is no chain to read against.
+    let network = Network::MainNetwork;
+    let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    let mut unsynced = MemoryWalletDb::<Network>::new(network, 100);
+    unsynced
+        .import_account_ufvk(
+            "rescan",
+            &ufvk,
+            &AccountBirthday::from_parts(ChainState::empty(BIRTHDAY - 1, BlockHash([0; 32])), None),
+            AccountPurpose::ViewOnly,
+            None,
+        )
+        .unwrap();
+    let no_tip = Wallet {
+        db: Arc::new(tokio::sync::RwLock::new(unsynced)),
+        client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
+        zero_indexer_clients: vec![],
+        zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        network,
+        confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
+        compact_block_cdn: None,
+        target_note_count: 4,
+        min_split_output_value: 10_000_000,
+        enhancement_failures: Default::default(),
+        request_cycles: Default::default(),
+    };
+    // Importing an account records a scan range, so the tip is its birthday; the window then
+    // clamps to nothing and the call is a no-op rather than an error.
+    assert!(
+        no_tip.rescan_range(BIRTHDAY, BIRTHDAY + 10).await.is_ok(),
+        "a window that the wallet has not reached yet is simply empty"
+    );
+    assert!(
+        no_tip
+            .db
+            .try_read()
+            .unwrap()
+            .suggest_scan_ranges()
+            .unwrap()
+            .iter()
+            .all(|range| range.priority() != zcash_client_backend::data_api::scanning::ScanPriority::Historic),
+        "and it must not leave a historic entry behind"
+    );
+}
+
+/// The requested window is clamped to what the wallet can scan, and a window that survives that
+/// clamping as nothing queues nothing.
+#[tokio::test]
+async fn rescan_range_is_clamped_to_the_wallet() {
+    let (wallet, _, _) = fixture();
+    let ranges = |wallet: &Wallet<MemoryWalletDb<Network>, HistoryRpc>| {
+        let db = wallet.db.try_read().unwrap();
+        db.suggest_scan_ranges()
+            .unwrap()
+            .into_iter()
+            .map(|range| (range.block_range().start, range.block_range().end, range.priority()))
+            .collect::<Vec<_>>()
+    };
+    let before = ranges(&wallet);
+
+    // Above the chain tip, and below the wallet birthday.
+    wallet.rescan_range(TIP + 5, TIP + 10).await.unwrap();
+    wallet.rescan_range(BlockHeight::from_u32(0), BIRTHDAY).await.unwrap();
+
+    assert_eq!(ranges(&wallet), before, "a window that is empty after clamping queues nothing");
+}
+
+/// A history stream that stops answering part-way through must not mark the range as checked:
+/// the cursor may only advance over blocks that were actually read.
+#[tokio::test]
+async fn a_timed_out_history_stream_does_not_advance_the_address_cursor() {
+    let (mut wallet, tx, raw) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+    wallet.set_zero_indexer_options(vec![], std::time::Duration::from_millis(50));
+
+    let rpc = HistoryRpc::default();
+    // The enhancement request for the fixture transaction is answered, leaving the address
+    // history as the only work.
+    let enhancement = rpc.pending("/GetTransaction");
+    // The history stream yields one transaction and then never answers again.
+    let history = rpc.pending("/GetTaddressTxids");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    enhancement.send(Ok(raw.clone())).await.unwrap();
+    drop(enhancement);
+    history.send(Ok(raw)).await.unwrap();
+
+    let synced = tokio::time::timeout(std::time::Duration::from_secs(5), wallet.process_pending_transaction_requests()).await;
+    let result = synced.expect("a stalled history stream must not hold the sync");
+    result.expect("a stalled history stream is deferred, not a sync failure");
+
+    assert_eq!(
+        first_history_start(&*wallet.db.read().await),
+        Some(BIRTHDAY),
+        "the unread remainder of the range must stay un-checked"
+    );
+    drop(history);
+}
+
+/// While the transparent history is unfinished the wallet may still believe a spent output is
+/// spendable, so it must not fund a transaction from transparent inputs.
+#[tokio::test]
+async fn an_unfinished_history_refuses_transparent_inputs() {
+    let (mut wallet, tx, raw) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+    wallet.set_zero_indexer_options(vec![], std::time::Duration::from_millis(50));
+
+    // The history query stalls after one transaction, leaving the range unread.
+    let rpc = HistoryRpc::default();
+    let enhancement = rpc.pending("/GetTransaction");
+    let history = rpc.pending("/GetTaddressTxids");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    enhancement.send(Ok(raw.clone())).await.unwrap();
+    drop(enhancement);
+    history.send(Ok(raw)).await.unwrap();
+    wallet
+        .process_pending_transaction_requests()
+        .await
+        .expect("a stalled history must not fail the sync");
+
+    let diagnostics = wallet.sync_diagnostics().await.unwrap();
+    assert!(diagnostics.transparent_history_incomplete, "a deferred range leaves the history unfinished");
+
+    let pending_address = {
+        let db = wallet.db.read().await;
+        db.transaction_data_requests()
+            .unwrap()
+            .into_iter()
+            .find_map(|request| match request {
+                TransactionDataRequest::TransactionsInvolvingAddress(request) => Some(request.address()),
+                _ => None,
+            })
+            .expect("the fixture has unread address history")
+    };
+    // A build that would spend transparent inputs is refused rather than producing a transaction
+    // the network would reject.
+    {
+        let db = wallet.db.read().await;
+        assert!(matches!(
+            wallet.ensure_transparent_addresses_checked(&*db, &[pending_address]),
+            Err(crate::Error::TransparentHistoryIncomplete)
+        ));
+        // Only the addresses the transaction draws on matter: unread history elsewhere does not
+        // block it, and a build with no transparent inputs is never blocked.
+        assert!(
+            wallet
+                .ensure_transparent_addresses_checked(&*db, &[transparent::address::TransparentAddress::PublicKeyHash([9; 20])])
+                .is_ok()
+        );
+        assert!(wallet.ensure_transparent_addresses_checked(&*db, &[]).is_ok());
+    }
+    // The answer comes from the database, so it is the same for every handle on this wallet.
+    let other_handle = wallet.clone();
+    {
+        let db = other_handle.db.read().await;
+        assert!(matches!(
+            other_handle.ensure_transparent_addresses_checked(&*db, &[pending_address]),
+            Err(crate::Error::TransparentHistoryIncomplete)
+        ));
+    }
+    // ... and it follows a snapshot, which still carries the unread history.
+    let snapshot = wallet.db_to_bytes().await.unwrap();
+    let restored_db = MemoryWalletDb::<Network>::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
+    let restored = Wallet {
+        db: Arc::new(tokio::sync::RwLock::new(restored_db)),
+        client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
+        zero_indexer_clients: vec![],
+        zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        network: wallet.network,
+        confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
+        compact_block_cdn: None,
+        target_note_count: 4,
+        min_split_output_value: 10_000_000,
+        enhancement_failures: Default::default(),
+        request_cycles: Default::default(),
+    };
+    assert!(
+        restored.sync_diagnostics().await.unwrap().transparent_history_incomplete,
+        "a restored wallet must still know its history is unfinished"
+    );
+    drop(history);
+
+    // Once a pass reads the history to its end, the state clears and transparent inputs are
+    // allowed again.
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    wallet.process_pending_transaction_requests().await.unwrap();
+    assert!(!wallet.sync_diagnostics().await.unwrap().transparent_history_incomplete);
+    {
+        let db = wallet.db.read().await;
+        assert!(
+            wallet.ensure_transparent_addresses_checked(&*db, &[pending_address]).is_ok(),
+            "a completed history allows its addresses again"
+        );
+    }
+}
+
+/// Asking for one transaction by hand reports that it could not be found, rather than reporting
+/// success after settling the request without any data.
+#[tokio::test]
+async fn manual_enhancement_reports_a_missing_transaction() {
+    let (mut wallet, tx, _) = fixture();
+    // A recorded but unmined transaction: an answer of "not found" settles its request.
+    queue_enhancement_for_fixture(&mut wallet, &tx, None).await;
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender.send(Err(tonic::Status::not_found("synthetic missing transaction"))).await.unwrap();
+    drop(sender);
+
+    assert!(matches!(
+        wallet.enhance_transaction(tx.txid()).await,
+        Err(crate::Error::TransactionNotFound(id)) if id == tx.txid()
+    ));
+
+    // The same answer for a transaction the wallet has never recorded must reach the caller as a
+    // named error too, not as a local bookkeeping failure.
+    use zcash_primitives::transaction::TxId;
+    let unrecorded = TxId::from_bytes([9; 32]);
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender.send(Err(tonic::Status::not_found("synthetic missing transaction"))).await.unwrap();
+    drop(sender);
+    assert!(matches!(
+        wallet.enhance_transaction(unrecorded).await,
+        Err(crate::Error::TransactionNotFound(id)) if id == unrecorded
+    ));
+}
+
+/// A chain data source that never answers must not hold the request queue: the lookup is bounded,
+/// so the sync returns and the request is reported and retried later instead of blocking every
+/// send and shield behind it.
+#[tokio::test]
+async fn unresponsive_transaction_lookup_defers_instead_of_stalling_the_sync() {
+    let (mut wallet, tx, _) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+    // The lookup deadline is the configured per-endpoint timeout; keep it short for the test.
+    wallet.set_zero_indexer_options(vec![], std::time::Duration::from_millis(50));
+
+    let rpc = HistoryRpc::default();
+    // A sender that is never written to: the server accepts the call and never answers.
+    let stalled = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+
+    let synced = tokio::time::timeout(std::time::Duration::from_secs(5), wallet.process_pending_transaction_requests()).await;
+    let result = synced.expect("a lookup that never answers must not hold the sync");
+    result.expect("an unresponsive lookup is deferred, not a sync failure");
+
+    let deferred = wallet
+        .sync_diagnostics()
+        .await
+        .unwrap()
+        .deferred_enhancements
+        .into_iter()
+        .find(|deferred| deferred.txid == tx.txid().as_hex())
+        .expect("the transaction whose lookup stalled must be reported");
+    assert_eq!(deferred.kind, Some(super::EnhancementFailureKind::Fetch));
+    assert_eq!(deferred.attempts, 1);
+    drop(stalled);
+}
+
+/// A request that keeps failing is retried less and less often, so it cannot cost an attempt on
+/// every sync - in particular on the sync that precedes building a transaction. It is never
+/// dropped, and the schedule is driven by the attempt count the diagnostics report.
+#[tokio::test]
+async fn persistently_failing_request_backs_off_without_being_dropped() {
+    let (mut wallet, tx, _) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+
+    // Attempts are made on cycles 1 and 2, then spaced out: the window doubles with each further
+    // failure, so the request is attempted on cycles 2, 4 and 8 and skipped in between. A skipped
+    // cycle has no reply queued, so an unexpected fetch fails the test rather than hanging.
+    let expected_attempts = [1u32, 2, 2, 3, 3, 3, 3, 4];
+    for (index, expected) in expected_attempts.iter().enumerate() {
+        let cycle = index + 1;
+        let attempts_before = wallet
+            .sync_diagnostics()
+            .await
+            .unwrap()
+            .deferred_enhancements
+            .first()
+            .map_or(0, |deferred| deferred.attempts);
+        if *expected > attempts_before {
+            let rpc = HistoryRpc::default();
+            let sender = rpc.pending("/GetTransaction");
+            wallet.client = super::CompactTxStreamerClient::new(rpc);
+            sender
+                .send(Ok(service::RawTransaction {
+                    data: vec![0x05, 0xff, 0x00],
+                    height: u64::from(TIP),
+                }))
+                .await
+                .unwrap();
+            drop(sender);
+        }
+        wallet
+            .process_pending_transaction_requests()
+            .await
+            .unwrap_or_else(|error| panic!("cycle {cycle} must not fail the sync: {error:?}"));
+
+        let attempts = wallet
+            .sync_diagnostics()
+            .await
+            .unwrap()
+            .deferred_enhancements
+            .first()
+            .map_or(0, |deferred| deferred.attempts);
+        assert_eq!(attempts, *expected, "cycle {cycle}");
+    }
+
+    // Spacing never becomes dropping: the request is still queued and still reported.
+    let db = wallet.db.read().await;
+    assert!(
+        db.transaction_data_requests()
+            .unwrap()
+            .iter()
+            .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == tx.txid())),
+        "a backed-off request must stay queued"
+    );
+}
+
+/// A transaction the wallet has seen mined must keep that observation when the chain data source
+/// does not recognize it: the server's view can lag the block the wallet scanned, and dropping the
+/// height would make the transaction and its notes look unmined.
+#[tokio::test]
+async fn mined_transaction_survives_a_missing_transaction_answer() {
+    let (mut wallet, tx, _) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender.send(Err(tonic::Status::not_found("synthetic missing transaction"))).await.unwrap();
+    drop(sender);
+    wallet
+        .process_pending_transaction_requests()
+        .await
+        .expect("a transaction the server cannot provide must not fail the sync");
+
+    {
+        let db = wallet.db.read().await;
+        assert!(
+            db.transaction_data_requests()
+                .unwrap()
+                .iter()
+                .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == tx.txid())),
+            "the request must survive an answer that contradicts the wallet's own observation"
+        );
+    }
+    let diagnostics = wallet.sync_diagnostics().await.unwrap();
+    let deferred = diagnostics
+        .deferred_enhancements
+        .iter()
+        .find(|deferred| deferred.txid == tx.txid().as_hex())
+        .expect("the retried transaction must be reported");
+    assert_eq!(deferred.kind, Some(super::EnhancementFailureKind::Fetch));
+    assert_eq!(deferred.attempts, 1);
+}
+
+/// A transaction nothing in the wallet vouches for is different: the answer is the answer, and the
+/// request ends instead of being retried on every later sync.
+#[tokio::test]
+async fn unknown_transaction_the_server_cannot_provide_ends_its_request() {
+    let (mut wallet, tx, _) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, None).await;
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender.send(Err(tonic::Status::not_found("synthetic missing transaction"))).await.unwrap();
+    drop(sender);
+    wallet
+        .process_pending_transaction_requests()
+        .await
+        .expect("a transaction the server cannot provide must not fail the sync");
+
+    let db = wallet.db.read().await;
+    assert!(
+        !db.transaction_data_requests()
+            .unwrap()
+            .iter()
+            .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == tx.txid())),
+        "the request must not survive an answer that it cannot be provided"
+    );
+    drop(db);
+    assert!(
+        wallet.sync_diagnostics().await.unwrap().deferred_enhancements.is_empty(),
+        "a resolved request must not stay in the report"
+    );
+}
+
+/// The failure details are held in memory, but the request itself is persisted: a snapshot
+/// restore must still retry it, only losing the "why" until the next attempt.
+#[tokio::test]
+async fn snapshot_restore_keeps_pending_requests_retryable() {
+    let (mut wallet, tx, raw) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender
+        .send(Ok(service::RawTransaction {
+            data: vec![0x05, 0xff, 0x00],
+            height: u64::from(TIP),
+        }))
+        .await
+        .unwrap();
+    drop(sender);
+    wallet.process_pending_transaction_requests().await.unwrap();
+    assert_eq!(wallet.sync_diagnostics().await.unwrap().deferred_enhancements.len(), 1);
+
+    // A snapshot carries the request but not the failure details, which belong to an instance.
+    let snapshot = wallet.db_to_bytes().await.unwrap();
+    let restored_db = MemoryWalletDb::<Network>::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
+    wallet = Wallet {
+        db: Arc::new(tokio::sync::RwLock::new(restored_db)),
+        client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
+        lightwalletd_fallback: None,
+        lightwalletd_timeouts: None,
+        zero_indexer_clients: vec![],
+        zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        network: wallet.network,
+        confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
+        compact_block_cdn: None,
+        target_note_count: 4,
+        min_split_output_value: 10_000_000,
+        enhancement_failures: Default::default(),
+        request_cycles: Default::default(),
+    };
+    let restored = wallet.sync_diagnostics().await.unwrap();
+    let deferred = restored
+        .deferred_enhancements
+        .iter()
+        .find(|deferred| deferred.txid == tx.txid().as_hex())
+        .expect("a restored wallet must still report the pending request");
+    assert_eq!(deferred.kind, None, "the failure reason is not persisted");
+    assert_eq!(deferred.attempts, 0);
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender.send(Ok(raw)).await.unwrap();
+    drop(sender);
+    wallet
+        .process_pending_transaction_requests()
+        .await
+        .expect("a restored wallet must retry the request");
+    assert!(wallet.sync_diagnostics().await.unwrap().deferred_enhancements.is_empty());
+}
+
+/// A caller can retry one transaction by hand and gets the failure back, rather than having to
+/// wait for the next sync.
+#[tokio::test]
+async fn manual_enhancement_reports_its_outcome() {
+    let (mut wallet, tx, raw) = fixture();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender
+        .send(Ok(service::RawTransaction {
+            data: vec![0x05, 0xff, 0x00],
+            height: u64::from(TIP),
+        }))
+        .await
+        .unwrap();
+    drop(sender);
+    assert!(
+        wallet.enhance_transaction(tx.txid()).await.is_err(),
+        "a manual attempt must report the failure to its caller"
+    );
+    assert_eq!(wallet.sync_diagnostics().await.unwrap().deferred_enhancements.len(), 1);
+
+    let rpc = HistoryRpc::default();
+    let sender = rpc.pending("/GetTransaction");
+    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    sender.send(Ok(raw)).await.unwrap();
+    drop(sender);
+    wallet
+        .enhance_transaction(tx.txid())
+        .await
+        .expect("a manual attempt must succeed once the data is usable");
+    assert!(wallet.sync_diagnostics().await.unwrap().deferred_enhancements.is_empty());
+}
+
+/// Queues an enhancement request for the fixture transaction, as scanning a transaction with a
+/// shielded output for the wallet does.
+async fn queue_enhancement_for_fixture(wallet: &mut Wallet<MemoryWalletDb<Network>, HistoryRpc>, tx: &Transaction, mined_height: Option<BlockHeight>) {
+    let mut db = wallet.db.write().await;
+    let account_id = db.get_account_ids().unwrap()[0];
+    let output = zcash_client_backend::wallet::WalletTransparentOutput::from_parts(
+        OutPoint::new(tx.txid().into(), 0),
+        tx.transparent_bundle().unwrap().vout[0].clone(),
+        mined_height,
+        Some(account_id),
+        Some(transparent::keys::TransparentKeyScope::INTERNAL),
+        None,
+    )
+    .unwrap();
+    db.put_received_transparent_utxo(&output).unwrap();
+    assert!(
+        db.transaction_data_requests()
+            .unwrap()
+            .iter()
+            .any(|request| matches!(request, TransactionDataRequest::Enhancement(id) if *id == tx.txid())),
+        "the fixture must queue an enhancement request"
+    );
 }
