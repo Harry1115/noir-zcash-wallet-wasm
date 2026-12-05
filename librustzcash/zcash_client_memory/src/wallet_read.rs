@@ -217,9 +217,11 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             None => return Ok(None),
         };
         let target_height = TargetHeight::from(chain_tip_height + 1);
-        let birthday_height = self
-            .get_wallet_birthday()?
-            .expect("If a scan range exists, we know the wallet birthday.");
+        // `update_chain_tip` records a scan range even when no account exists yet, so a scan
+        // range does not imply a wallet birthday.
+        let Some(birthday_height) = self.get_wallet_birthday()? else {
+            return Ok(None);
+        };
 
         let fully_scanned_height = self
             .block_fully_scanned()?

@@ -1865,6 +1865,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wallet_summary_is_none_when_the_chain_tip_is_known_but_no_account_exists() {
+        use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
+
+        let mut wallet = MemoryWalletDb::new(consensus::Network::TestNetwork, 100);
+        wallet.update_chain_tip(3_000_000.into()).unwrap();
+        assert!(!wallet.scan_queue.0.is_empty());
+        assert_eq!(wallet.get_wallet_birthday().unwrap(), None);
+
+        assert!(wallet.get_wallet_summary(ConfirmationsPolicy::default()).unwrap().is_none());
+    }
+
+    #[test]
     fn queue_rescan_reopens_scanned_range_without_touching_neighbors() {
         let mut wallet = MemoryWalletDb::new(consensus::Network::TestNetwork, 100);
         wallet.scan_queue.0 = vec![(10.into(), 30.into(), ScanPriority::Scanned)];
