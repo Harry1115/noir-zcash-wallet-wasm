@@ -35,6 +35,7 @@ use tonic::{
     client::GrpcService,
     codegen::{Body, Bytes, StdError},
 };
+use tonic_web_wasm_client::LightwalletdRpc;
 use transparent::address::TransparentAddress;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::error::Error as WalletError;
@@ -231,6 +232,14 @@ fn is_retryable_transport_error(status: &tonic::Status) -> bool {
 
 fn lightwalletd_can_retry(status: &tonic::Status) -> bool {
     is_retryable_transport_error(status) || status.code() == tonic::Code::DeadlineExceeded
+}
+
+async fn log_lightwalletd_failure<R>(attempt: impl Future<Output = Result<R, Error>>) -> Result<R, Error> {
+    let (result, rpc) = LightwalletdRpc::track(attempt).await;
+    if let (Err(Error::Grpc(status)), Some(rpc)) = (&result, rpc) {
+        rpc.log_failure(status);
+    }
+    result
 }
 
 fn lightwalletd_status(error: Error) -> tonic::Status {
@@ -600,7 +609,7 @@ mod sync_download {
     use wasm_bindgen::{JsCast, closure::Closure};
     use web_sys::AbortSignal;
 
-    type DownloadResult = Result<Rc<SyncBatchDownload>, Rc<Error>>;
+    type DownloadResult = Result<Rc<SyncBatchDownload>, (Rc<Error>, Option<LightwalletdRpc>)>;
     type DownloadFuture = Shared<LocalBoxFuture<'static, DownloadResult>>;
 
     pub(crate) struct SyncDownloadCache<Revision>(RefCell<Option<(Revision, Range<BlockHeight>, usize, DownloadFuture)>>);
@@ -660,7 +669,12 @@ mod sync_download {
                         future.clone()
                     }
                     _ => {
-                        let future = async move { download.await.map(Rc::new).map_err(Rc::new) }.boxed_local().shared();
+                        let future = async move {
+                            let (result, rpc) = LightwalletdRpc::track(download).await;
+                            result.map(Rc::new).map_err(|error| (Rc::new(error), rpc))
+                        }
+                        .boxed_local()
+                        .shared();
                         *pending = Some((revision, range, endpoint, future.clone()));
                         future
                     }
@@ -676,10 +690,15 @@ mod sync_download {
             self.cache.0.borrow_mut().take();
             match result {
                 Ok(Ok(download)) => Ok(Some(Rc::unwrap_or_clone(download))),
-                Ok(Err(error)) => Err(Rc::try_unwrap(error).unwrap_or_else(|error| match error.as_ref() {
-                    Error::Grpc(status) => Error::Grpc(status.clone()),
-                    other => Error::Generic(other.to_string()),
-                })),
+                Ok(Err((error, rpc))) => {
+                    if let Some(rpc) = rpc {
+                        rpc.restore();
+                    }
+                    Err(Rc::try_unwrap(error).unwrap_or_else(|error| match error.as_ref() {
+                        Error::Grpc(status) => Error::Grpc(status.clone()),
+                        other => Error::Generic(other.to_string()),
+                    }))
+                }
                 Err(_) => Ok(None),
             }
         }
@@ -1018,7 +1037,7 @@ where
                 fallback.clients[index - 1].clone()
             }
         };
-        let mut last_error = match request(client_at(preferred), preferred, false).await {
+        let mut last_error = match log_lightwalletd_failure(request(client_at(preferred), preferred, false)).await {
             Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => status,
             result => return result,
         };
@@ -1031,30 +1050,27 @@ where
                     Network::TestNetwork => "test",
                 };
                 let info = await_sync_stage(
-                    async {
+                    log_lightwalletd_failure(async {
                         let response = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_lightd_info(service::Empty {}))
                             .await
                             .map_err(|_| chain_data_call_timed_out("Lightwalletd network information"))??;
-                        Ok(response.into_inner())
-                    },
+                        let actual = &response.get_ref().chain_name;
+                        if actual != expected {
+                            return Err(tonic::Status::failed_precondition(format!("Expected Lightwalletd network {expected}, received {actual}")).into());
+                        }
+                        Ok(())
+                    }),
                     #[cfg(target_arch = "wasm32")]
                     signal,
                 )
                 .await;
                 match info {
-                    Ok(Some(info)) if info.chain_name == expected => {}
-                    Ok(Some(_)) => {
-                        tracing::warn!("Skipping Lightwalletd endpoint {} on a different network", index + 1);
-                        continue;
-                    }
+                    Ok(Some(())) => {}
                     Ok(None) => return Err(tonic::Status::cancelled("Synchronization interrupted").into()),
-                    Err(error) => {
-                        tracing::warn!("Could not verify Lightwalletd endpoint {}: {error}", index + 1);
-                        continue;
-                    }
+                    Err(_) => continue,
                 }
             }
-            match request(client, index, true).await {
+            match log_lightwalletd_failure(request(client, index, true)).await {
                 Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => last_error = status,
                 result => {
                     if result.is_ok() {
@@ -2629,7 +2645,16 @@ where
         let mut uncertain = None;
         let result = self
             .with_lightwalletd(async |mut client, _, _| match client.send_transaction(raw.clone()).await {
-                Ok(response) => Ok(response.into_inner()),
+                Ok(response) => {
+                    let response = response.into_inner();
+                    if response.error_code != 0 {
+                        LightwalletdRpc::log_current_failure(&tonic::Status::failed_precondition(format!(
+                            "Transaction rejected (code {}): {}",
+                            response.error_code, response.error_message
+                        )));
+                    }
+                    Ok(response)
+                }
                 Err(status) => {
                     uncertain = Some(status.clone());
                     Err(status.into())
