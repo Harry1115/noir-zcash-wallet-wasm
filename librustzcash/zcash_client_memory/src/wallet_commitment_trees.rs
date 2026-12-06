@@ -13,7 +13,10 @@ use zcash_client_backend::data_api::{
 };
 use zcash_client_backend::serialization::shardtree::{read_shard, write_shard};
 use zcash_primitives::merkle_tree::HashSer;
-use zcash_protocol::consensus::{self, BlockHeight};
+use zcash_protocol::{
+    ShieldedPool,
+    consensus::{self, BlockHeight},
+};
 
 use crate::MemoryWalletDb;
 
@@ -167,9 +170,61 @@ where
     Ok(())
 }
 
+fn subtree_root_start_index<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
+    end_heights: &BTreeMap<Address, BlockHeight>,
+    tip_height: BlockHeight,
+) -> Result<u32, ShardTreeError<Infallible>>
+where
+    H: Hashable + Clone + Eq,
+{
+    let mut next_index = 0u32;
+    for (address, height) in end_heights {
+        let expected = Address::from_parts(SHARD_HEIGHT.into(), u64::from(next_index));
+        if *address != expected || *height > tip_height {
+            break;
+        }
+        // A saved completion height may outlive the shard in older wallet snapshots.
+        let shard = tree.store().get_shard(*address).map_err(ShardTreeError::Storage)?;
+        if !shard.is_some_and(|shard| shard.root_hash(address.position_range_end()).is_ok()) {
+            break;
+        }
+        next_index += 1;
+    }
+    Ok(next_index.saturating_sub(1))
+}
+
 impl<P: consensus::Parameters> WalletCommitmentTrees for MemoryWalletDb<P> {
     type Error = Infallible;
     type SaplingShardStore<'a> = MemoryShardStore<sapling::Node, BlockHeight>;
+
+    fn subtree_root_start_index(
+        &self,
+        pool: ShieldedPool,
+        tip_height: BlockHeight,
+    ) -> Result<u32, ShardTreeError<Self::Error>> {
+        match pool {
+            ShieldedPool::Sapling => subtree_root_start_index(
+                &self.sapling_tree,
+                &self.sapling_tree_shard_end_heights,
+                tip_height,
+            ),
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Orchard => subtree_root_start_index(
+                &self.orchard_tree,
+                &self.orchard_tree_shard_end_heights,
+                tip_height,
+            ),
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Ironwood => subtree_root_start_index(
+                &self.ironwood_tree,
+                &self.ironwood_tree_shard_end_heights,
+                tip_height,
+            ),
+            #[cfg(not(feature = "orchard"))]
+            ShieldedPool::Orchard | ShieldedPool::Ironwood => Ok(0),
+        }
+    }
 
     fn get_sapling_subtree_root(
         &mut self,

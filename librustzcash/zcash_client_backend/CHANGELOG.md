@@ -15,6 +15,9 @@ workspace.
 - Retain transparent send-max transfers and transparent transaction-status regressions.
 - Adapt the in-memory wallet to output locks with owner-scoped persistence and selection.
 
+### Added
+- `zcash_client_backend::data_api::WalletCommitmentTrees::subtree_root_start_index`
+
 ## [0.25.0] - 2026-10-21
 
 ### Added

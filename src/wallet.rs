@@ -2371,7 +2371,13 @@ where
         use zcash_client_backend::proto::service;
         use zcash_primitives::merkle_tree::HashSer;
 
-        let mut request = service::GetSubtreeRootsArg::default();
+        let sapling_start = db
+            .subtree_root_start_index(ShieldedPool::Sapling, tip_height)
+            .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
+        let mut request = service::GetSubtreeRootsArg {
+            start_index: sapling_start,
+            ..Default::default()
+        };
         request.set_shielded_protocol(service::ShieldedProtocol::Sapling);
         let sapling_roots: Vec<CommitmentTreeRoot<sapling::Node>> =
             match tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_subtree_roots(request)).await {
@@ -2389,10 +2395,16 @@ where
             })
             .try_collect()
             .await?;
-        db.put_sapling_subtree_roots(0, &sapling_roots)
+        db.put_sapling_subtree_roots(u64::from(sapling_start), &sapling_roots)
             .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
-        let mut request = service::GetSubtreeRootsArg::default();
+        let orchard_start = db
+            .subtree_root_start_index(ShieldedPool::Orchard, tip_height)
+            .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
+        let mut request = service::GetSubtreeRootsArg {
+            start_index: orchard_start,
+            ..Default::default()
+        };
         request.set_shielded_protocol(service::ShieldedProtocol::Orchard);
         let orchard_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> =
             match tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_subtree_roots(request)).await {
@@ -2410,11 +2422,17 @@ where
             })
             .try_collect()
             .await?;
-        db.put_orchard_subtree_roots(0, &orchard_roots)
+        db.put_orchard_subtree_roots(u64::from(orchard_start), &orchard_roots)
             .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
         if self.network.is_nu_active(NetworkUpgrade::Nu6_3, tip_height) {
-            let mut request = service::GetSubtreeRootsArg::default();
+            let ironwood_start = db
+                .subtree_root_start_index(ShieldedPool::Ironwood, tip_height)
+                .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
+            let mut request = service::GetSubtreeRootsArg {
+                start_index: ironwood_start,
+                ..Default::default()
+            };
             request.set_shielded_protocol(service::ShieldedProtocol::Ironwood);
             let ironwood_roots: Vec<CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>> =
                 match tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_subtree_roots(request)).await {
@@ -2432,7 +2450,7 @@ where
                 })
                 .try_collect()
                 .await?;
-            db.put_ironwood_subtree_roots(0, &ironwood_roots)
+            db.put_ironwood_subtree_roots(u64::from(ironwood_start), &ironwood_roots)
                 .map_err(|e| Error::Generic(format!("DB error: {e}")))?;
         }
 

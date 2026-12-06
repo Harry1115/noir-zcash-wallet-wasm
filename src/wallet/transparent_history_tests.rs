@@ -2,7 +2,9 @@
 
 use std::{
     collections::VecDeque,
+    future::poll_fn,
     marker::PhantomData,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 
@@ -56,7 +58,7 @@ impl<M: Message + Send + 'static> Encoder for MessageEncoder<M> {
 type Replies = Arc<Mutex<VecDeque<(&'static str, Body)>>>;
 
 #[derive(Clone, Default)]
-struct HistoryRpc(Replies);
+struct HistoryRpc(Replies, Arc<Mutex<Vec<service::GetSubtreeRootsArg>>>);
 
 fn response_body<M: Message + Send + 'static>(stream: impl futures_util::Stream<Item = Result<M, tonic::Status>> + Send + 'static) -> Body {
     Body::new(EncodeBody::new_server(MessageEncoder(PhantomData), stream, None, Default::default(), None))
@@ -100,7 +102,22 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
             .pop_front()
             .unwrap_or_else(|| ("/GetTaddressTxids", response_body::<service::RawTransaction>(futures_util::stream::empty())));
         assert!(request.uri().path().ends_with(path), "unexpected RPC: {}", request.uri());
-        Box::pin(async move { Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap()) })
+        let subtree_requests = Arc::clone(&self.1);
+        Box::pin(async move {
+            if path == "/GetSubtreeRoots" {
+                let mut request_body = request.into_body();
+                let mut message = Vec::new();
+                while let Some(frame) = poll_fn(|cx| tonic::codegen::Body::poll_frame(Pin::new(&mut request_body), cx)).await {
+                    if let Ok(data) = frame.unwrap().into_data() {
+                        message.extend_from_slice(&data);
+                    }
+                }
+                // A single uncompressed unary request follows the five-byte gRPC header.
+                let args = service::GetSubtreeRootsArg::decode(&message[5..]).unwrap();
+                subtree_requests.lock().unwrap().push(args);
+            }
+            Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap())
+        })
     }
 }
 
@@ -191,6 +208,60 @@ fn rewind_and_restore_tip(db: &mut MemoryWalletDb<Network>) {
     // Detect ABA: height alone looks unchanged by the time the old reply arrives.
     db.update_chain_tip(TIP).unwrap();
     assert_eq!(db.chain_height().unwrap(), Some(TIP));
+}
+
+#[tokio::test]
+async fn sync_setup_requests_and_stores_subtree_roots_at_the_same_index() {
+    let (mut wallet, _, _) = fixture();
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let roots: Vec<_> = [1u8, 2, 3, 4]
+        .into_iter()
+        .map(|value| {
+            let mut root_hash = vec![0; 32];
+            root_hash[0] = value;
+            service::SubtreeRoot {
+                root_hash,
+                completing_block_height: u64::from(BIRTHDAY) + u64::from(value),
+                completing_block_hash: vec![],
+            }
+        })
+        .collect();
+
+    for range in [0..3, 2..4] {
+        rpc.reply(
+            "/GetLatestBlock",
+            vec![service::BlockId {
+                height: u64::from(TIP),
+                ..Default::default()
+            }],
+        );
+        rpc.reply("/GetSubtreeRoots", roots[range].to_vec());
+        rpc.reply::<service::SubtreeRoot>("/GetSubtreeRoots", vec![]);
+        rpc.reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream", vec![]);
+        wallet.sync_session_setup().await.unwrap();
+    }
+
+    let requests = rpc
+        .1
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| (request.shielded_protocol(), request.start_index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        [
+            (service::ShieldedProtocol::Sapling, 0),
+            (service::ShieldedProtocol::Orchard, 0),
+            (service::ShieldedProtocol::Sapling, 2),
+            (service::ShieldedProtocol::Orchard, 0),
+        ]
+    );
+    let mut db = wallet.db.write().await;
+    let expected = sapling::Node::from_bytes(roots[3].root_hash.as_slice().try_into().unwrap()).unwrap();
+    assert_eq!(db.get_sapling_subtree_root(3).unwrap(), Some(expected));
 }
 
 #[tokio::test]
