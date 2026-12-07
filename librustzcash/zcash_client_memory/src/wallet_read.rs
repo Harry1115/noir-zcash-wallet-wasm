@@ -399,13 +399,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
 
     fn get_block_hash(&self, block_height: BlockHeight) -> Result<Option<BlockHash>, Self::Error> {
         tracing::debug!("get_block_hash: {:?}", block_height);
-        Ok(self.blocks.iter().find_map(|b| {
-            if b.0 == &block_height {
-                Some(b.1.hash)
-            } else {
-                None
-            }
-        }))
+        Ok(self.blocks.get(&block_height).map(|block| block.hash))
     }
 
     fn block_metadata(&self, height: BlockHeight) -> Result<Option<BlockMetadata>, Self::Error> {

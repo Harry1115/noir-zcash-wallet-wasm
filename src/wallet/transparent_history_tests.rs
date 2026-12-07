@@ -780,38 +780,50 @@ async fn v2_history_scans_and_replays_without_lightwalletd() {
     let (mut wallet, _, _) = fixture();
     let initial = bytes(&*wallet.db.read().await);
     let start = u64::from(BIRTHDAY);
-    let end = start + 5;
-    let blocks: Vec<_> = (0..5).map(|i| empty_range_block(BIRTHDAY + u32::from(i), i + 1, i)).collect();
-    let chunk = CompactBlockChunk {
-        format_version: 1,
-        network: "main".into(),
-        profile: "shielded-default".into(),
-        genesis_hash: vec![0; 32],
-        start_height: start,
-        end_height_exclusive: end,
-        first_block_hash: vec![1; 32],
-        last_block_hash: vec![5; 32],
-        blocks,
-    }
-    .encode_to_vec();
+    let chunk_size = 2u8;
+    let end = start + 3 * u64::from(chunk_size);
     let mut objects = std::collections::BTreeMap::new();
     let object = |objects: &mut std::collections::BTreeMap<String, Vec<u8>>, path: &str, bytes: Vec<u8>| {
         let sha = hex::encode(Sha256::digest(&bytes));
         objects.insert(format!("main/shielded-default/{path}"), bytes);
         json!({"path":path, "sha256":sha})
     };
-    let size = chunk.len();
-    let block_ref = object(&mut objects, "chunks/chunk.pb", chunk);
-    let mut tree = empty_range_anchor(BIRTHDAY - 1, 0);
-    tree.network = "main".into();
-    let state = object(&mut objects, "tree-states/checkpoint.pb", tree.encode_to_vec());
+    let mut chunks = Vec::new();
+    for offset in [0, chunk_size, 2 * chunk_size] {
+        let chunk_start = start + u64::from(offset);
+        let chunk_end = chunk_start + u64::from(chunk_size);
+        let first_hash = vec![offset + 1; 32];
+        let last_hash = vec![offset + chunk_size; 32];
+        let chunk = CompactBlockChunk {
+            format_version: 1,
+            network: "main".into(),
+            profile: "shielded-default".into(),
+            genesis_hash: vec![0; 32],
+            start_height: chunk_start,
+            end_height_exclusive: chunk_end,
+            first_block_hash: first_hash.clone(),
+            last_block_hash: last_hash.clone(),
+            blocks: (offset..offset + chunk_size)
+                .map(|i| empty_range_block(BIRTHDAY + u32::from(i), i + 1, i))
+                .collect(),
+        }
+        .encode_to_vec();
+        let size = chunk.len();
+        let block_ref = object(&mut objects, &format!("chunks/{offset}.pb"), chunk);
+        let mut tree = empty_range_anchor(BIRTHDAY + u32::from(offset) - 1, offset);
+        tree.network = "main".into();
+        let state = object(&mut objects, &format!("tree-states/{offset}.pb"), tree.encode_to_vec());
+        chunks.push(json!({
+            "start_height":chunk_start, "end_height_exclusive":chunk_end,
+            "path":block_ref["path"], "sha256":block_ref["sha256"], "uncompressed_size":size,
+            "first_block_hash":hex::encode(first_hash), "last_block_hash":hex::encode(last_hash),
+            "tree_state":state
+        }));
+    }
     let index = serde_json::to_vec(&json!({
         "format_version":2, "network":"main", "profile":"shielded-default",
         "start_height":start, "end_height_exclusive":end,
-        "chunks":[{"start_height":start,"end_height_exclusive":end,
-            "path":block_ref["path"],"sha256":block_ref["sha256"],"uncompressed_size":size,
-            "first_block_hash":hex::encode([1;32]),"last_block_hash":hex::encode([5;32]),
-            "tree_state":state}]
+        "chunks":chunks
     }))
     .unwrap();
     let mut index_ref = object(&mut objects, "indexes/index.json", index);
@@ -819,32 +831,33 @@ async fn v2_history_scans_and_replays_without_lightwalletd() {
     index_ref["end_height_exclusive"] = json!(end);
     let manifest = serde_json::to_vec(&json!({
         "format_version":2,"network":"main","genesis_hash":hex::encode([0;32]),
-        "profile":"shielded-default","pool_types":[],"chunk_size":5,"first_height":start,
+        "profile":"shielded-default","pool_types":[],"chunk_size":chunk_size,"first_height":start,
         "published_through":end-1,"indexes":[index_ref],
         "subtree_roots":[null,null,null]
     }))
     .unwrap();
     objects.insert("main/shielded-default/manifest.json".into(), manifest);
     let mut broken: std::collections::BTreeMap<_, _> = objects.iter().map(|(path, bytes)| (format!("corrupt/{path}"), bytes.clone())).collect();
-    broken.get_mut("corrupt/main/shielded-default/chunks/chunk.pb").unwrap()[0] ^= 1;
+    broken.get_mut("corrupt/main/shielded-default/chunks/2.pb").unwrap()[0] ^= 1;
     objects.append(&mut broken);
     HISTORY_FIXTURE.set(objects).unwrap();
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2".into(), None, None, None).unwrap());
 
     let rpc = HistoryRpc::default();
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
-    let first = wallet.prepare_sync_batch(Some(2), false).await.unwrap().expect("first historical batch");
+    let first = wallet.prepare_sync_batch(Some(3), false).await.unwrap().expect("first historical batch");
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 2).unwrap(), Some(BlockHash([3; 32])));
     let second = wallet.prepare_sync_batch(Some(2), false).await.unwrap().expect("second historical batch");
-    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 3).unwrap(), Some(BlockHash([4; 32])));
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 4).unwrap(), Some(BlockHash([5; 32])));
 
     let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
     *wallet.db.write().await = restored;
     wallet.replay_journal_entries(vec![first, second]).await.unwrap();
-    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 3).unwrap(), Some(BlockHash([4; 32])));
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 4).unwrap(), Some(BlockHash([5; 32])));
     let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
     *wallet.db.write().await = restored;
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2/corrupt".into(), None, None, None).unwrap());
-    assert!(wallet.prepare_historical_batch(2, false, None).await.unwrap().is_none());
+    assert!(wallet.prepare_historical_batch(3, false, None).await.unwrap().is_none());
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
     assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
