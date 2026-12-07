@@ -59,6 +59,7 @@ zip32 = { version = "0.3" }
 
 sapling = { package = "sapling-crypto", version = "0.9", default-features = false }
 orchard = { version = "0.16", default-features = false, features = ["circuit"] }
+incrementalmerkletree = { version = "0.9", default-features = false, features = ["legacy-api"] }
 
 getrandom = { version = "0.2", features = ["js"] }
 

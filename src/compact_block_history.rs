@@ -1,4 +1,9 @@
 use super::*;
+use incrementalmerkletree::{
+    Address, Hashable, Level, Position, Source,
+    frontier::{CommitmentTree, Frontier},
+};
+use rayon::prelude::*;
 use web_time::Instant;
 use zcash_client_backend::data_api::{WalletCommitmentTrees, chain::CommitmentTreeRoot};
 use zcash_primitives::merkle_tree::{HashSer, write_commitment_tree};
@@ -10,6 +15,7 @@ const MAX_ROOT_DIRECTORY_BYTES: usize = 64 * 1024;
 const ROOTS_PER_PAGE: usize = 1024;
 const MAX_SUBTREE_ROOTS: usize = 65_536;
 const POOLS: [ShieldedPool; 3] = [ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood];
+const PARALLEL_SUBTREE_LEAVES: usize = 1024;
 
 fn invalid(message: impl Into<String>) -> CdnError {
     CdnError::Invalid(message.into())
@@ -261,30 +267,39 @@ fn advance_tree(mut tree: service::TreeState, blocks: &[CompactBlock]) -> Result
     let Some(last) = blocks.last() else {
         return Ok(tree);
     };
-    let mut sapling = tree.sapling_tree().map_err(|error| invalid(error.to_string()))?;
-    let mut orchard = tree.orchard_tree().map_err(|error| invalid(error.to_string()))?;
-    let mut ironwood = tree.ironwood_tree().map_err(|error| invalid(error.to_string()))?;
+    let sapling = tree.sapling_tree().map_err(|error| invalid(error.to_string()))?;
+    let orchard = tree.orchard_tree().map_err(|error| invalid(error.to_string()))?;
+    let ironwood = tree.ironwood_tree().map_err(|error| invalid(error.to_string()))?;
+    let prior_sizes = [sapling.size() as u64, orchard.size() as u64, ironwood.size() as u64];
+    let mut sapling_leaves = Vec::new();
+    let mut orchard_leaves = Vec::new();
+    let mut ironwood_leaves = Vec::new();
     for block in blocks {
         for tx in &block.vtx {
             for output in &tx.outputs {
                 let cmu = sapling::Node::read(output.cmu.as_slice()).map_err(|error| invalid(error.to_string()))?;
-                sapling.append(cmu).map_err(|()| invalid("Sapling tree is full"))?;
+                sapling_leaves.push(cmu);
             }
-            for (actions, tree) in [(&tx.actions, &mut orchard), (&tx.ironwood_actions, &mut ironwood)] {
+            for (actions, leaves) in [(&tx.actions, &mut orchard_leaves), (&tx.ironwood_actions, &mut ironwood_leaves)] {
                 for action in actions {
                     let cmx = orchard::tree::MerkleHashOrchard::read(action.cmx.as_slice()).map_err(|error| invalid(error.to_string()))?;
-                    tree.append(cmx).map_err(|()| invalid("Orchard or Ironwood tree is full"))?;
+                    leaves.push(cmx);
                 }
             }
         }
-        if let Some(metadata) = &block.chain_metadata
-            && (sapling.size() != metadata.sapling_commitment_tree_size as usize
-                || orchard.size() != metadata.orchard_commitment_tree_size as usize
-                || ironwood.size() != metadata.ironwood_commitment_tree_size as usize)
-        {
-            return Err(invalid("history commitment tree sizes do not match compact block metadata"));
+        if let Some(metadata) = &block.chain_metadata {
+            let [sapling_size, orchard_size, ironwood_size] = prior_sizes;
+            if sapling_size + sapling_leaves.len() as u64 != u64::from(metadata.sapling_commitment_tree_size)
+                || orchard_size + orchard_leaves.len() as u64 != u64::from(metadata.orchard_commitment_tree_size)
+                || ironwood_size + ironwood_leaves.len() as u64 != u64::from(metadata.ironwood_commitment_tree_size)
+            {
+                return Err(invalid("history commitment tree sizes do not match compact block metadata"));
+            }
         }
     }
+    let sapling = append_leaves(sapling, sapling_leaves)?;
+    let orchard = append_leaves(orchard, orchard_leaves)?;
+    let ironwood = append_leaves(ironwood, ironwood_leaves)?;
     let mut hash = last.hash.clone();
     hash.reverse();
     tree.hash = hex::encode(hash);
@@ -300,4 +315,115 @@ fn advance_tree(mut tree: service::TreeState, blocks: &[CompactBlock]) -> Result
     write_commitment_tree(&ironwood, &mut bytes).map_err(|error| invalid(error.to_string()))?;
     tree.ironwood_tree = hex::encode(bytes);
     Ok(tree)
+}
+
+fn append_leaves<H: Hashable + Clone + Send + Sync, const DEPTH: u8>(
+    mut tree: CommitmentTree<H, DEPTH>,
+    leaves: Vec<H>,
+) -> Result<CommitmentTree<H, DEPTH>, CdnError> {
+    if leaves.len() < PARALLEL_SUBTREE_LEAVES || rayon::current_num_threads() == 1 {
+        for leaf in leaves {
+            tree.append(leaf).map_err(|()| invalid("history commitment tree is full"))?;
+        }
+        return Ok(tree);
+    }
+
+    let prior_size = tree.size() as u64;
+    let size = prior_size + leaves.len() as u64;
+    if size > 1u64 << DEPTH {
+        return Err(invalid("history commitment tree is full"));
+    }
+    let prior = tree.to_frontier();
+    let mut known_roots = BTreeMap::new();
+    if let Some(prior) = prior.value() {
+        known_roots.insert(Address::above_position(0.into(), prior.position()), prior.leaf());
+        for (address, source) in prior.position().witness_addrs(DEPTH.into()) {
+            if let Source::Past(index) = source {
+                known_roots.insert(address, &prior.ommers()[usize::from(index)]);
+            }
+        }
+    }
+
+    // Each past sibling of the final leaf is an independent complete subtree.
+    // Its root either comes from the prior frontier or can be built from it and the new leaves.
+    let position = Position::from(size - 1);
+    let siblings: Vec<_> = position
+        .witness_addrs(DEPTH.into())
+        .filter_map(|(address, source)| matches!(source, Source::Past(_)).then_some(address))
+        .collect();
+    let ommers = siblings
+        .into_par_iter()
+        .map(|address| frontier_subtree_root(address, prior_size, &known_roots, &leaves))
+        .collect();
+    let frontier = Frontier::<H, DEPTH>::from_parts(position, leaves.last().expect("batch has leaves").clone(), ommers)
+        .map_err(|error| invalid(format!("invalid history frontier: {error:?}")))?;
+
+    // from_frontier pads the parent vector to the tree depth. Keep the legacy append encoding.
+    let parents_len = tree.parents().len().max(u8::from(position.root_level()).saturating_sub(1) as usize);
+    let tree = CommitmentTree::from_frontier(&frontier);
+    CommitmentTree::from_parts(tree.left().clone(), tree.right().clone(), tree.parents()[..parents_len].to_vec())
+        .map_err(|()| invalid("invalid history commitment tree"))
+}
+
+fn frontier_subtree_root<H: Hashable + Clone + Send + Sync>(address: Address, prior_size: u64, known_roots: &BTreeMap<Address, &H>, leaves: &[H]) -> H {
+    let start = u64::from(address.position_range_start());
+    if start >= prior_size {
+        let end = u64::from(address.position_range_end());
+        return hash_complete_subtree(address.level(), &leaves[(start - prior_size) as usize..(end - prior_size) as usize]);
+    }
+    if let Some(&root) = known_roots.get(&address) {
+        return root.clone();
+    }
+
+    // A subtree spanning the prior frontier can be split until its old children match
+    // the stored frontier and its new children contain only leaves from this batch.
+    let (left, right) = address.children().expect("old frontier contains every required prior leaf");
+    let left = frontier_subtree_root(left, prior_size, known_roots, leaves);
+    let right = frontier_subtree_root(right, prior_size, known_roots, leaves);
+    H::combine(address.level() - 1, &left, &right)
+}
+
+fn hash_complete_subtree<H: Hashable + Clone + Send + Sync>(level: Level, leaves: &[H]) -> H {
+    if let [leaf] = leaves {
+        return leaf.clone();
+    }
+    let (left, right) = leaves.split_at(leaves.len() / 2);
+    let child_level = level - 1;
+    let (left, right) = if leaves.len() >= PARALLEL_SUBTREE_LEAVES {
+        rayon::join(|| hash_complete_subtree(child_level, left), || hash_complete_subtree(child_level, right))
+    } else {
+        (hash_complete_subtree(child_level, left), hash_complete_subtree(child_level, right))
+    };
+    H::combine(child_level, &left, &right)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_frontier_matches_serial_append_at_batch_boundaries() {
+        let threads = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        let leaves: Vec<_> = (1u32..=4097)
+            .map(|value| {
+                let mut encoded = [0; 32];
+                encoded[..4].copy_from_slice(&value.to_le_bytes());
+                orchard::tree::MerkleHashOrchard::read(&encoded[..]).unwrap()
+            })
+            .collect();
+        let mut serial = CommitmentTree::<_, 12>::empty();
+        let mut parallel = serial.clone();
+        for range in [0..1025, 1025..3072, 3072..4096] {
+            for leaf in &leaves[range.clone()] {
+                serial.append(*leaf).unwrap();
+            }
+            parallel = threads.install(|| append_leaves(parallel, leaves[range].to_vec())).unwrap();
+            let mut serial_bytes = Vec::new();
+            let mut parallel_bytes = Vec::new();
+            write_commitment_tree(&serial, &mut serial_bytes).unwrap();
+            write_commitment_tree(&parallel, &mut parallel_bytes).unwrap();
+            assert_eq!(serial_bytes, parallel_bytes);
+        }
+        assert!(threads.install(|| append_leaves(parallel, leaves[4096..].to_vec())).is_err());
+    }
 }
