@@ -644,6 +644,24 @@ impl SyncBatchTiming {
     }
 }
 
+async fn measure_sync_stage<Value, Failure>(
+    scope: &'static str,
+    stage: &'static str,
+    work: impl Future<Output = Result<Value, Failure>>,
+) -> Result<Value, Failure> {
+    let started = Instant::now();
+    let result = work.await;
+    tracing::info!(
+        target: "zcash_sync_timing",
+        scope,
+        stage,
+        success = result.is_ok(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "[SYNC STAGE TIMING]"
+    );
+    result
+}
+
 async fn fetch_tree_state<T>(
     client: &mut CompactTxStreamerClient<T>,
     network: Network,
@@ -716,12 +734,14 @@ where
 {
     use zcash_client_backend::proto::service::BlockId;
 
-    let tree_state = fetch_tree_state(&mut client, network, range.start - 1, timeout).await?;
+    let tree_state = measure_sync_stage("regular", "tree_state", fetch_tree_state(&mut client, network, range.start - 1, timeout)).await?;
     let chain_state = tree_state
         .to_chain_state()
         .map_err(|error| Error::Generic(format!("Failed to parse ChainState: {error}")))?;
-    let blocks = block_source
-        .get_block_range(
+    let blocks = measure_sync_stage(
+        "regular",
+        "block_range",
+        block_source.get_block_range(
             &mut client,
             service::BlockRange {
                 start: Some(BlockId {
@@ -735,8 +755,9 @@ where
                 pool_types: vec![],
             },
             Some(chain_state.block_hash()),
-        )
-        .await?;
+        ),
+    )
+    .await?;
     Ok(SyncBatchDownload {
         tree_state,
         chain_state,
@@ -2198,10 +2219,24 @@ where
     /// once before a multi-batch catch-up. Subsequent batches can then be called
     /// with `refresh = false` to skip these fixed per-batch network round-trips.
     pub async fn sync_session_setup(&self) -> Result<(), Error> {
+        measure_sync_stage("session", "total", self.setup_sync_session()).await
+    }
+
+    async fn setup_sync_session(&self) -> Result<(), Error> {
         let mut historical_session = if let Some((config, history)) = self.history_config() {
             let mut session = history.lock().await;
             *session = Default::default();
-            if self.load_historical_source(config, &mut session).await {
+            let started = Instant::now();
+            let available = self.load_historical_source(config, &mut session).await;
+            tracing::info!(
+                target: "zcash_sync_timing",
+                scope = "session",
+                stage = "cdn_manifest",
+                available,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "[SYNC STAGE TIMING]"
+            );
+            if available {
                 session.refresh_after_history = true;
                 Some(session)
             } else {
@@ -2214,11 +2249,16 @@ where
         let result = self
             .with_lightwalletd(async |mut client, _, _| {
                 let mut db = self.db.write().await;
-                let tip_height = self.refresh_chain_tip(&mut client, &mut *db).await?;
+                let tip_height = measure_sync_stage("session", "chain_tip", self.refresh_chain_tip(&mut client, &mut *db)).await?;
                 if !using_history {
-                    self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
+                    measure_sync_stage("session", "subtree_roots", self.do_update_subtree_roots(&mut client, &mut *db, tip_height)).await?;
                 }
-                self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db).await
+                measure_sync_stage(
+                    "session",
+                    "transparent_utxos",
+                    self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db),
+                )
+                .await
             })
             .await;
         if result.is_err()
@@ -2391,7 +2431,7 @@ where
 
         let tip_height = if refresh {
             let tip = await_sync_stage(
-                async {
+                measure_sync_stage("refresh", "chain_tip", async {
                     tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_latest_block(service::ChainSpec::default()))
                         .await
                         .map_err(|_| chain_data_call_timed_out("the chain tip"))??
@@ -2399,7 +2439,7 @@ where
                         .height
                         .try_into()
                         .map_err(|_| Error::Generic("Invalid tip height".into()))
-                },
+                }),
                 #[cfg(target_arch = "wasm32")]
                 signal,
             )
@@ -2420,7 +2460,7 @@ where
         // `sync_session_setup`, so we skip the per-batch network round-trips.
         if let Some(tip_height) = tip_height {
             let roots = await_sync_stage(
-                self.do_update_subtree_roots(&mut client, &mut *db, tip_height),
+                measure_sync_stage("refresh", "subtree_roots", self.do_update_subtree_roots(&mut client, &mut *db, tip_height)),
                 #[cfg(target_arch = "wasm32")]
                 signal,
             )
@@ -2440,7 +2480,11 @@ where
 
             // 2.5. Refresh transparent UTXOs for all accounts
             let utxos = await_sync_stage(
-                self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db),
+                measure_sync_stage(
+                    "refresh",
+                    "transparent_utxos",
+                    self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db),
+                ),
                 #[cfg(target_arch = "wasm32")]
                 signal,
             )
