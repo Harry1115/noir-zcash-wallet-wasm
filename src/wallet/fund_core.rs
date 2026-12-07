@@ -277,11 +277,8 @@ where
         let birthday = {
             // Fetch the tree state corresponding to the last block prior to the wallet's
             // birthday height. NOTE: THIS APPROACH LEAKS THE BIRTHDAY TO THE SERVER!
-            let request = service::BlockId {
-                height: birthday.checked_sub(1).ok_or(Error::Birthday)?.into(),
-                ..Default::default()
-            };
-            let treestate = client.get_tree_state(request).await?.into_inner();
+            let anchor_height = BlockHeight::from_u32(birthday.checked_sub(1).ok_or(Error::Birthday)?);
+            let treestate = fetch_tree_state(&mut client, self.network, anchor_height, self.chain_data_timeout()).await?;
             AccountBirthday::from_treestate(treestate, None).map_err(|_| Error::Birthday)?
         };
 

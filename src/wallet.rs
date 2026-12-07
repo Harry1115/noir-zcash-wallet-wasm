@@ -597,9 +597,67 @@ impl PreparedSyncBatch {
     }
 }
 
+async fn fetch_tree_state<T>(
+    client: &mut CompactTxStreamerClient<T>,
+    network: Network,
+    height: BlockHeight,
+    timeout: Duration,
+) -> Result<service::TreeState, Error>
+where
+    T: GrpcService<tonic::body::Body>,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    let fetch = async {
+        if let Some(activation) = network.activation_height(NetworkUpgrade::Sapling)
+            && height == activation - 1
+        {
+            let block = client
+                .get_block(service::BlockId {
+                    height: activation.into(),
+                    ..Default::default()
+                })
+                .await?
+                .into_inner();
+            if block.height != u64::from(activation) {
+                return Err(Error::Generic(format!(
+                    "Expected Sapling activation block at {activation}, received {}",
+                    block.height
+                )));
+            }
+            let parent_hash =
+                BlockHash::try_from_slice(&block.prev_hash).ok_or_else(|| Error::Generic("Sapling activation block has an invalid parent hash".into()))?;
+            return Ok(service::TreeState {
+                network: match network {
+                    Network::MainNetwork => "main",
+                    Network::TestNetwork => "test",
+                }
+                .into(),
+                height: height.into(),
+                hash: parent_hash.to_string(),
+                ..Default::default()
+            });
+        }
+
+        Ok(client
+            .get_tree_state(service::BlockId {
+                height: height.into(),
+                ..Default::default()
+            })
+            .await?
+            .into_inner())
+    };
+    match tokio_with_wasm::alias::time::timeout(timeout, fetch).await {
+        Ok(result) => result,
+        Err(_) => Err(chain_data_call_timed_out("the tree state")),
+    }
+}
+
 async fn download_sync_batch<T>(
     mut client: CompactTxStreamerClient<T>,
     mut block_source: CdnFallbackBlockSource,
+    network: Network,
     range: Range<BlockHeight>,
     timeout: Duration,
 ) -> Result<SyncBatchDownload, Error>
@@ -609,20 +667,9 @@ where
     T::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
-    use zcash_client_backend::proto::service::{self, BlockId};
+    use zcash_client_backend::proto::service::BlockId;
 
-    let tree_state = match tokio_with_wasm::alias::time::timeout(
-        timeout,
-        client.get_tree_state(BlockId {
-            height: (range.start - 1).into(),
-            hash: vec![],
-        }),
-    )
-    .await
-    {
-        Ok(response) => response?.into_inner(),
-        Err(_) => return Err(chain_data_call_timed_out("the tree state")),
-    };
+    let tree_state = fetch_tree_state(&mut client, network, range.start - 1, timeout).await?;
     let chain_state = tree_state
         .to_chain_state()
         .map_err(|error| Error::Generic(format!("Failed to parse ChainState: {error}")))?;
@@ -1717,7 +1764,7 @@ where
                 } else {
                     let (state, blocks) = self
                         .with_lightwalletd(async |mut client, _, _| {
-                            let chain_state = Self::fetch_chain_state(&mut client, anchor_height, self.chain_data_timeout()).await?;
+                            let chain_state = self.fetch_chain_state(&mut client, anchor_height).await?;
                             if chain_state.block_height() != anchor_height {
                                 return Err(Error::Generic(format!(
                                     "Expected tree state at {anchor_height}, received {}",
@@ -2341,7 +2388,7 @@ where
                     Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
                         let chain_state = await_sync_stage(
                             async {
-                                let chain_state = Self::fetch_chain_state(&mut client, scan_range.block_range().start - 1, self.chain_data_timeout()).await?;
+                                let chain_state = self.fetch_chain_state(&mut client, scan_range.block_range().start - 1).await?;
                                 Self::download_and_insert_blocks(&mut client, &mut block_source, &db_cache, scan_range, chain_state.block_hash()).await?;
                                 Ok(chain_state)
                             },
@@ -2428,7 +2475,7 @@ where
         };
 
         let range = scan_range.block_range().clone();
-        let download = download_sync_batch(client, block_source, range.clone(), self.chain_data_timeout());
+        let download = download_sync_batch(client, block_source, self.network, range.clone(), self.chain_data_timeout());
         #[cfg(target_arch = "wasm32")]
         let prepared = match interruption.as_ref() {
             Some(context) => match context.run(db.chain_state_revision(), range, endpoint, download).await? {
@@ -2633,25 +2680,12 @@ where
 
     // Internal helper: fetch chain state at a given height
     async fn fetch_chain_state(
+        &self,
         client: &mut CompactTxStreamerClient<T>,
         height: zcash_protocol::consensus::BlockHeight,
-        call_timeout: Duration,
     ) -> Result<zcash_client_backend::data_api::chain::ChainState, Error> {
-        use zcash_client_backend::proto::service::BlockId;
-        let tree_state = match tokio_with_wasm::alias::time::timeout(
-            call_timeout,
-            client.get_tree_state(BlockId {
-                height: height.into(),
-                hash: vec![],
-            }),
-        )
-        .await
-        {
-            Ok(response) => response?,
-            Err(_) => return Err(chain_data_call_timed_out("the tree state")),
-        };
-        tree_state
-            .into_inner()
+        fetch_tree_state(client, self.network, height, self.chain_data_timeout())
+            .await?
             .to_chain_state()
             .map_err(|e| Error::Generic(format!("Failed to parse ChainState: {e}")))
     }
