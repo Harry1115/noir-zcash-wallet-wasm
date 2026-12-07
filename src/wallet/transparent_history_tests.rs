@@ -32,7 +32,7 @@ use zcash_primitives::{
     transaction::{Transaction, TransactionData, TxVersion},
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId},
+    consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters},
     value::Zatoshis,
 };
 
@@ -695,6 +695,37 @@ fn empty_range_anchor(height: BlockHeight, hash: u8) -> service::TreeState {
         height: height.into(),
         hash: hex::encode([hash; 32]),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn restores_and_scans_from_sapling_activation() {
+    for network in [Network::MainNetwork, Network::TestNetwork] {
+        let activation = network.activation_height(NetworkUpgrade::Sapling).unwrap();
+        let rpc = HistoryRpc::default();
+        let wallet = Wallet::new(MemoryWalletDb::new(network, 100), rpc.clone(), network).unwrap();
+        let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let block = empty_range_block(activation, 2, 1);
+
+        rpc.reply("/GetBlock", vec![block.clone()]);
+        wallet
+            .import_account_ufvk("activation test", &ufvk, Some(activation.into()), AccountPurpose::ViewOnly, None)
+            .await
+            .unwrap();
+        {
+            let mut db = wallet.db.write().await;
+            assert_eq!(db.get_wallet_birthday().unwrap(), Some(activation));
+            db.update_chain_tip(activation).unwrap();
+        }
+
+        rpc.reply("/GetBlock", vec![block.clone()]);
+        rpc.reply("/GetBlockRange", vec![block]);
+        wallet.rescan_range(activation, activation + 1).await.unwrap();
+
+        assert_eq!(wallet.db.read().await.block_fully_scanned().unwrap().unwrap().block_height(), activation);
+        assert!(rpc.0.lock().unwrap().is_empty());
     }
 }
 
