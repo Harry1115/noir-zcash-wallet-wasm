@@ -844,7 +844,7 @@ async fn v2_history_scans_and_replays_without_lightwalletd() {
     let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
     *wallet.db.write().await = restored;
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2/corrupt".into(), None, None, None).unwrap());
-    assert!(wallet.prepare_historical_batch(2, false).await.unwrap().is_none());
+    assert!(wallet.prepare_historical_batch(2, false, None).await.unwrap().is_none());
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
     assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 0);
 }

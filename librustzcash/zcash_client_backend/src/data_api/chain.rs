@@ -151,10 +151,14 @@
 //! # }
 //! ```
 
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{Arc, atomic::Ordering},
+};
 
 use incrementalmerkletree::frontier::Frontier;
 use subtle::ConditionallySelectable;
+use web_time::Instant;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::{self, BlockHeight};
 use zip32::Scope;
@@ -162,6 +166,7 @@ use zip32::Scope;
 use crate::{
     data_api::WalletWrite,
     proto::compact_formats::CompactBlock,
+    scan::TrialDecryptionTiming,
     scanning::{
         ScanBlockError, ScanningKeys, SpendIdentifiers,
         compact::{BatchRunners, scan_block_with_runners},
@@ -177,6 +182,42 @@ pub mod error;
 use error::Error;
 
 use super::WalletRead;
+
+const SYNC_TIMING_TARGET: &str = "zcash_sync_timing";
+
+struct ScanTiming {
+    started: Instant,
+    trial_decryption: Arc<TrialDecryptionTiming>,
+}
+
+impl ScanTiming {
+    fn start() -> Option<Self> {
+        tracing::enabled!(target: SYNC_TIMING_TARGET, tracing::Level::INFO).then(|| Self {
+            started: Instant::now(),
+            trial_decryption: Arc::new(TrialDecryptionTiming::new()),
+        })
+    }
+
+    fn log(&self, range: &Range<BlockHeight>, queued: Instant, put_blocks_started: Instant) {
+        let finished = Instant::now();
+        tracing::info!(
+            target: SYNC_TIMING_TARGET,
+            from_height = u32::from(range.start),
+            end_height_exclusive = u32::from(range.end),
+            scan_ms = finished.duration_since(self.started).as_millis() as u64,
+            queue_ms = queued.duration_since(self.started).as_millis() as u64,
+            match_ms = put_blocks_started.duration_since(queued).as_millis() as u64,
+            put_blocks_ms = finished.duration_since(put_blocks_started).as_millis() as u64,
+            // Worker time sums parallel work. Wait time is already included in match_ms.
+            decrypt_worker_ms = self.trial_decryption.worker_us.load(Ordering::Relaxed) as f64 / 1_000.0,
+            decrypt_wait_ms = self.trial_decryption.wait_us.load(Ordering::Relaxed) as f64 / 1_000.0,
+            decrypt_outputs = self.trial_decryption.outputs.load(Ordering::Relaxed),
+            decrypt_workers = self.trial_decryption.workers.iter().filter(|worker| worker.load(Ordering::Relaxed)).count(),
+            rayon_threads = self.trial_decryption.workers.len(),
+            "[SYNC SCAN TIMING]"
+        );
+    }
+}
 
 /// A struct containing metadata about a subtree root of the note commitment tree.
 ///
@@ -634,6 +675,7 @@ where
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
     assert_eq!(from_height, from_state.block_height + 1);
+    let timing = ScanTiming::start();
 
     // Fetch the UnifiedFullViewingKeys we are tracking
     let account_ufvks = data_db
@@ -641,6 +683,9 @@ where
         .map_err(Error::Wallet)?;
     let scanning_keys = ScanningKeys::from_account_ufvks(account_ufvks);
     let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys);
+    if let Some(timing) = &timing {
+        runners.set_timing(&timing.trial_decryption);
+    }
 
     block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
         Some(from_height),
@@ -648,6 +693,7 @@ where
         |block| runners.add_block(params, block).map_err(|e| e.into()),
     )?;
     runners.flush();
+    let queued = timing.as_ref().map(|_| Instant::now());
 
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
         data_db
@@ -711,9 +757,13 @@ where
         },
     )?;
 
+    let put_blocks_started = timing.as_ref().map(|_| Instant::now());
     data_db
         .put_blocks(from_state, scanned_blocks)
         .map_err(Error::Wallet)?;
+    if let (Some(timing), Some(queued), Some(put_blocks_started)) = (timing, queued, put_blocks_started) {
+        timing.log(&scan_summary.scanned_range, queued, put_blocks_started);
+    }
     Ok(scan_summary)
 }
 
@@ -738,6 +788,7 @@ where
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
     assert_eq!(from_height, from_state.block_height + 1);
+    let timing = ScanTiming::start();
 
     let account_ufvks = data_db
         .get_unified_full_viewing_keys()
@@ -761,6 +812,9 @@ where
         ScanningKeys::empty()
     };
     let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys);
+    if let Some(timing) = &timing {
+        runners.set_timing(&timing.trial_decryption);
+    }
 
     block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
         Some(from_height),
@@ -768,6 +822,7 @@ where
         |block| runners.add_block(params, block).map_err(|e| e.into()),
     )?;
     runners.flush();
+    let queued = timing.as_ref().map(|_| Instant::now());
 
     let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
         data_db
@@ -824,9 +879,13 @@ where
         },
     )?;
 
+    let put_blocks_started = timing.as_ref().map(|_| Instant::now());
     data_db
         .put_blocks(from_state, scanned_blocks)
         .map_err(Error::Wallet)?;
+    if let (Some(timing), Some(queued), Some(put_blocks_started)) = (timing, queued, put_blocks_started) {
+        timing.log(&scan_summary.scanned_range, queued, put_blocks_started);
+    }
     Ok(scan_summary)
 }
 

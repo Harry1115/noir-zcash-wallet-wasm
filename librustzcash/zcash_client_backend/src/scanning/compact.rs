@@ -23,7 +23,7 @@ use super::{
 use crate::{
     data_api::{BlockMetadata, ScannedBlock, ScannedBundles},
     proto::compact_formats::{ChainMetadata, CompactBlock, CompactTx},
-    scan::{Batch, BatchRunner, CompactDecryptor, DecryptedOutput, Tasks},
+    scan::{Batch, BatchRunner, CompactDecryptor, DecryptedOutput, Tasks, TrialDecryptionTiming},
     wallet::{WalletSpend, WalletTx},
 };
 
@@ -162,6 +162,15 @@ where
             ),
             #[cfg(not(feature = "orchard"))]
             orchard: PhantomData,
+        }
+    }
+
+    pub(crate) fn set_timing(&mut self, timing: &std::sync::Arc<TrialDecryptionTiming>) {
+        self.sapling.set_timing(timing);
+        #[cfg(feature = "orchard")]
+        {
+            self.orchard.set_timing(timing);
+            self.ironwood.set_timing(timing);
         }
     }
 

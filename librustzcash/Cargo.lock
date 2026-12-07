@@ -7620,6 +7620,7 @@ dependencies = [
  "tracing",
  "trait-variant",
  "webpki-roots 1.0.11",
+ "web-time",
  "which",
  "zcash_address",
  "zcash_encoding",

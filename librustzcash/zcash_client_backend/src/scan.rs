@@ -4,10 +4,11 @@ use std::fmt;
 use std::mem;
 use std::sync::{
     Arc,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use memuse::DynamicUsage;
+use web_time::Instant;
 use zcash_note_encryption::{BatchDomain, Domain, ShieldedOutput, batch};
 use zcash_primitives::{block::BlockHash, transaction::TxId};
 
@@ -310,6 +311,25 @@ pub(crate) struct Batch<IvkTag, D: BatchDomain, Output, Dec: Decryptor<D, Output
     /// (that is captured in the outer `OutputIndex` of each `OutputReplier`).
     outputs: Vec<(D, Output)>,
     repliers: Vec<OutputReplier<IvkTag, D, Dec::Memo>>,
+    timing: Option<Arc<TrialDecryptionTiming>>,
+}
+
+pub(crate) struct TrialDecryptionTiming {
+    pub(crate) worker_us: AtomicU64,
+    pub(crate) wait_us: AtomicU64,
+    pub(crate) outputs: AtomicUsize,
+    pub(crate) workers: Box<[AtomicBool]>,
+}
+
+impl TrialDecryptionTiming {
+    pub(crate) fn new() -> Self {
+        Self {
+            worker_us: AtomicU64::new(0),
+            wait_us: AtomicU64::new(0),
+            outputs: AtomicUsize::new(0),
+            workers: (0..rayon::current_num_threads()).map(|_| AtomicBool::new(false)).collect(),
+        }
+    }
 }
 
 impl<IvkTag, D, Output, Dec> DynamicUsage for Batch<IvkTag, D, Output, Dec>
@@ -351,13 +371,18 @@ where
     Dec: Decryptor<D, Output>,
 {
     /// Constructs a new batch.
-    fn new(tags: Vec<IvkTag>, ivks: Vec<D::IncomingViewingKey>) -> Self {
+    fn new(
+        tags: Vec<IvkTag>,
+        ivks: Vec<D::IncomingViewingKey>,
+        timing: Option<Arc<TrialDecryptionTiming>>,
+    ) -> Self {
         assert_eq!(tags.len(), ivks.len());
         Self {
             tags,
             ivks,
             outputs: vec![],
             repliers: vec![],
+            timing,
         }
     }
 
@@ -387,11 +412,20 @@ where
             ivks,
             outputs,
             repliers,
+            timing,
         } = self;
 
         assert_eq!(outputs.len(), repliers.len());
 
+        let started = timing.as_ref().map(|_| Instant::now());
         let decryption_results = Dec::batch_decrypt(&tags, &ivks, &outputs);
+        if let Some((timing, started)) = timing.as_ref().zip(started) {
+            timing.worker_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            timing.outputs.fetch_add(outputs.len(), Ordering::Relaxed);
+            if let Some(worker) = rayon::current_thread_index().and_then(|index| timing.workers.get(index)) {
+                worker.store(true, Ordering::Relaxed);
+            }
+        }
         for (decryption_result, OutputReplier(replier)) in decryption_results.zip(repliers) {
             // If `decryption_result` is `None` then we will just drop `replier`,
             // indicating to the parent `BatchRunner` that this output was not for us.
@@ -515,10 +549,14 @@ where
         let (tags, ivks) = ivks.unzip();
         Self {
             batch_size_threshold,
-            acc: Batch::new(tags, ivks),
+            acc: Batch::new(tags, ivks, None),
             running_tasks: T::new(),
             pending_results: HashMap::default(),
         }
+    }
+
+    pub(crate) fn set_timing(&mut self, timing: &Arc<TrialDecryptionTiming>) {
+        self.acc.timing = Some(Arc::clone(timing));
     }
 }
 
@@ -594,7 +632,11 @@ where
     /// Subsequent calls to `Self::add_outputs` will be accumulated into a new batch.
     pub(crate) fn flush(&mut self) {
         if !self.acc.is_empty() {
-            let mut batch = Batch::new(self.acc.tags.clone(), self.acc.ivks.clone());
+            let mut batch = Batch::new(
+                self.acc.tags.clone(),
+                self.acc.ivks.clone(),
+                self.acc.timing.clone(),
+            );
             mem::swap(&mut batch, &mut self.acc);
             self.running_tasks.run_task(batch);
         }
@@ -610,11 +652,15 @@ where
         block_tag: BlockHash,
         txid: TxId,
     ) -> HashMap<usize, DecryptedOutput<IvkTag, D, Dec::Memo>> {
-        self.pending_results
-            .remove(&ResultKey(block_tag, txid))
-            // We won't have a pending result if the transaction didn't have outputs of
-            // this runner's kind.
-            .map(BatchReceiver::into_results)
-            .unwrap_or_default()
+        let Some(receiver) = self.pending_results.remove(&ResultKey(block_tag, txid)) else {
+            return HashMap::new();
+        };
+        let timing = self.acc.timing.as_ref().filter(|_| !receiver.0.is_disconnected());
+        let started = timing.map(|_| Instant::now());
+        let results = receiver.into_results();
+        if let Some((timing, started)) = timing.zip(started) {
+            timing.wait_us.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        results
     }
 }

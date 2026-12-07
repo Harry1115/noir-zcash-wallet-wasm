@@ -20,7 +20,9 @@ fn setup_tracing() {
 
         let default_level = if cfg!(debug_assertions) { LevelFilter::INFO } else { LevelFilter::WARN };
 
-        let filter_layer = EnvFilter::default().add_directive(default_level.into());
+        let filter_layer = EnvFilter::default()
+            .add_directive(default_level.into())
+            .add_directive("zcash_sync_timing=info".parse().unwrap());
 
         #[cfg(debug_assertions)]
         let filter_layer = filter_layer

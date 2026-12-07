@@ -1,4 +1,5 @@
 use super::*;
+use web_time::Instant;
 use zcash_client_backend::data_api::{WalletCommitmentTrees, chain::CommitmentTreeRoot};
 use zcash_primitives::merkle_tree::{HashSer, write_commitment_tree};
 use zcash_protocol::{ShieldedPool, consensus::BlockHeight};
@@ -141,7 +142,7 @@ impl HistoricalSource {
         Ok(HistoricalRoots { pools })
     }
 
-    pub(crate) async fn download(&mut self, start: BlockHeight, end: BlockHeight) -> Result<(service::TreeState, Vec<CompactBlock>), CdnError> {
+    pub(crate) async fn download(&mut self, start: BlockHeight, end: BlockHeight) -> Result<(service::TreeState, Vec<CompactBlock>, Duration), CdnError> {
         let start = u64::from(start);
         let end = u64::from(end);
         let manifest = self.source.manifest.as_ref().expect("manifest was loaded");
@@ -168,6 +169,7 @@ impl HistoricalSource {
         }
         validate_sequence(&blocks, first_chunk, first_chunk + blocks.len() as u64, None)?;
         let offset = (start - first_chunk) as usize;
+        let mut frontier_time = Duration::ZERO;
         let tree = match &self.predecessor {
             Some(tree) if tree.height == start - 1 => tree.clone(),
             _ => {
@@ -179,15 +181,19 @@ impl HistoricalSource {
                 if tree.network != self.source.network || tree.height != first_chunk.saturating_sub(1) || &state.block_hash().0 != expected.as_slice() {
                     return Err(invalid("history checkpoint does not connect to compact blocks"));
                 }
-                advance_tree(tree, &blocks[usize::from(first_chunk == 0)..offset])?
+                let started = Instant::now();
+                let tree = advance_tree(tree, &blocks[usize::from(first_chunk == 0)..offset])?;
+                frontier_time = started.elapsed();
+                tree
             }
         };
         blocks.truncate((end - first_chunk) as usize);
         blocks.drain(..offset);
         let state = tree.to_chain_state().map_err(|error| invalid(error.to_string()))?;
         validate_sequence(&blocks, start, end, Some(state.block_hash()))?;
+        let started = Instant::now();
         self.predecessor = Some(advance_tree(tree.clone(), &blocks)?);
-        Ok((tree, blocks))
+        Ok((tree, blocks, frontier_time + started.elapsed()))
     }
 }
 

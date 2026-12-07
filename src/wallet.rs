@@ -38,6 +38,7 @@ use tonic::{
 };
 use tonic_web_wasm_client::LightwalletdRpc;
 use transparent::address::TransparentAddress;
+use web_time::Instant;
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::error::Error as WalletError;
 use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
@@ -594,6 +595,52 @@ impl PreparedSyncBatch {
             Self::Journal(entry) => Some(entry),
             _ => None,
         }
+    }
+}
+
+#[derive(Default)]
+struct SyncBatchTiming {
+    setup: Duration,
+    subtree_roots: Duration,
+    fetch: Duration,
+    frontier: Duration,
+    verify: Duration,
+    apply_roots: Duration,
+    journal: Duration,
+    scan: Duration,
+    enhance: Duration,
+}
+
+impl SyncBatchTiming {
+    fn benchmark_stages(&self) -> [f64; 4] {
+        [
+            self.subtree_roots.as_secs_f64() * 1_000.0,
+            self.setup.as_secs_f64() * 1_000.0,
+            (self.fetch + self.frontier + self.verify + self.apply_roots + self.journal).as_secs_f64() * 1_000.0,
+            self.scan.as_secs_f64() * 1_000.0,
+        ]
+    }
+
+    fn log(&self, path: &str, range: &Range<BlockHeight>, started: Instant) {
+        tracing::info!(
+            target: "zcash_sync_timing",
+            path,
+            from_height = u32::from(range.start),
+            end_height_exclusive = u32::from(range.end),
+            blocks = range.end - range.start,
+            setup_ms = self.setup.as_millis() as u64,
+            subtree_roots_ms = self.subtree_roots.as_millis() as u64,
+            // Fetch includes decoding and validation performed by the block source.
+            fetch_ms = self.fetch.as_millis() as u64,
+            frontier_ms = self.frontier.as_millis() as u64,
+            verify_ms = self.verify.as_millis() as u64,
+            apply_roots_ms = self.apply_roots.as_millis() as u64,
+            journal_ms = self.journal.as_millis() as u64,
+            scan_ms = self.scan.as_millis() as u64,
+            enhance_ms = self.enhance.as_millis() as u64,
+            total_ms = started.elapsed().as_millis() as u64,
+            "[SYNC TIMING]"
+        );
     }
 }
 
@@ -1257,7 +1304,7 @@ where
         true
     }
 
-    async fn prepare_historical_batch(&self, batch_size: u32, optimized: bool) -> Result<Option<Vec<u8>>, Error>
+    async fn prepare_historical_batch(&self, batch_size: u32, optimized: bool, timings: Option<&mut [f64; 4]>) -> Result<Option<Vec<u8>>, Error>
     where
         W: WalletChainRevision,
     {
@@ -1266,6 +1313,7 @@ where
         let Some((config, history)) = self.history_config() else {
             return Ok(None);
         };
+        let started = Instant::now();
         let mut session = history.lock().await;
         if !self.load_historical_source(config, &mut session).await {
             return Ok(None);
@@ -1304,8 +1352,11 @@ where
         };
 
         let result = async {
+            let roots_started = Instant::now();
             let roots = source.roots(&staged, tip).await.map_err(historical_data_error)?;
-            let (tree, blocks) = source.download(range.start, range.end).await.map_err(historical_data_error)?;
+            let fetch_started = Instant::now();
+            let (tree, blocks, frontier) = source.download(range.start, range.end).await.map_err(historical_data_error)?;
+            let verify_started = Instant::now();
             let state = tree.to_chain_state()?;
             if staged.get_block_hash(state.block_height())?.is_some_and(|hash| hash != state.block_hash()) {
                 return Err(Error::Sync("Historical checkpoint differs from the stored blockchain".into()));
@@ -1315,9 +1366,12 @@ where
                     return Err(Error::Sync("Historical compact block differs from the stored blockchain".into()));
                 }
             }
+            let apply_roots_started = Instant::now();
             roots.apply(&mut staged).map_err(historical_data_error)?;
+            let journal_started = Instant::now();
             let journal = encode_sync_journal(&range, &tree, &blocks, Some(&roots))?;
             let count = blocks.len();
+            let scan_started = Instant::now();
             let cache = MemBlockCache::new();
             cache.insert(blocks).await.unwrap_or_else(|never| match never {});
             let summary = if optimized {
@@ -1329,17 +1383,32 @@ where
             if summary.scanned_range() != range {
                 return Err(Error::Sync("Historical scan did not complete its full range".into()));
             }
-            Ok(journal)
+            let timing = SyncBatchTiming {
+                setup: roots_started.duration_since(started),
+                subtree_roots: fetch_started.duration_since(roots_started),
+                fetch: verify_started.duration_since(fetch_started).saturating_sub(frontier),
+                frontier,
+                verify: apply_roots_started.duration_since(verify_started),
+                apply_roots: journal_started.duration_since(apply_roots_started),
+                journal: scan_started.duration_since(journal_started),
+                scan: scan_started.elapsed(),
+                enhance: Duration::ZERO,
+            };
+            Ok((journal, timing))
         }
         .await;
         match result {
-            Ok(journal) => {
+            Ok((journal, timing)) => {
                 *db = staged;
                 session.refresh_after_history = true;
+                if let Some(t) = timings {
+                    *t = timing.benchmark_stages();
+                }
+                timing.log("cdn_v2", &range, started);
                 Ok(Some(journal))
             }
             Err(error) => {
-                tracing::warn!("Ending historical CDN scan: {error}");
+                tracing::warn!(elapsed_ms = started.elapsed().as_millis() as u64, "Ending historical CDN scan: {error}");
                 session.disabled = true;
                 session.refresh_after_history = true;
                 Ok(None)
@@ -1387,7 +1456,11 @@ where
     where
         W: WalletChainRevision,
     {
-        if self.prepare_historical_batch(batch_size.unwrap_or(BATCH_SIZE), optimized).await?.is_some() {
+        if self
+            .prepare_historical_batch(batch_size.unwrap_or(BATCH_SIZE), optimized, None)
+            .await?
+            .is_some()
+        {
             return Ok(true);
         }
         let did_work = self
@@ -1871,7 +1944,7 @@ where
         }
         let result = async {
             let roots = source.roots(&*self.db.read().await, tip).await.map_err(historical_data_error)?;
-            let (tree, blocks) = source.download(start, end).await.map_err(historical_data_error)?;
+            let (tree, blocks, _) = source.download(start, end).await.map_err(historical_data_error)?;
             Ok::<_, Error>((tree.to_chain_state()?, blocks, roots))
         }
         .await;
@@ -2228,7 +2301,7 @@ where
         let mut refresh = refresh;
         if let Some((_, history)) = self.history_config() {
             let historical = await_sync_stage(
-                self.prepare_historical_batch(batch_size.unwrap_or(BATCH_SIZE), optimized),
+                self.prepare_historical_batch(batch_size.unwrap_or(BATCH_SIZE), optimized, timings.as_deref_mut()),
                 #[cfg(target_arch = "wasm32")]
                 interruption.as_ref().map(|context| context.signal),
             )
@@ -2310,9 +2383,9 @@ where
         let mut block_source = self.block_source();
 
         // We need a write lock for update_chain_tip, suggest_scan_ranges, etc.
+        let started = Instant::now();
         let mut db = self.db.write().await;
 
-        let t_stage0 = js_sys::Date::now();
         #[cfg(target_arch = "wasm32")]
         let mut has_unjournaled_changes = refresh;
 
@@ -2339,7 +2412,7 @@ where
         } else {
             None
         };
-        let t_after_tip = js_sys::Date::now();
+        let roots_started = Instant::now();
 
         // Steps 1/2/2.5 are session-level state (subtree roots, chain tip,
         // transparent UTXOs) that do not change while replaying a bounded scan
@@ -2359,7 +2432,7 @@ where
             let _ = roots;
         }
 
-        let t_sub = js_sys::Date::now();
+        let roots_finished = Instant::now();
 
         if let Some(tip_height) = tip_height {
             // 2. Update chain tip
@@ -2432,8 +2505,6 @@ where
             }
         }
 
-        let t_stage_setup = js_sys::Date::now();
-
         // 4. Get next scan range
         let scan_ranges = db.suggest_scan_ranges().map_err(|e| Error::Generic(format!("{e}")))?;
         let first_batch = scan_ranges
@@ -2475,6 +2546,7 @@ where
         };
 
         let range = scan_range.block_range().clone();
+        let fetch_started = Instant::now();
         let download = download_sync_batch(client, block_source, self.network, range.clone(), self.chain_data_timeout());
         #[cfg(target_arch = "wasm32")]
         let prepared = match interruption.as_ref() {
@@ -2498,9 +2570,10 @@ where
             blocks: compact_blocks,
         } = prepared;
 
+        let journal_started = Instant::now();
         let journal_data = encode_sync_journal(scan_range.block_range(), &tree_state_proto, &compact_blocks, None)?;
 
-        let t_stage_dl = js_sys::Date::now();
+        let scan_started = Instant::now();
         let db_cache = MemBlockCache::new();
         db_cache.insert(compact_blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
         let rewound = Self::scan_with_reorg_handling(
@@ -2522,14 +2595,7 @@ where
             return Ok(PreparedSyncBatch::Complete);
         }
 
-        let t_stage_scan = js_sys::Date::now();
-        if let Some(t) = timings {
-            t[0] = t_sub - t_after_tip;
-            t[1] = (t_after_tip - t_stage0) + (t_stage_setup - t_sub);
-            t[2] = t_stage_dl - t_stage_setup;
-            t[3] = t_stage_scan - t_stage_dl;
-        }
-
+        let scan_finished = Instant::now();
         drop(db);
         await_sync_stage(
             self.process_pending_transaction_requests(),
@@ -2537,6 +2603,19 @@ where
             signal,
         )
         .await?;
+        let timing = SyncBatchTiming {
+            setup: roots_started.duration_since(started) + fetch_started.duration_since(roots_finished),
+            subtree_roots: roots_finished.duration_since(roots_started),
+            fetch: journal_started.duration_since(fetch_started),
+            journal: scan_started.duration_since(journal_started),
+            scan: scan_finished.duration_since(scan_started),
+            enhance: scan_finished.elapsed(),
+            ..Default::default()
+        };
+        if let Some(t) = timings {
+            *t = timing.benchmark_stages();
+        }
+        timing.log("regular", scan_range.block_range(), started);
         Ok(PreparedSyncBatch::Journal(journal_data))
     }
 

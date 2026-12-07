@@ -58,6 +58,7 @@ bip32 = { workspace = true, optional = true }
 # - Logging and metrics
 memuse.workspace = true
 tracing.workspace = true
+web-time = "1.1"
 
 # - Protobuf interfaces and gRPC bindings
 hex.workspace = true
