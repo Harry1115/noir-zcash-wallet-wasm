@@ -1413,18 +1413,12 @@ impl VotingDb {
         }
         let request = self.get_delegation_signing_request(round_id, bundle_index, keys)?;
         let conn = self.conn();
-        let (params, network) =
-            queries::load_round_params_with_network(&conn, round_id, &self.wallet_id())?;
-        let branch = zcash_protocol::consensus::BranchId::try_from(
-            crate::delegate::branch_id_for_height(network, params.snapshot_height)?,
-        )
-        .map_err(|_| invalid())?;
         let (effects,nf,cmx,rk): (Vec<u8>,Vec<u8>,Vec<u8>,Vec<u8>) = conn.query_row(
             "SELECT tx1_effects,nf_signed,cmx_new,rk FROM bundles WHERE round_id=?1 AND wallet_id=?2 AND bundle_index=?3",
             rusqlite::params![round_id,self.wallet_id(),bundle_index],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).map_err(|_|invalid())?;
-        if crate::tx1::tx1_sighash(&effects, branch)? != request.sighash
+        if crate::tx1::tx1_sighash(&effects, crate::tx1::TX1_CONSENSUS_BRANCH_ID)? != request.sighash
             || effects[33..65] != nf
             || effects[65..97] != rk
             || effects[97..129] != cmx

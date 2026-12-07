@@ -2527,7 +2527,11 @@ mod tests {
             );
         }
 
-        let height = delegation_fixture::height_for(zcash_voting::Network::Mainnet);
+        let height = 3_643_110;
+        assert_eq!(
+            zcash_voting::delegate::branch_id_for_height(zcash_voting::Network::Mainnet, height).unwrap(),
+            u32::from(BranchId::Nu7)
+        );
         let (wallet, account, _) = wallet(crate::Network::MainNetwork, 17, true);
         let session = open(wallet, account, None).unwrap();
         let round = authenticated_round(super::super::network::VotingNetwork::Mainnet, height, false).await;
