@@ -663,6 +663,14 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 .collect::<Vec<_>>();
 
             let merge_started = started.map(|_| Instant::now());
+            let merge_span = tracing::info_span!(
+                target: SYNC_TIMING_TARGET,
+                "put_blocks_tree_merge",
+                from_height = u32::from(start_positions.height),
+                end_height_exclusive = u32::from(last_scanned_height + 1),
+                complete = tracing::field::Empty,
+            );
+            let merge_scope = merge_span.enter();
             // Collect the complete set of Sapling checkpoints
             #[cfg(feature = "orchard")]
             let sapling_checkpoint_positions: BTreeMap<BlockHeight, Position> = sapling_subtrees
@@ -836,6 +844,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 },
                 &note_positions,
             )?;
+            merge_span.record("complete", true);
+            drop(merge_scope);
 
             if let (Some(started), Some(build_started), Some(merge_started)) =
                 (started, build_started, merge_started)
