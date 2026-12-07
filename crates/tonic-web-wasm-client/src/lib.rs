@@ -3,6 +3,7 @@
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
+    sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
@@ -14,12 +15,16 @@ use tonic::{
 };
 use tonic_web_wasm_client_upstream as upstream;
 
+mod lightwalletd_rpc;
+
+pub use lightwalletd_rpc::LightwalletdRpc;
 pub use upstream::{Error, options};
 
 /// A browser gRPC-Web client that accepts successful, explicitly empty responses.
 #[derive(Debug, Clone)]
 pub struct Client {
     inner: upstream::Client,
+    base_url: Arc<str>,
     fetch_options: options::FetchOptions,
     stream_timeouts: Option<StreamTimeouts>,
 }
@@ -39,7 +44,8 @@ impl Client {
     /// Creates a new client with fetch options.
     pub fn new_with_options(base_url: String, options: options::FetchOptions) -> Self {
         Self {
-            inner: upstream::Client::new_with_options(base_url, options.clone()),
+            inner: upstream::Client::new_with_options(base_url.clone(), options.clone()),
+            base_url: base_url.into(),
             fetch_options: options,
             stream_timeouts: None,
         }
@@ -69,7 +75,13 @@ impl Service<http::Request<Body>> for Client {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
-        let stream = self.stream_timeouts.filter(|_| is_lightwalletd_server_stream(request.uri().path()));
+        let rpc_path = request.uri().path();
+        if self.stream_timeouts.is_some()
+            && let Some(rpc) = rpc_path.strip_prefix(LIGHTWALLETD_SERVICE_PATH)
+        {
+            LightwalletdRpc::record(&self.base_url, rpc);
+        }
+        let stream = self.stream_timeouts.filter(|_| is_lightwalletd_server_stream(rpc_path));
         let response = match stream {
             Some(timeouts) => self
                 .inner
@@ -115,8 +127,10 @@ impl Service<http::Request<Body>> for Client {
     }
 }
 
+const LIGHTWALLETD_SERVICE_PATH: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
+
 fn is_lightwalletd_server_stream(path: &str) -> bool {
-    let Some(method) = path.strip_prefix("/cash.z.wallet.sdk.rpc.CompactTxStreamer/") else {
+    let Some(method) = path.strip_prefix(LIGHTWALLETD_SERVICE_PATH) else {
         return false;
     };
     matches!(

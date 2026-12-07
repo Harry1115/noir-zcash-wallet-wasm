@@ -4462,6 +4462,19 @@ where
 pub trait WalletCommitmentTrees {
     type Error: Debug;
 
+    /// Returns the starting index for refreshing a pool's completed subtree roots.
+    ///
+    /// A backend that tracks a contiguous prefix of completed roots can return the index of
+    /// its last root at or below `tip_height`, so the refresh checks that root before appending.
+    /// Backends without this information can request the full history starting at zero.
+    fn subtree_root_start_index(
+        &self,
+        _pool: ShieldedPool,
+        _tip_height: BlockHeight,
+    ) -> Result<u32, ShardTreeError<Self::Error>> {
+        Ok(0)
+    }
+
     /// The type of the backing [`ShardStore`] for the Sapling note commitment tree.
     type SaplingShardStore<'a>: ShardStore<H = sapling::Node, CheckpointId = BlockHeight, Error = Self::Error>;
 

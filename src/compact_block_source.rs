@@ -20,7 +20,28 @@ use zcash_primitives::block::BlockHash;
 
 use crate::Network;
 
+#[path = "compact_block_history.rs"]
+mod history;
+pub(crate) use history::{HistoricalRoots, HistoricalSource};
+
+#[derive(Default)]
+pub(crate) struct HistoricalSession {
+    pub(crate) source: Option<HistoricalSource>,
+    pub(crate) disabled: bool,
+    pub(crate) refresh_after_history: bool,
+}
+
+impl fmt::Debug for HistoricalSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HistoricalSession")
+            .field("loaded", &self.source.is_some())
+            .field("disabled", &self.disabled)
+            .finish_non_exhaustive()
+    }
+}
+
 const FORMAT_VERSION: u32 = 1;
+const INDEX_FORMAT_VERSION: u32 = 2;
 const PROFILE: &str = "shielded-default";
 const DEFAULT_TIMEOUT_MS: u32 = 30_000;
 const DEFAULT_MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
@@ -35,6 +56,7 @@ pub struct CompactBlockCdnConfig {
     request_timeout: Duration,
     max_chunk_bytes: usize,
     max_concurrent_chunk_requests: usize,
+    pub(crate) history: Option<std::sync::Arc<tokio::sync::Mutex<HistoricalSession>>>,
 }
 
 impl CompactBlockCdnConfig {
@@ -67,11 +89,19 @@ impl CompactBlockCdnConfig {
             ));
         }
 
+        let history = base_url
+            .split_once("://")
+            .and_then(|(_, authority_and_path)| authority_and_path.split_once('/'))
+            .and_then(|(_, path)| path.strip_prefix("compact-blocks/v2"))
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .map(|_| Default::default());
+
         Ok(Self {
             base_url,
             request_timeout: Duration::from_millis(u64::from(request_timeout_ms)),
             max_chunk_bytes,
             max_concurrent_chunk_requests,
+            history,
         })
     }
 }
@@ -98,7 +128,7 @@ pub struct CompactBlockChunk {
     pub blocks: Vec<CompactBlock>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Manifest {
     format_version: u32,
     network: String,
@@ -109,9 +139,16 @@ struct Manifest {
     first_height: u64,
     published_through: u64,
     indexes: Vec<IndexRef>,
+    subtree_roots: Option<[Option<ObjectRef>; 3]>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+struct ObjectRef {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct IndexRef {
     start_height: u64,
     end_height_exclusive: u64,
@@ -138,6 +175,7 @@ struct ChunkRef {
     uncompressed_size: usize,
     first_block_hash: String,
     last_block_hash: String,
+    tree_state: Option<ObjectRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -407,16 +445,17 @@ impl CdnFallbackBlockSource {
 
     async fn load_index(&self, path: &str) -> Result<ChunkIndex, CdnError> {
         let config = self.config.as_ref().expect("checked by caller");
-        let index_ref = self
-            .manifest
-            .as_ref()
-            .and_then(|manifest| manifest.indexes.iter().find(|index| index.path == path))
+        let manifest = self.manifest.as_ref().ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?;
+        let index_ref = manifest
+            .indexes
+            .iter()
+            .find(|index| index.path == path)
             .ok_or_else(|| CdnError::Invalid(format!("unknown index path {path}")))?;
         let url = join_object_url(&config.base_url, self.network, path)?;
         let bytes = fetch_bytes(&url, config.request_timeout, MAX_INDEX_BYTES).await?;
         verify_sha256(&bytes, &index_ref.sha256, "index")?;
         let index: ChunkIndex = serde_json::from_slice(&bytes).map_err(|error| CdnError::Invalid(format!("index JSON: {error}")))?;
-        validate_index(&index, index_ref, self.network)?;
+        validate_index(&index, index_ref, manifest)?;
         Ok(index)
     }
 
@@ -743,7 +782,7 @@ where
 }
 
 fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError> {
-    if manifest.format_version != FORMAT_VERSION {
+    if !matches!(manifest.format_version, FORMAT_VERSION | INDEX_FORMAT_VERSION) {
         return Err(CdnError::Unsupported(format!("manifest format version {}", manifest.format_version)));
     }
     if manifest.network != network {
@@ -766,6 +805,14 @@ fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError>
     if !manifest.first_height.is_multiple_of(manifest.chunk_size) || !published_end.is_multiple_of(manifest.chunk_size) {
         return Err(CdnError::Invalid("manifest published range is not chunk-aligned".to_owned()));
     }
+    if manifest.format_version == INDEX_FORMAT_VERSION {
+        let directories = manifest.subtree_roots.as_ref().ok_or_else(|| CdnError::Invalid("missing subtree root directories".to_owned()))?;
+        for directory in directories.iter().flatten() {
+            validate_object_path(&directory.path)?;
+            validate_sha256_text(&directory.sha256, "subtree root directory")?;
+        }
+    }
+    let mut next = manifest.first_height;
     for index in &manifest.indexes {
         validate_object_path(&index.path)?;
         validate_sha256_text(&index.sha256, "index")?;
@@ -775,17 +822,25 @@ fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError>
         if index.start_height < manifest.first_height || index.end_height_exclusive > published_end {
             return Err(CdnError::Invalid("manifest index lies outside the published range".to_owned()));
         }
+        if manifest.format_version == INDEX_FORMAT_VERSION && index.start_height != next {
+            return Err(CdnError::Invalid("manifest index ranges are not contiguous".to_owned()));
+        }
+        next = index.end_height_exclusive;
+    }
+    if manifest.format_version == INDEX_FORMAT_VERSION && next != published_end {
+        return Err(CdnError::Invalid("manifest indexes do not cover the published range".to_owned()));
     }
     Ok(())
 }
 
-fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, network: &str) -> Result<(), CdnError> {
-    if index.format_version != FORMAT_VERSION || index.network != network || index.profile != PROFILE {
+fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, manifest: &Manifest) -> Result<(), CdnError> {
+    if index.format_version != manifest.format_version || index.network != manifest.network || index.profile != PROFILE {
         return Err(CdnError::Invalid("index metadata mismatch".to_owned()));
     }
     if index.start_height != index_ref.start_height || index.end_height_exclusive != index_ref.end_height_exclusive {
         return Err(CdnError::Invalid("index range mismatch".to_owned()));
     }
+    let mut next = index.start_height;
     for chunk in &index.chunks {
         validate_object_path(&chunk.path)?;
         validate_sha256_text(&chunk.sha256, "chunk")?;
@@ -797,6 +852,18 @@ fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, network: &str) -> Re
         {
             return Err(CdnError::Invalid("index contains an invalid chunk range".to_owned()));
         }
+        if index.format_version == INDEX_FORMAT_VERSION {
+            if chunk.start_height != next || chunk.end_height_exclusive - chunk.start_height != manifest.chunk_size {
+                return Err(CdnError::Invalid("v2 index chunk ranges do not match the manifest".to_owned()));
+            }
+            let tree_state = chunk.tree_state.as_ref().ok_or_else(|| CdnError::Invalid("index chunk is missing its TreeState".to_owned()))?;
+            validate_object_path(&tree_state.path)?;
+            validate_sha256_text(&tree_state.sha256, "TreeState")?;
+        }
+        next = chunk.end_height_exclusive;
+    }
+    if index.format_version == INDEX_FORMAT_VERSION && next != index.end_height_exclusive {
+        return Err(CdnError::Invalid("chunks do not cover the v2 index range".to_owned()));
     }
     Ok(())
 }
@@ -947,8 +1014,20 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
     Ok(bytes.to_vec())
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) static HISTORY_FIXTURE: std::sync::OnceLock<BTreeMap<String, Vec<u8>>> = std::sync::OnceLock::new();
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn fetch_bytes(_url: &str, _timeout: Duration, _max_bytes: usize) -> Result<Vec<u8>, CdnError> {
+    #[cfg(test)]
+    if let Some(path) = _url.strip_prefix("https://history.fixture.invalid/compact-blocks/v2/") {
+        return HISTORY_FIXTURE
+            .get()
+            .and_then(|objects| objects.get(path))
+            .filter(|body| body.len() <= _max_bytes)
+            .cloned()
+            .ok_or_else(|| CdnError::Http(format!("missing history fixture {path}")));
+    }
     Err(CdnError::Unsupported("CDN HTTP fetch is only available in WASM builds".to_owned()))
 }
 
@@ -1307,6 +1386,7 @@ mod tests {
             first_height: 0,
             published_through: u64::MAX,
             indexes: vec![],
+            subtree_roots: None,
         };
         assert!(validate_manifest(&manifest, "test").is_err());
     }
@@ -1353,6 +1433,7 @@ mod tests {
             uncompressed_size: chunk.encoded_len(),
             first_block_hash: hex::encode([2; 32]),
             last_block_hash: hex::encode([3; 32]),
+            tree_state: None,
         };
 
         let error = validate_chunk(&chunk, &chunk_ref, "test", &[9; 32]).expect_err("genesis mismatch must fail");

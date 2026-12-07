@@ -2,7 +2,9 @@
 
 use std::{
     collections::VecDeque,
+    future::poll_fn,
     marker::PhantomData,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 
@@ -56,7 +58,7 @@ impl<M: Message + Send + 'static> Encoder for MessageEncoder<M> {
 type Replies = Arc<Mutex<VecDeque<(&'static str, Body)>>>;
 
 #[derive(Clone, Default)]
-struct HistoryRpc(Replies);
+struct HistoryRpc(Replies, Arc<Mutex<Vec<service::GetSubtreeRootsArg>>>, Arc<std::sync::atomic::AtomicUsize>);
 
 fn response_body<M: Message + Send + 'static>(stream: impl futures_util::Stream<Item = Result<M, tonic::Status>> + Send + 'static) -> Body {
     Body::new(EncodeBody::new_server(MessageEncoder(PhantomData), stream, None, Default::default(), None))
@@ -93,6 +95,7 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (path, body) = self
             .0
             .lock()
@@ -100,7 +103,22 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
             .pop_front()
             .unwrap_or_else(|| ("/GetTaddressTxids", response_body::<service::RawTransaction>(futures_util::stream::empty())));
         assert!(request.uri().path().ends_with(path), "unexpected RPC: {}", request.uri());
-        Box::pin(async move { Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap()) })
+        let subtree_requests = Arc::clone(&self.1);
+        Box::pin(async move {
+            if path == "/GetSubtreeRoots" {
+                let mut request_body = request.into_body();
+                let mut message = Vec::new();
+                while let Some(frame) = poll_fn(|cx| tonic::codegen::Body::poll_frame(Pin::new(&mut request_body), cx)).await {
+                    if let Ok(data) = frame.unwrap().into_data() {
+                        message.extend_from_slice(&data);
+                    }
+                }
+                // A single uncompressed unary request follows the five-byte gRPC header.
+                let args = service::GetSubtreeRootsArg::decode(&message[5..]).unwrap();
+                subtree_requests.lock().unwrap().push(args);
+            }
+            Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap())
+        })
     }
 }
 
@@ -191,6 +209,60 @@ fn rewind_and_restore_tip(db: &mut MemoryWalletDb<Network>) {
     // Detect ABA: height alone looks unchanged by the time the old reply arrives.
     db.update_chain_tip(TIP).unwrap();
     assert_eq!(db.chain_height().unwrap(), Some(TIP));
+}
+
+#[tokio::test]
+async fn sync_setup_requests_and_stores_subtree_roots_at_the_same_index() {
+    let (mut wallet, _, _) = fixture();
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let roots: Vec<_> = [1u8, 2, 3, 4]
+        .into_iter()
+        .map(|value| {
+            let mut root_hash = vec![0; 32];
+            root_hash[0] = value;
+            service::SubtreeRoot {
+                root_hash,
+                completing_block_height: u64::from(BIRTHDAY) + u64::from(value),
+                completing_block_hash: vec![],
+            }
+        })
+        .collect();
+
+    for range in [0..3, 2..4] {
+        rpc.reply(
+            "/GetLatestBlock",
+            vec![service::BlockId {
+                height: u64::from(TIP),
+                ..Default::default()
+            }],
+        );
+        rpc.reply("/GetSubtreeRoots", roots[range].to_vec());
+        rpc.reply::<service::SubtreeRoot>("/GetSubtreeRoots", vec![]);
+        rpc.reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream", vec![]);
+        wallet.sync_session_setup().await.unwrap();
+    }
+
+    let requests = rpc
+        .1
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| (request.shielded_protocol(), request.start_index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        [
+            (service::ShieldedProtocol::Sapling, 0),
+            (service::ShieldedProtocol::Orchard, 0),
+            (service::ShieldedProtocol::Sapling, 2),
+            (service::ShieldedProtocol::Orchard, 0),
+        ]
+    );
+    let mut db = wallet.db.write().await;
+    let expected = sapling::Node::from_bytes(roots[3].root_hash.as_slice().try_into().unwrap()).unwrap();
+    assert_eq!(db.get_sapling_subtree_root(3).unwrap(), Some(expected));
 }
 
 #[tokio::test]
@@ -696,6 +768,85 @@ fn empty_range_anchor(height: BlockHeight, hash: u8) -> service::TreeState {
         hash: hex::encode([hash; 32]),
         ..Default::default()
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn v2_history_scans_and_replays_without_lightwalletd() {
+    use crate::compact_block_source::{CompactBlockCdnConfig, CompactBlockChunk, HISTORY_FIXTURE};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    let (mut wallet, _, _) = fixture();
+    let initial = bytes(&*wallet.db.read().await);
+    let start = u64::from(BIRTHDAY);
+    let end = start + 5;
+    let blocks: Vec<_> = (0..5).map(|i| empty_range_block(BIRTHDAY + u32::from(i), i + 1, i)).collect();
+    let chunk = CompactBlockChunk {
+        format_version: 1,
+        network: "main".into(),
+        profile: "shielded-default".into(),
+        genesis_hash: vec![0; 32],
+        start_height: start,
+        end_height_exclusive: end,
+        first_block_hash: vec![1; 32],
+        last_block_hash: vec![5; 32],
+        blocks,
+    }
+    .encode_to_vec();
+    let mut objects = std::collections::BTreeMap::new();
+    let object = |objects: &mut std::collections::BTreeMap<String, Vec<u8>>, path: &str, bytes: Vec<u8>| {
+        let sha = hex::encode(Sha256::digest(&bytes));
+        objects.insert(format!("main/shielded-default/{path}"), bytes);
+        json!({"path":path, "sha256":sha})
+    };
+    let size = chunk.len();
+    let block_ref = object(&mut objects, "chunks/chunk.pb", chunk);
+    let mut tree = empty_range_anchor(BIRTHDAY - 1, 0);
+    tree.network = "main".into();
+    let state = object(&mut objects, "tree-states/checkpoint.pb", tree.encode_to_vec());
+    let index = serde_json::to_vec(&json!({
+        "format_version":2, "network":"main", "profile":"shielded-default",
+        "start_height":start, "end_height_exclusive":end,
+        "chunks":[{"start_height":start,"end_height_exclusive":end,
+            "path":block_ref["path"],"sha256":block_ref["sha256"],"uncompressed_size":size,
+            "first_block_hash":hex::encode([1;32]),"last_block_hash":hex::encode([5;32]),
+            "tree_state":state}]
+    }))
+    .unwrap();
+    let mut index_ref = object(&mut objects, "indexes/index.json", index);
+    index_ref["start_height"] = json!(start);
+    index_ref["end_height_exclusive"] = json!(end);
+    let manifest = serde_json::to_vec(&json!({
+        "format_version":2,"network":"main","genesis_hash":hex::encode([0;32]),
+        "profile":"shielded-default","pool_types":[],"chunk_size":5,"first_height":start,
+        "published_through":end-1,"indexes":[index_ref],
+        "subtree_roots":[null,null,null]
+    }))
+    .unwrap();
+    objects.insert("main/shielded-default/manifest.json".into(), manifest);
+    let mut broken: std::collections::BTreeMap<_, _> = objects.iter().map(|(path, bytes)| (format!("corrupt/{path}"), bytes.clone())).collect();
+    broken.get_mut("corrupt/main/shielded-default/chunks/chunk.pb").unwrap()[0] ^= 1;
+    objects.append(&mut broken);
+    HISTORY_FIXTURE.set(objects).unwrap();
+    wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2".into(), None, None, None).unwrap());
+
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let first = wallet.prepare_sync_batch(Some(2), false).await.unwrap().expect("first historical batch");
+    let second = wallet.prepare_sync_batch(Some(2), false).await.unwrap().expect("second historical batch");
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 3).unwrap(), Some(BlockHash([4; 32])));
+
+    let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
+    *wallet.db.write().await = restored;
+    wallet.replay_journal_entries(vec![first, second]).await.unwrap();
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 3).unwrap(), Some(BlockHash([4; 32])));
+    let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
+    *wallet.db.write().await = restored;
+    wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2/corrupt".into(), None, None, None).unwrap());
+    assert!(wallet.prepare_historical_batch(2, false).await.unwrap().is_none());
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

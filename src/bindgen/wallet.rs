@@ -130,7 +130,7 @@ export interface ConfirmationsPolicy {
 }
 
 export interface CompactBlockCdnOptions {
-    /** Root containing {network}/shielded-default/manifest.json. */
+    /** Dataset root, such as compact-blocks/v1 or compact-blocks/v2. */
     baseUrl: string;
     /** Per-request timeout. Defaults to 30000. */
     requestTimeoutMs?: number;

@@ -1380,9 +1380,14 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         self.tx_table
             .unmine_transactions_greater_than(truncation_height);
 
-        // If we're removing scanned blocks, we need to truncate the note commitment tree and remove
-        // affected block records from the database.
-        if truncation_height < last_scanned_height {
+        // Sync can import subtree roots beyond the last scanned block. Discard those roots
+        // and their completion heights when they belong to the rewound chain.
+        let has_rewound_roots = self.sapling_tip_shard_end_height() > Some(truncation_height);
+        #[cfg(feature = "orchard")]
+        let has_rewound_roots = has_rewound_roots
+            || self.orchard_tip_shard_end_height() > Some(truncation_height)
+            || self.ironwood_tip_shard_end_height() > Some(truncation_height);
+        if truncation_height < last_scanned_height || has_rewound_roots {
             self.with_sapling_tree_mut(|tree| {
                 tree.truncate_to_checkpoint(&truncation_height).map(|_| ())
             })?;
@@ -1394,7 +1399,18 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             self.with_ironwood_tree_mut(|tree| {
                 tree.truncate_to_checkpoint(&truncation_height).map(|_| ())
             })?;
+            self.sapling_tree_shard_end_heights
+                .retain(|_, height| *height <= truncation_height);
+            #[cfg(feature = "orchard")]
+            {
+                self.orchard_tree_shard_end_heights
+                    .retain(|_, height| *height <= truncation_height);
+                self.ironwood_tree_shard_end_heights
+                    .retain(|_, height| *height <= truncation_height);
+            }
+        }
 
+        if truncation_height < last_scanned_height {
             // Do not delete sent notes; this can contain data that is not recoverable
             // from the chain. Wallets must continue to operate correctly in the
             // presence of stale sent notes that link to unmined transactions.
