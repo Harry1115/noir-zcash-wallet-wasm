@@ -12,6 +12,7 @@ use shardtree::{
     ShardTree,
     store::{ShardStore, TreeState, memory::MemoryShardStore},
 };
+use web_time::Instant;
 use zcash_client_backend::{
     TransferType,
     address::UnifiedAddress,
@@ -40,6 +41,8 @@ use crate::{
     AccountId, MemoryWalletBlock, MemoryWalletDb, Nullifier, PRUNING_DEPTH, ReceivedNote,
     VERIFY_LOOKAHEAD, error::Error,
 };
+
+const SYNC_TIMING_TARGET: &str = "zcash_sync_timing";
 
 /// Carries earlier transaction and memo associations for the same block into the new record.
 ///
@@ -391,6 +394,8 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         blocks: Vec<ScannedBlock<AccountId>>,
     ) -> Result<(), Error> {
         tracing::debug!("put_blocks");
+        let started = tracing::enabled!(target: SYNC_TIMING_TARGET, tracing::Level::INFO)
+            .then(Instant::now);
         let mut last_scanned_height = None;
         struct BlockPositions {
             height: BlockHeight,
@@ -604,6 +609,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         if let Some((start_positions, last_scanned_height)) =
             start_positions.zip(last_scanned_height)
         {
+            let build_started = started.map(|_| Instant::now());
             // Create subtrees from the note commitments in parallel.
             const CHUNK_SIZE: usize = 1024;
             let sapling_subtrees = sapling_commitments
@@ -656,6 +662,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 .map(|res| (res.subtree, res.checkpoints))
                 .collect::<Vec<_>>();
 
+            let merge_started = started.map(|_| Instant::now());
             // Collect the complete set of Sapling checkpoints
             #[cfg(feature = "orchard")]
             let sapling_checkpoint_positions: BTreeMap<BlockHeight, Position> = sapling_subtrees
@@ -829,6 +836,22 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 },
                 &note_positions,
             )?;
+
+            if let (Some(started), Some(build_started), Some(merge_started)) =
+                (started, build_started, merge_started)
+            {
+                let finished = Instant::now();
+                tracing::info!(
+                    target: SYNC_TIMING_TARGET,
+                    from_height = u32::from(start_positions.height),
+                    end_height_exclusive = u32::from(last_scanned_height + 1),
+                    block_state_ms = build_started.duration_since(started).as_millis() as u64,
+                    build_subtrees_ms = merge_started.duration_since(build_started).as_millis() as u64,
+                    merge_and_checkpoint_ms = finished.duration_since(merge_started).as_millis() as u64,
+                    total_ms = finished.duration_since(started).as_millis() as u64,
+                    "[SYNC PUT BLOCKS TIMING]"
+                );
+            }
         }
 
         Ok(())

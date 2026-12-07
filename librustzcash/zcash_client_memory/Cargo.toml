@@ -32,6 +32,7 @@ bs58.workspace = true
 
 # - Logging and metrics
 tracing.workspace = true
+web-time = "1.1"
 
 # - Serialization
 byteorder.workspace = true

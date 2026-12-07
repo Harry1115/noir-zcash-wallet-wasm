@@ -7668,6 +7668,7 @@ dependencies = [
  "tokio",
  "tracing",
  "wasm_sync",
+ "web-time",
  "which",
  "zcash_address",
  "zcash_client_backend",
