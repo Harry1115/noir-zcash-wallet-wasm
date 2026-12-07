@@ -28,6 +28,7 @@ pub(crate) struct VotingSessionInner {
     #[cfg(target_arch = "wasm32")]
     pub(crate) transport: super::transport::BrowserFetchTransport,
     pub(crate) persistence: Persistence,
+    pub(crate) submission_progress: super::progress::SubmissionProgress,
     pub(crate) trusted_rounds: RefCell<BTreeMap<String, TrustedRound>>,
     pub(crate) selected_round_id: RefCell<Option<String>>,
     pub(crate) mutation_active: Rc<Cell<bool>>,
@@ -130,7 +131,7 @@ impl VotingSessionInner {
         let id = config::normalize_round_id(id)?;
         self.db.validate_delegation_state(&id).map_err(conflict)?;
         self.db.validate_vote_submission_state(&id).map_err(conflict)?;
-        let checkpoint = || self.persistence.checkpoint_with(&checkpoint);
+        let checkpoint = || self.submission_progress.measure("checkpoint", self.persistence.checkpoint_with(&checkpoint));
         if self.persistence.has_pending_checkpoint() {
             checkpoint().await?;
         }
@@ -176,8 +177,8 @@ impl VotingSessionInner {
                 checkpoint().await.map_err(|_| VotingApiError::new(VotingErrorCode::SubmissionUnknown))?;
                 self.validate_delegation_round(&id, &round, now()?)?;
                 // The request and its future are deliberately created after checkpoint resolution.
-                let outcome = transport
-                    .execute(delegation_request(base, &canonical))
+                let outcome = self.submission_progress
+                    .measure("broadcast", transport.execute(delegation_request(base, &canonical)))
                     .await
                     .and_then(|r| parse_delegation_result(r, &canonical));
                 let recorded = match outcome {
@@ -206,7 +207,7 @@ impl VotingSessionInner {
             let mut confirmed = false;
             for base in &round.vote_server_urls {
                 self.validate_delegation_round(&id, &round, now()?)?;
-                let response = match transport.execute(delegation_status_request(base, &canonical)).await {
+                let response = match self.submission_progress.measure("confirm", transport.execute(delegation_status_request(base, &canonical))).await {
                     Ok(response) => response,
                     Err(zcash_voting::platform::TransportError::Definite) => continue,
                     Err(_) => return Err(conflict(())),
@@ -310,8 +311,8 @@ impl VotingSessionInner {
             let executor = super::proof_executor::RayonProofExecutor;
             #[cfg(not(feature = "wasm-parallel"))]
             let executor = zcash_voting::proof_executor::SequentialProofExecutor;
-            let result = executor
-                .prove(job, |job| job(&zcash_voting::types::NoopProgressReporter))
+            let result = self.submission_progress
+            .measure("delegation-proof", async { executor.prove(job, |job| job(&zcash_voting::types::NoopProgressReporter)).await })
                 .await
                 .map_err(|_| VotingApiError::new(VotingErrorCode::ProofFailed))?;
             let trusted = self.ensure_trusted_round(id).await?;
@@ -378,7 +379,7 @@ impl VotingSessionInner {
         let _guard = self.mutation_guard()?;
         let id = config::normalize_round_id(id)?;
         self.validate_submission_state(&id)?;
-        let checkpoint = || self.persistence.checkpoint_with(&checkpoint);
+        let checkpoint = || self.submission_progress.measure("checkpoint", self.persistence.checkpoint_with(&checkpoint));
         if self.persistence.has_pending_checkpoint() {
             checkpoint().await?;
         }
@@ -700,8 +701,8 @@ impl VotingSessionInner {
                         self.db.mark_vote_dispatching(id, bundle_index, proposal_id).map_err(conflict)?;
                         checkpoint().await.map_err(|_| VotingApiError::new(VotingErrorCode::SubmissionUnknown))?;
                         self.validate_delegation_round(id, &round, now()?)?;
-                        let outcome = transport
-                            .execute(vote_request(round.vote_server_urls.first().ok_or_else(|| conflict(()))?, &attempt.canonical))
+                        let outcome = self.submission_progress
+                            .measure("broadcast", transport.execute(vote_request(round.vote_server_urls.first().ok_or_else(|| conflict(()))?, &attempt.canonical)))
                             .await
                             .and_then(|response| parse_vote_result(response, &attempt.canonical));
                         let recorded = match outcome {
@@ -720,7 +721,7 @@ impl VotingSessionInner {
                     }
                     let mut confirmed = false;
                     for base in &round.vote_server_urls {
-                        let response = match transport.execute(vote_status_request(base, &attempt.canonical)).await {
+                        let response = match self.submission_progress.measure("confirm", transport.execute(vote_status_request(base, &attempt.canonical))).await {
                             Ok(response) => response,
                             Err(TransportError::Definite) => continue,
                             Err(_) => return Err(conflict(())),
@@ -797,15 +798,13 @@ impl VotingSessionInner {
         bundle_index: u32,
         drafts: Vec<zcash_voting::vote::DraftVote>,
     ) -> Result<zcash_voting::vote_submission::CanonicalVoteSubmission, VotingApiError> {
-        use zcash_voting::proof_executor::ProofExecutor;
         let api =
             zcash_voting::tree_sync::AsyncHttpTreeSyncApi::new(round.tree_url.clone(), round.summary.round_id.clone(), std::sync::Arc::new(self.transport))
                 .map_err(conflict)?;
         let sync = || async {
-            self.vote_tree_sync
-                .sync_with_async_api(&self.db, &round.summary.round_id, &api)
-                .await
-                .map_err(conflict)
+            self.submission_progress.measure("tree-sync", self.vote_tree_sync
+                .sync_with_async_api(&self.db, &round.summary.round_id, &api))
+                .await.map_err(conflict)
         };
         let inputs = |height| {
             let witness = self
@@ -841,8 +840,8 @@ impl VotingSessionInner {
                             .map_err(conflict)
                     },
                     |job| async {
-                        executor
-                            .prove(job, |job| job.prove(&zcash_voting::types::NoopProgressReporter))
+                        self.submission_progress
+                            .prove_votes(&executor, job, 1, |job, stages| job.prove(stages))
                             .await
                             .map_err(|_| VotingApiError::new(VotingErrorCode::ProofFailed))
                     },
@@ -875,8 +874,8 @@ impl VotingSessionInner {
                     .map_err(conflict)
             },
             |job| async {
-                executor
-                    .prove(job, |job| job.prove(&zcash_voting::types::NoopProgressReporter))
+                self.submission_progress
+                    .prove_votes(&executor, job, drafts.len() as u32, |job, stages| job.prove(stages))
                     .await
                     .map_err(|_| VotingApiError::new(VotingErrorCode::ProofFailed))
             },
@@ -957,6 +956,7 @@ impl VotingSessionInner {
             network,
             db,
             persistence,
+            submission_progress: Default::default(),
             #[cfg(target_arch = "wasm32")]
             transport: super::transport::BrowserFetchTransport,
             trusted_rounds: RefCell::new(BTreeMap::new()),
