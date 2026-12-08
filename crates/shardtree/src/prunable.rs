@@ -363,11 +363,22 @@ where
                     }
                 }
                 (lparent, rparent) => {
-                    let lroot = lparent.root_hash(addr, no_default_fill).ok();
-                    let rroot = rparent.root_hash(addr, no_default_fill).ok();
-                    // If both parents share the same root hash (or if one of them is absent),
-                    // they can be merged
-                    if lroot.iter().zip(&rroot).all(|(l, r)| l == r) {
+                    // Both roots must be computable for a comparison. Check for missing
+                    // children first, since hashing an incomplete tree can still spend
+                    // time computing roots for its complete branches.
+                    let roots = if lparent.is_full()
+                        && rparent.is_full()
+                        && lparent.has_computable_root()
+                        && rparent.has_computable_root()
+                    {
+                        lparent
+                            .root_hash(addr, no_default_fill)
+                            .ok()
+                            .zip(rparent.root_hash(addr, no_default_fill).ok())
+                    } else {
+                        None
+                    };
+                    if roots.as_ref().is_none_or(|(left, right)| left == right) {
                         // using `if let` here to bind variables; we need to borrow the trees for
                         // root hash calculation but binding the children of the parent node
                         // interferes with binding a reference to the parent.
@@ -404,7 +415,7 @@ where
                             unreachable!()
                         }
                     } else {
-                        trace!(left = ?lroot, right = ?rroot, "Merge conflict for nodes");
+                        trace!(?roots, "Merge conflict for nodes");
                         Err(MergeError::Conflict(addr))
                     }
                 }
