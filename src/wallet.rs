@@ -1370,6 +1370,15 @@ where
         Some((config, config.history.as_deref()?))
     }
 
+    fn next_sync_range(db: &W) -> Result<Option<ScanRange>, Error> {
+        // Verify chain continuity before processing the remaining ranges by height.
+        Ok(db
+            .suggest_scan_ranges()?
+            .into_iter()
+            .filter(|range| !range.is_empty())
+            .min_by_key(|range| (range.priority() != ScanPriority::Verify, range.block_range().start)))
+    }
+
     async fn load_historical_source(&self, config: &CompactBlockCdnConfig, session: &mut crate::compact_block_source::HistoricalSession) -> bool {
         if session.disabled {
             return false;
@@ -1419,7 +1428,7 @@ where
             let Some(tip) = db.chain_height()? else {
                 return Ok(None);
             };
-            let Some(suggested) = db.suggest_scan_ranges()?.into_iter().find(|range| !range.is_empty()) else {
+            let Some(suggested) = Self::next_sync_range(&*db)? else {
                 return Ok(None);
             };
             (tip, suggested, db.chain_state_revision())
@@ -2277,7 +2286,7 @@ where
         W: WalletChainRevision,
     {
         let db = self.checked_history_write(revision, operation).await?;
-        if db.suggest_scan_ranges()?.iter().find(|range| !range.is_empty()) != Some(pending_range) || !inputs.is_current(&*db, &self.network)? {
+        if Self::next_sync_range(&*db)?.as_ref() != Some(pending_range) || !inputs.is_current(&*db, &self.network)? {
             return Err(Error::HistoryQueryStale);
         }
         Ok(db)
@@ -2378,10 +2387,7 @@ where
                 let using_history = if let Some(source) = historical_source {
                     let mut db = self.checked_history_write(&revision, "update_historical_tip").await?;
                     db.update_chain_tip(tip_height)?;
-                    db.suggest_scan_ranges()?
-                        .into_iter()
-                        .find(|range| !range.is_empty())
-                        .is_some_and(|range| source.coverage_end(range.block_range().start).is_some())
+                    Self::next_sync_range(&*db)?.is_some_and(|range| source.coverage_end(range.block_range().start).is_some())
                 } else {
                     false
                 };
@@ -2659,11 +2665,11 @@ where
         {
             let db_cache = MemBlockCache::new();
             loop {
-                let (revision, scan_ranges) = {
+                let (revision, next_range) = {
                     let db = self.sync_db_read("plan_inline_verify").await;
-                    (db.chain_state_revision(), db.suggest_scan_ranges()?)
+                    (db.chain_state_revision(), Self::next_sync_range(&*db)?)
                 };
-                match scan_ranges.first() {
+                match next_range.as_ref() {
                     Some(scan_range) if scan_range.priority() == ScanPriority::Verify => {
                         let chain_state = await_sync_stage(
                             async {
@@ -2721,7 +2727,7 @@ where
         // 4. Get next scan range
         let (revision, pending_range) = {
             let db = self.sync_db_read("plan_regular_batch").await;
-            (db.chain_state_revision(), db.suggest_scan_ranges()?.into_iter().find(|range| !range.is_empty()))
+            (db.chain_state_revision(), Self::next_sync_range(&*db)?)
         };
         let pending_range = match pending_range {
             Some(range) => range,

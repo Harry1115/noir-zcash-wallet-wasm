@@ -21,7 +21,11 @@ use transparent::{
     keys::{IncomingViewingKey, NonHardenedChildIndex},
 };
 use zcash_client_backend::{
-    data_api::{AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletWrite, chain::ChainState},
+    data_api::{
+        AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletWrite,
+        chain::{ChainState, CommitmentTreeRoot},
+        scanning::ScanPriority,
+    },
     proto::{
         compact_formats::{ChainMetadata, CompactBlock},
         service,
@@ -801,10 +805,26 @@ fn empty_range_anchor(height: BlockHeight, hash: u8) -> service::TreeState {
     }
 }
 
+fn queue_chain_tip_ahead_of_history(db: &mut MemoryWalletDb<Network>) {
+    let shard_end = BIRTHDAY + 5;
+    let root = sapling::Node::from_bytes([1; 32]).unwrap();
+    db.put_sapling_subtree_roots(0, &[CommitmentTreeRoot::from_parts(shard_end, root)]).unwrap();
+    db.update_chain_tip(TIP).unwrap();
+    let ranges = db.suggest_scan_ranges().unwrap();
+    assert_eq!(ranges[0].priority(), ScanPriority::ChainTip);
+    assert_eq!(ranges[0].block_range().start, shard_end);
+    assert!(
+        ranges
+            .iter()
+            .any(|range| range.block_range().start == BIRTHDAY && range.priority() == ScanPriority::Historic)
+    );
+}
+
 #[tokio::test]
 async fn journal_batch_releases_wallet_during_download_and_checks_chain_before_commit() {
     for rewind in [false, true] {
         let (mut wallet, _, _) = fixture();
+        queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
         let rpc = HistoryRpc::default();
         rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
         let blocks = rpc.pending_reply("/GetBlockRange");
@@ -835,6 +855,46 @@ async fn journal_batch_releases_wallet_during_download_and_checks_chain_before_c
     }
 }
 
+#[tokio::test]
+async fn verifies_the_scanned_chain_before_filling_an_earlier_gap() {
+    let (mut wallet, _, _) = fixture();
+    queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let scanned = BIRTHDAY + 5;
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(scanned - 1, 5)]);
+    rpc.reply("/GetBlockRange", vec![empty_range_block(scanned, 6, 5)]);
+    wallet.rescan_range(scanned, scanned + 1).await.unwrap();
+    let verification_end = {
+        let mut db = wallet.db.write().await;
+        db.update_chain_tip(TIP + 200).unwrap();
+        let verification = db.suggest_scan_ranges().unwrap().into_iter().next().unwrap();
+        assert_eq!(verification.priority(), ScanPriority::Verify);
+        assert_eq!(verification.block_range().start, scanned + 1);
+        assert_eq!(db.get_block_hash(BIRTHDAY).unwrap(), None);
+        verification.block_range().end
+    };
+
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(scanned, 6)]);
+    rpc.reply(
+        "/GetBlockRange",
+        (u32::from(scanned + 1)..u32::from(verification_end))
+            .map(|height| {
+                let offset = u8::try_from(height - u32::from(BIRTHDAY)).unwrap();
+                empty_range_block(height.into(), offset + 1, offset)
+            })
+            .collect(),
+    );
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", vec![empty_range_block(BIRTHDAY, 1, 0)]);
+    let journal = Box::pin(wallet.prepare_sync_batch(Some(1), false)).await.unwrap().unwrap();
+    assert_eq!(u32::from_le_bytes(journal[..4].try_into().unwrap()), u32::from(BIRTHDAY));
+    let db = wallet.db.read().await;
+    assert_eq!(db.get_block_hash(BIRTHDAY).unwrap(), Some(BlockHash([1; 32])));
+    assert!(db.get_block_hash(verification_end - 1).unwrap().is_some());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn v2_history_scans_and_replays_then_syncs_the_rpc_tail() {
@@ -860,6 +920,7 @@ async fn check_v2_history_and_rpc_tail() {
     use sha2::{Digest, Sha256};
 
     let (mut wallet, _, _) = fixture();
+    queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
     let initial = bytes(&*wallet.db.read().await);
     let start = u64::from(BIRTHDAY);
     let chunk_size = 2u8;
