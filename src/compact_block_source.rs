@@ -42,6 +42,7 @@ impl fmt::Debug for HistoricalSession {
 
 const FORMAT_VERSION: u32 = 1;
 const INDEX_FORMAT_VERSION: u32 = 2;
+const MULTI_SIZE_FORMAT_VERSION: u32 = 3;
 const PROFILE: &str = "shielded-default";
 const DEFAULT_TIMEOUT_MS: u32 = 30_000;
 const DEFAULT_MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
@@ -92,7 +93,9 @@ impl CompactBlockCdnConfig {
         let history = base_url
             .split_once("://")
             .and_then(|(_, authority_and_path)| authority_and_path.split_once('/'))
-            .and_then(|(_, path)| path.strip_prefix("compact-blocks/v2"))
+            .and_then(|(_, path)| {
+                path.strip_prefix("compact-blocks/v2").or_else(|| path.strip_prefix("compact-blocks/v3"))
+            })
             .filter(|rest| rest.is_empty() || rest.starts_with('/'))
             .map(|_| Default::default());
 
@@ -135,11 +138,69 @@ struct Manifest {
     genesis_hash: String,
     profile: String,
     pool_types: Vec<i32>,
+    #[serde(default)]
     chunk_size: u64,
+    #[serde(default)]
+    chunk_sets: Vec<ChunkSet>,
     first_height: u64,
     published_through: u64,
+    #[serde(default)]
     indexes: Vec<IndexRef>,
     subtree_roots: Option<[Option<ObjectRef>; 3]>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct ChunkSet {
+    chunk_size: u64,
+    indexes: Vec<IndexRef>,
+}
+
+impl Manifest {
+    fn plan(&self, start: u64, end: u64) -> Result<Vec<SourceSegment>, CdnError> {
+        if self.format_version < MULTI_SIZE_FORMAT_VERSION {
+            return plan_source_segments(start, end, self.first_height, self.published_through + 1, self.chunk_size);
+        }
+
+        let mut segments = Vec::new();
+        let mut cursor = start;
+        while cursor < end {
+            let mut next_start = end;
+            let mut selected = None;
+            for set in &self.chunk_sets {
+                let index = set.indexes.partition_point(|index| index.end_height_exclusive <= cursor);
+                let Some(page) = set.indexes.get(index) else { continue };
+                if cursor < page.start_height {
+                    next_start = next_start.min(page.start_height);
+                } else if selected.is_none_or(|(size, _): (u64, u64)| size < set.chunk_size) {
+                    let chunk_start = cursor - (cursor - page.start_height) % set.chunk_size;
+                    selected = Some((set.chunk_size, chunk_start));
+                }
+            }
+            let segment = match selected {
+                Some((size, chunk_start)) => SourceSegment::Cdn {
+                    start: cursor,
+                    end_exclusive: end.min(chunk_start + size),
+                    chunk_start,
+                    chunk_end_exclusive: chunk_start + size,
+                },
+                None => SourceSegment::Lightwalletd { start: cursor, end_exclusive: next_start },
+            };
+            cursor = match segment {
+                SourceSegment::Cdn { end_exclusive, .. } | SourceSegment::Lightwalletd { end_exclusive, .. } => end_exclusive,
+            };
+            segments.push(segment);
+        }
+        Ok(segments)
+    }
+
+    fn index_for_chunk(&self, start: u64, end: u64) -> Option<&IndexRef> {
+        let indexes = if self.format_version == MULTI_SIZE_FORMAT_VERSION {
+            &self.chunk_sets.iter().find(|set| set.chunk_size == end - start)?.indexes
+        } else {
+            &self.indexes
+        };
+        indexes.iter().find(|index| index.start_height <= start && index.end_height_exclusive >= end)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -301,12 +362,8 @@ impl CdnFallbackBlockSource {
         ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
         <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
     {
-        let (first_height, published_end, chunk_size) = {
-            let manifest = self.manifest.as_ref().ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?;
-            (manifest.first_height, manifest.published_through.saturating_add(1), manifest.chunk_size)
-        };
-
-        let segments = plan_source_segments(start, end_exclusive, first_height, published_end, chunk_size)?;
+        let manifest = self.manifest.as_ref().ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?;
+        let segments = manifest.plan(start, end_exclusive)?;
         let capacity = usize::try_from(end_exclusive - start).map_err(|_| CdnError::Invalid("requested range is too large".to_owned()))?;
         let mut blocks = Vec::with_capacity(capacity);
         let mut segment_index = 0;
@@ -415,19 +472,13 @@ impl CdnFallbackBlockSource {
     }
 
     async fn prepare_chunk(&mut self, chunk_start: u64, chunk_end: u64) -> Result<ChunkRef, CdnError> {
-        let index_path = self
-            .manifest
-            .as_ref()
+        let index_ref = self.manifest.as_ref()
             .ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?
-            .indexes
-            .iter()
-            .find(|index| index.start_height <= chunk_start && index.end_height_exclusive >= chunk_end)
-            .ok_or_else(|| CdnError::Invalid(format!("no index covers chunk [{chunk_start}, {chunk_end})")))?
-            .path
-            .clone();
-
+            .index_for_chunk(chunk_start, chunk_end)
+            .ok_or_else(|| CdnError::Invalid(format!("no index covers chunk [{chunk_start}, {chunk_end})")))?;
+        let index_path = index_ref.path.clone();
         if !self.indexes.contains_key(&index_path) {
-            let index = self.load_index(&index_path).await?;
+            let index = self.load_index(index_ref, chunk_end - chunk_start).await?;
             self.indexes.insert(index_path.clone(), index);
         }
 
@@ -443,19 +494,14 @@ impl CdnFallbackBlockSource {
             .ok_or_else(|| CdnError::Invalid(format!("index has no chunk [{chunk_start}, {chunk_end})")))
     }
 
-    async fn load_index(&self, path: &str) -> Result<ChunkIndex, CdnError> {
+    async fn load_index(&self, index_ref: &IndexRef, chunk_size: u64) -> Result<ChunkIndex, CdnError> {
         let config = self.config.as_ref().expect("checked by caller");
         let manifest = self.manifest.as_ref().ok_or_else(|| CdnError::Invalid("manifest was not loaded".to_owned()))?;
-        let index_ref = manifest
-            .indexes
-            .iter()
-            .find(|index| index.path == path)
-            .ok_or_else(|| CdnError::Invalid(format!("unknown index path {path}")))?;
-        let url = join_object_url(&config.base_url, self.network, path)?;
+        let url = join_object_url(&config.base_url, self.network, &index_ref.path)?;
         let bytes = fetch_bytes(&url, config.request_timeout, MAX_INDEX_BYTES).await?;
         verify_sha256(&bytes, &index_ref.sha256, "index")?;
         let index: ChunkIndex = serde_json::from_slice(&bytes).map_err(|error| CdnError::Invalid(format!("index JSON: {error}")))?;
-        validate_index(&index, index_ref, manifest)?;
+        validate_index(&index, index_ref, manifest, chunk_size)?;
         Ok(index)
     }
 
@@ -782,7 +828,7 @@ where
 }
 
 fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError> {
-    if !matches!(manifest.format_version, FORMAT_VERSION | INDEX_FORMAT_VERSION) {
+    if !matches!(manifest.format_version, FORMAT_VERSION | INDEX_FORMAT_VERSION | MULTI_SIZE_FORMAT_VERSION) {
         return Err(CdnError::Unsupported(format!("manifest format version {}", manifest.format_version)));
     }
     if manifest.network != network {
@@ -792,9 +838,6 @@ fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError>
         return Err(CdnError::Unsupported("manifest does not provide the shielded-default profile".to_owned()));
     }
     validate_hash_text(&manifest.genesis_hash, "manifest genesis")?;
-    if manifest.chunk_size == 0 {
-        return Err(CdnError::Invalid("manifest chunk size is zero".to_owned()));
-    }
     if manifest.first_height > manifest.published_through {
         return Err(CdnError::Invalid("manifest published range is empty".to_owned()));
     }
@@ -802,15 +845,55 @@ fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError>
         .published_through
         .checked_add(1)
         .ok_or_else(|| CdnError::Invalid("manifest published range overflows".to_owned()))?;
-    if !manifest.first_height.is_multiple_of(manifest.chunk_size) || !published_end.is_multiple_of(manifest.chunk_size) {
+    if manifest.format_version < MULTI_SIZE_FORMAT_VERSION
+        && (manifest.chunk_size == 0
+            || !manifest.first_height.is_multiple_of(manifest.chunk_size)
+            || !published_end.is_multiple_of(manifest.chunk_size))
+    {
         return Err(CdnError::Invalid("manifest published range is not chunk-aligned".to_owned()));
     }
-    if manifest.format_version == INDEX_FORMAT_VERSION {
+    if manifest.format_version >= INDEX_FORMAT_VERSION {
         let directories = manifest.subtree_roots.as_ref().ok_or_else(|| CdnError::Invalid("missing subtree root directories".to_owned()))?;
         for directory in directories.iter().flatten() {
             validate_object_path(&directory.path)?;
             validate_sha256_text(&directory.sha256, "subtree root directory")?;
         }
+    }
+    if manifest.format_version == MULTI_SIZE_FORMAT_VERSION {
+        let mut sizes = std::collections::BTreeSet::new();
+        let mut ranges = Vec::new();
+        for set in &manifest.chunk_sets {
+            if set.chunk_size == 0 || !sizes.insert(set.chunk_size) {
+                return Err(CdnError::Invalid("invalid or duplicate chunk size".to_owned()));
+            }
+            let mut previous_end = manifest.first_height;
+            for index in &set.indexes {
+                validate_object_path(&index.path)?;
+                validate_sha256_text(&index.sha256, "index")?;
+                if index.start_height < previous_end
+                    || index.start_height >= index.end_height_exclusive
+                    || index.end_height_exclusive > published_end
+                    || !(index.end_height_exclusive - index.start_height).is_multiple_of(set.chunk_size)
+                    || !index.path.starts_with(&format!("indexes/{}/", set.chunk_size))
+                {
+                    return Err(CdnError::Invalid("invalid v3 index range or path".to_owned()));
+                }
+                previous_end = index.end_height_exclusive;
+                ranges.push((index.start_height, index.end_height_exclusive));
+            }
+        }
+        ranges.sort_unstable();
+        let mut covered = manifest.first_height;
+        for (start, end) in ranges {
+            if start > covered {
+                break;
+            }
+            covered = covered.max(end);
+        }
+        if covered != published_end {
+            return Err(CdnError::Invalid("v3 indexes do not cover the published range".to_owned()));
+        }
+        return Ok(());
     }
     let mut next = manifest.first_height;
     for index in &manifest.indexes {
@@ -833,7 +916,7 @@ fn validate_manifest(manifest: &Manifest, network: &str) -> Result<(), CdnError>
     Ok(())
 }
 
-fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, manifest: &Manifest) -> Result<(), CdnError> {
+fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, manifest: &Manifest, chunk_size: u64) -> Result<(), CdnError> {
     if index.format_version != manifest.format_version || index.network != manifest.network || index.profile != PROFILE {
         return Err(CdnError::Invalid("index metadata mismatch".to_owned()));
     }
@@ -852,9 +935,14 @@ fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, manifest: &Manifest)
         {
             return Err(CdnError::Invalid("index contains an invalid chunk range".to_owned()));
         }
-        if index.format_version == INDEX_FORMAT_VERSION {
-            if chunk.start_height != next || chunk.end_height_exclusive - chunk.start_height != manifest.chunk_size {
-                return Err(CdnError::Invalid("v2 index chunk ranges do not match the manifest".to_owned()));
+        if index.format_version >= INDEX_FORMAT_VERSION {
+            if chunk.start_height != next || chunk.end_height_exclusive - chunk.start_height != chunk_size {
+                return Err(CdnError::Invalid("index chunk ranges do not match the manifest".to_owned()));
+            }
+            if index.format_version == MULTI_SIZE_FORMAT_VERSION
+                && !chunk.path.starts_with(&format!("chunks/{chunk_size}/"))
+            {
+                return Err(CdnError::Invalid("v3 chunk path does not match its size".to_owned()));
             }
             let tree_state = chunk.tree_state.as_ref().ok_or_else(|| CdnError::Invalid("index chunk is missing its TreeState".to_owned()))?;
             validate_object_path(&tree_state.path)?;
@@ -862,8 +950,8 @@ fn validate_index(index: &ChunkIndex, index_ref: &IndexRef, manifest: &Manifest)
         }
         next = chunk.end_height_exclusive;
     }
-    if index.format_version == INDEX_FORMAT_VERSION && next != index.end_height_exclusive {
-        return Err(CdnError::Invalid("chunks do not cover the v2 index range".to_owned()));
+    if index.format_version >= INDEX_FORMAT_VERSION && next != index.end_height_exclusive {
+        return Err(CdnError::Invalid("chunks do not cover the index range".to_owned()));
     }
     Ok(())
 }
@@ -1020,7 +1108,7 @@ pub(crate) static HISTORY_FIXTURE: std::sync::OnceLock<BTreeMap<String, Vec<u8>>
 #[cfg(not(target_arch = "wasm32"))]
 async fn fetch_bytes(_url: &str, _timeout: Duration, _max_bytes: usize) -> Result<Vec<u8>, CdnError> {
     #[cfg(test)]
-    if let Some(path) = _url.strip_prefix("https://history.fixture.invalid/compact-blocks/v2/") {
+    if let Some(path) = _url.strip_prefix("https://history.fixture.invalid/compact-blocks/") {
         return HISTORY_FIXTURE
             .get()
             .and_then(|objects| objects.get(path))
@@ -1380,6 +1468,50 @@ mod tests {
     }
 
     #[test]
+    fn plans_v3_from_actual_page_boundaries() {
+        let first = 99_700;
+        let boundary = 100_300;
+        let cutoff = 100_800;
+        let page = |size, start, end| IndexRef {
+            start_height: start,
+            end_height_exclusive: end,
+            path: format!("indexes/{size}/{start}-{end}.json"),
+            sha256: "00".repeat(32),
+        };
+        let manifest = Manifest {
+            format_version: MULTI_SIZE_FORMAT_VERSION,
+            network: "main".into(),
+            genesis_hash: "00".repeat(32),
+            profile: PROFILE.into(),
+            pool_types: vec![],
+            chunk_size: 0,
+            chunk_sets: vec![
+                ChunkSet { chunk_size: 100, indexes: vec![page(100, cutoff - 200, cutoff)] },
+                ChunkSet { chunk_size: 300, indexes: vec![page(300, first, boundary), page(300, boundary, cutoff - 200)] },
+            ],
+            first_height: first,
+            published_through: cutoff - 1,
+            indexes: vec![],
+            subtree_roots: Some([None, None, None]),
+        };
+        validate_manifest(&manifest, "main").unwrap();
+        assert_eq!(
+            manifest.plan(100_250, 100_850).unwrap(),
+            [
+                SourceSegment::Cdn { start: 100_250, end_exclusive: 100_300, chunk_start: 100_000, chunk_end_exclusive: 100_300 },
+                SourceSegment::Cdn { start: 100_300, end_exclusive: 100_600, chunk_start: 100_300, chunk_end_exclusive: 100_600 },
+                SourceSegment::Cdn { start: 100_600, end_exclusive: 100_700, chunk_start: 100_600, chunk_end_exclusive: 100_700 },
+                SourceSegment::Cdn { start: 100_700, end_exclusive: 100_800, chunk_start: 100_700, chunk_end_exclusive: 100_800 },
+                SourceSegment::Lightwalletd { start: 100_800, end_exclusive: 100_850 },
+            ],
+        );
+
+        let mut missing_page = manifest;
+        missing_page.chunk_sets[1].indexes.remove(1);
+        assert!(validate_manifest(&missing_page, "main").is_err());
+    }
+
+    #[test]
     fn rejects_manifest_height_overflow() {
         let manifest = Manifest {
             format_version: FORMAT_VERSION,
@@ -1388,6 +1520,7 @@ mod tests {
             profile: PROFILE.to_owned(),
             pool_types: vec![],
             chunk_size: 1,
+            chunk_sets: vec![],
             first_height: 0,
             published_through: u64::MAX,
             indexes: vec![],

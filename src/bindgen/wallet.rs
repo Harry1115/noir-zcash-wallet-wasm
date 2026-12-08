@@ -130,7 +130,7 @@ export interface ConfirmationsPolicy {
 }
 
 export interface CompactBlockCdnOptions {
-    /** Dataset root, such as compact-blocks/v1 or compact-blocks/v2. */
+    /** Dataset root, such as compact-blocks/v2 or compact-blocks/v3. */
     baseUrl: string;
     /** Per-request timeout. Defaults to 30000. */
     requestTimeoutMs?: number;

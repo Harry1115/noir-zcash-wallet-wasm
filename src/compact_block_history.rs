@@ -65,13 +65,20 @@ impl HistoricalSource {
         let mut source = CdnFallbackBlockSource::new(network, Some(config), BlockDownloadOptions::default());
         source.load_manifest().await?;
         let manifest = source.manifest.as_ref().expect("manifest was loaded");
-        if manifest.format_version != INDEX_FORMAT_VERSION {
-            return Err(CdnError::Unsupported(format!("history requires v2 manifest, got {}", manifest.format_version)));
+        if manifest.format_version < INDEX_FORMAT_VERSION {
+            return Err(CdnError::Unsupported(format!("history requires a v2 or newer manifest, got {}", manifest.format_version)));
         }
         if manifest.published_through >= u64::from(u32::MAX) {
             return Err(invalid("history coverage exceeds the height limit"));
         }
         Ok(Self { source, roots: None, predecessor: None, last_chunk: None })
+    }
+
+    pub(crate) fn timing_path(&self) -> &'static str {
+        match self.source.manifest.as_ref().expect("manifest was loaded").format_version {
+            MULTI_SIZE_FORMAT_VERSION => "cdn_v3",
+            _ => "cdn_v2",
+        }
     }
 
     pub(crate) fn coverage_end(&self, start: BlockHeight) -> Option<BlockHeight> {
@@ -97,7 +104,7 @@ impl HistoricalSource {
         if self.roots.is_none() {
             let mut roots = [vec![], vec![], vec![]];
             let manifest = self.source.manifest.as_ref().expect("manifest was loaded");
-            let directories = manifest.subtree_roots.as_ref().expect("v2 manifest has root directories");
+            let directories = manifest.subtree_roots.as_ref().expect("history manifest has root directories");
             for (directory, roots) in directories.iter().zip(&mut roots) {
                 let Some(directory) = directory else {
                     continue;
@@ -163,33 +170,37 @@ impl HistoricalSource {
         if start >= end || start == 0 || start < manifest.first_height || end - 1 > manifest.published_through {
             return Err(invalid("requested range is outside verified history"));
         }
-        let size = manifest.chunk_size;
-        let first_chunk = start / size * size;
         let cached_chunk = self.last_chunk.as_ref();
         let mut chunk_refs = Vec::new();
-        for chunk_start in (first_chunk..end).step_by(size as usize) {
-            // A partial last chunk can also contain the start of the next range.
-            let chunk_ref = if cached_chunk.is_some_and(|(chunk, _)| chunk.start_height == chunk_start) {
+        for segment in manifest.plan(start, end)? {
+            let SourceSegment::Cdn { start, end_exclusive, chunk_start, chunk_end_exclusive } = segment else {
+                return Err(invalid("history plan contains a gap"));
+            };
+            let chunk_ref = if cached_chunk.is_some_and(|(chunk, _)| {
+                chunk.start_height == chunk_start && chunk.end_height_exclusive == chunk_end_exclusive
+            }) {
                 None
             } else {
-                Some(self.source.prepare_chunk(chunk_start, chunk_start + size).await?)
+                Some(self.source.prepare_chunk(chunk_start, chunk_end_exclusive).await?)
             };
-            chunk_refs.push(chunk_ref);
+            chunk_refs.push((start, end_exclusive, chunk_ref));
         }
 
         let config = self.source.config.as_ref().expect("historical source has CDN config");
         let network = self.source.network;
         let genesis = self.source.expected_genesis_hash()?;
         let downloads = stream::iter(chunk_refs)
-            .map(|chunk_ref| {
+            .map(|(start, end, chunk_ref)| {
                 let genesis = &genesis;
                 async move {
-                    let Some(chunk_ref) = chunk_ref else {
-                        return Ok::<_, CdnError>(cached_chunk.expect("chunk is cached").clone());
+                    let (chunk, tree_state) = match chunk_ref {
+                        Some(chunk_ref) => {
+                            let chunk = fetch_prepared_chunk(config, network, genesis, &chunk_ref).await?;
+                            (chunk, chunk_ref.tree_state.expect("history index has a TreeState"))
+                        }
+                        None => cached_chunk.expect("chunk is cached").clone(),
                     };
-                    let chunk = fetch_prepared_chunk(config, network, genesis, &chunk_ref).await?;
-                    let tree_state = chunk_ref.tree_state.expect("v2 index has a TreeState for every chunk");
-                    Ok((chunk, tree_state))
+                    Ok::<_, CdnError>((start, end, chunk, tree_state))
                 }
             })
             .buffered(config.max_concurrent_chunk_requests);
@@ -201,25 +212,29 @@ impl HistoricalSource {
             // The buffer yields chunks in height order even when responses arrive out of order.
             futures_util::pin_mut!(downloads);
             while let Some(result) = downloads.next().await {
-                let (chunk, tree_state) = result?;
-                if chunk.start_height == first_chunk {
-                    checkpoint = Some(tree_state.clone());
-                }
-                if chunk.end_height_exclusive >= end {
-                    blocks.extend(chunk.blocks.iter().cloned());
+                let (segment_start, segment_end, mut chunk, tree_state) = result?;
+                let from = if checkpoint.is_none() {
+                    checkpoint = Some((chunk.start_height, tree_state.clone()));
+                    0
+                } else {
+                    (segment_start - chunk.start_height) as usize
+                };
+                let to = (segment_end - chunk.start_height) as usize;
+                if segment_end == end && chunk.end_height_exclusive > end {
+                    blocks.extend_from_slice(&chunk.blocks[from..to]);
                     last_chunk = Some((chunk, tree_state));
                 } else {
-                    blocks.extend(chunk.blocks);
+                    blocks.extend(chunk.blocks.drain(from..to));
                 }
             }
         }
-        validate_sequence(&blocks, first_chunk, first_chunk + blocks.len() as u64, None)?;
+        let (first_chunk, checkpoint) = checkpoint.ok_or_else(|| invalid("history plan contains no chunks"))?;
+        validate_sequence(&blocks, first_chunk, end, None)?;
         let offset = (start - first_chunk) as usize;
         let mut frontier_time = Duration::ZERO;
         let tree = match &self.predecessor {
             Some(tree) if tree.height == start - 1 => tree.clone(),
             _ => {
-                let checkpoint = checkpoint.expect("first chunk was loaded");
                 let bytes = self.object(&checkpoint, MAX_TREE_BYTES).await?;
                 let tree = service::TreeState::decode(bytes.as_slice()).map_err(|error| invalid(error.to_string()))?;
                 let state = tree.to_chain_state().map_err(|error| invalid(error.to_string()))?;
@@ -233,7 +248,6 @@ impl HistoricalSource {
                 tree
             }
         };
-        blocks.truncate((end - first_chunk) as usize);
         blocks.drain(..offset);
         let state = tree.to_chain_state().map_err(|error| invalid(error.to_string()))?;
         validate_sequence(&blocks, start, end, Some(state.block_hash()))?;

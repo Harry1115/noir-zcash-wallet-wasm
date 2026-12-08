@@ -897,7 +897,9 @@ async fn verifies_the_scanned_chain_before_filling_an_earlier_gap() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn v2_history_scans_and_replays_then_syncs_the_rpc_tail() {
+fn cdn_history_scans_and_replays_then_syncs_the_rpc_tail() {
+    use crate::compact_block_source::HISTORY_FIXTURE;
+
     // The unoptimized native sync futures exceed the test harness's default stack.
     std::thread::Builder::new()
         .stack_size(4 * 1024 * 1024)
@@ -906,7 +908,16 @@ fn v2_history_scans_and_replays_then_syncs_the_rpc_tail() {
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(check_v2_history_and_rpc_tail());
+                .block_on(async {
+                    HISTORY_FIXTURE.get_or_init(|| {
+                        let mut objects = history_fixture(2);
+                        objects.extend(history_fixture(3));
+                        objects
+                    });
+                    for version in [2, 3] {
+                        check_cdn_history_and_rpc_tail(version).await;
+                    }
+                });
         })
         .unwrap()
         .join()
@@ -914,77 +925,110 @@ fn v2_history_scans_and_replays_then_syncs_the_rpc_tail() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn check_v2_history_and_rpc_tail() {
-    use crate::compact_block_source::{CompactBlockCdnConfig, CompactBlockChunk, HISTORY_FIXTURE};
+fn history_fixture(version: u8) -> std::collections::BTreeMap<String, Vec<u8>> {
+    use crate::compact_block_source::CompactBlockChunk;
     use serde_json::json;
     use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let start = u64::from(BIRTHDAY);
+    let end = start + 6;
+    let mut objects = BTreeMap::new();
+    let object = |objects: &mut BTreeMap<String, Vec<u8>>, path: &str, bytes: Vec<u8>| {
+        let sha = hex::encode(Sha256::digest(&bytes));
+        objects.insert(format!("v{version}/main/shielded-default/{path}"), bytes);
+        json!({"path":path, "sha256":sha})
+    };
+    let sizes: &[(u8, &[u8])] = if version == 2 {
+        &[(2, &[0, 2, 4])]
+    } else {
+        // Include smaller chunks that overlap the large chunk. Corrupt them below
+        // so that the scan can succeed only if it selects the large chunk.
+        &[(4, &[0]), (2, &[0, 2, 4])]
+    };
+    let mut sets = Vec::new();
+    for &(size, offsets) in sizes {
+        let mut chunks = Vec::new();
+        for &offset in offsets {
+            let chunk_start = start + u64::from(offset);
+            let chunk_end = chunk_start + u64::from(size);
+            let first_hash = vec![offset + 1; 32];
+            let last_hash = vec![offset + size; 32];
+            let chunk = CompactBlockChunk {
+                format_version: 1,
+                network: "main".into(),
+                profile: "shielded-default".into(),
+                genesis_hash: vec![0; 32],
+                start_height: chunk_start,
+                end_height_exclusive: chunk_end,
+                first_block_hash: first_hash.clone(),
+                last_block_hash: last_hash.clone(),
+                blocks: (offset..offset + size)
+                    .map(|i| empty_range_block(BIRTHDAY + u32::from(i), i + 1, i))
+                    .collect(),
+            }
+            .encode_to_vec();
+            let length = chunk.len();
+            let path = if version == 2 { format!("chunks/{offset}.pb") } else { format!("chunks/{size}/{offset}.pb") };
+            let block_ref = object(&mut objects, &path, chunk);
+            let mut tree = empty_range_anchor(BIRTHDAY + u32::from(offset) - 1, offset);
+            tree.network = "main".into();
+            let state = object(&mut objects, &format!("tree-states/{offset}.pb"), tree.encode_to_vec());
+            chunks.push(json!({
+                "start_height":chunk_start, "end_height_exclusive":chunk_end,
+                "path":block_ref["path"], "sha256":block_ref["sha256"], "uncompressed_size":length,
+                "first_block_hash":hex::encode(first_hash), "last_block_hash":hex::encode(last_hash),
+                "tree_state":state
+            }));
+            if version == 3 && size == 2 && offset < 4 {
+                objects.get_mut(&format!("v3/main/shielded-default/{path}")).unwrap()[0] ^= 1;
+            }
+        }
+        let index_start = start + u64::from(offsets[0]);
+        let index_end = start + u64::from(offsets.last().unwrap() + size);
+        let index = serde_json::to_vec(&json!({
+            "format_version":version, "network":"main", "profile":"shielded-default",
+            "start_height":index_start, "end_height_exclusive":index_end, "chunks":chunks
+        }))
+        .unwrap();
+        let index_path = if version == 2 { "indexes/index.json".into() } else { format!("indexes/{size}/index.json") };
+        let mut index_ref = object(&mut objects, &index_path, index);
+        index_ref["start_height"] = json!(index_start);
+        index_ref["end_height_exclusive"] = json!(index_end);
+        sets.push(json!({"chunk_size":size, "indexes":[index_ref]}));
+    }
+    let mut manifest = json!({
+        "format_version":version,"network":"main","genesis_hash":hex::encode([0;32]),
+        "profile":"shielded-default","pool_types":[],"first_height":start,
+        "published_through":end-1,"subtree_roots":[null,null,null]
+    });
+    if version == 2 {
+        manifest["chunk_size"] = json!(2);
+        manifest["indexes"] = sets.remove(0)["indexes"].clone();
+    } else {
+        manifest["chunk_sets"] = json!(sets);
+    }
+    objects.insert(format!("v{version}/main/shielded-default/manifest.json"), serde_json::to_vec(&manifest).unwrap());
+    let mut broken: BTreeMap<_, _> = objects.iter().map(|(path, bytes)| {
+        let (version, path) = path.split_once('/').unwrap();
+        (format!("{version}/corrupt/{path}"), bytes.clone())
+    }).collect();
+    let corrupt_path = if version == 2 { "chunks/2.pb" } else { "chunks/4/0.pb" };
+    broken.get_mut(&format!("v{version}/corrupt/main/shielded-default/{corrupt_path}")).unwrap()[0] ^= 1;
+    objects.append(&mut broken);
+    objects
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn check_cdn_history_and_rpc_tail(version: u8) {
+    use crate::compact_block_source::CompactBlockCdnConfig;
 
     let (mut wallet, _, _) = fixture();
     queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
     let initial = bytes(&*wallet.db.read().await);
-    let start = u64::from(BIRTHDAY);
-    let chunk_size = 2u8;
-    let end = start + 3 * u64::from(chunk_size);
-    let mut objects = std::collections::BTreeMap::new();
-    let object = |objects: &mut std::collections::BTreeMap<String, Vec<u8>>, path: &str, bytes: Vec<u8>| {
-        let sha = hex::encode(Sha256::digest(&bytes));
-        objects.insert(format!("main/shielded-default/{path}"), bytes);
-        json!({"path":path, "sha256":sha})
-    };
-    let mut chunks = Vec::new();
-    for offset in [0, chunk_size, 2 * chunk_size] {
-        let chunk_start = start + u64::from(offset);
-        let chunk_end = chunk_start + u64::from(chunk_size);
-        let first_hash = vec![offset + 1; 32];
-        let last_hash = vec![offset + chunk_size; 32];
-        let chunk = CompactBlockChunk {
-            format_version: 1,
-            network: "main".into(),
-            profile: "shielded-default".into(),
-            genesis_hash: vec![0; 32],
-            start_height: chunk_start,
-            end_height_exclusive: chunk_end,
-            first_block_hash: first_hash.clone(),
-            last_block_hash: last_hash.clone(),
-            blocks: (offset..offset + chunk_size)
-                .map(|i| empty_range_block(BIRTHDAY + u32::from(i), i + 1, i))
-                .collect(),
-        }
-        .encode_to_vec();
-        let size = chunk.len();
-        let block_ref = object(&mut objects, &format!("chunks/{offset}.pb"), chunk);
-        let mut tree = empty_range_anchor(BIRTHDAY + u32::from(offset) - 1, offset);
-        tree.network = "main".into();
-        let state = object(&mut objects, &format!("tree-states/{offset}.pb"), tree.encode_to_vec());
-        chunks.push(json!({
-            "start_height":chunk_start, "end_height_exclusive":chunk_end,
-            "path":block_ref["path"], "sha256":block_ref["sha256"], "uncompressed_size":size,
-            "first_block_hash":hex::encode(first_hash), "last_block_hash":hex::encode(last_hash),
-            "tree_state":state
-        }));
-    }
-    let index = serde_json::to_vec(&json!({
-        "format_version":2, "network":"main", "profile":"shielded-default",
-        "start_height":start, "end_height_exclusive":end,
-        "chunks":chunks
-    }))
-    .unwrap();
-    let mut index_ref = object(&mut objects, "indexes/index.json", index);
-    index_ref["start_height"] = json!(start);
-    index_ref["end_height_exclusive"] = json!(end);
-    let manifest = serde_json::to_vec(&json!({
-        "format_version":2,"network":"main","genesis_hash":hex::encode([0;32]),
-        "profile":"shielded-default","pool_types":[],"chunk_size":chunk_size,"first_height":start,
-        "published_through":end-1,"indexes":[index_ref],
-        "subtree_roots":[null,null,null]
-    }))
-    .unwrap();
-    objects.insert("main/shielded-default/manifest.json".into(), manifest);
-    let mut broken: std::collections::BTreeMap<_, _> = objects.iter().map(|(path, bytes)| (format!("corrupt/{path}"), bytes.clone())).collect();
-    broken.get_mut("corrupt/main/shielded-default/chunks/2.pb").unwrap()[0] ^= 1;
-    objects.append(&mut broken);
-    HISTORY_FIXTURE.set(objects).unwrap();
-    wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2".into(), None, None, None).unwrap());
+    let end = u64::from(BIRTHDAY) + 6;
+    let base_url = format!("https://history.fixture.invalid/compact-blocks/v{version}");
+    wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(base_url.clone(), None, None, None).unwrap());
 
     let rpc = HistoryRpc::default();
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
@@ -1032,7 +1076,7 @@ async fn check_v2_history_and_rpc_tail() {
 
     let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
     *wallet.db.write().await = restored;
-    wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2/corrupt".into(), None, None, None).unwrap());
+    wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(format!("{base_url}/corrupt"), None, None, None).unwrap());
     let requests_before_corrupt_chunk = rpc.2.load(std::sync::atomic::Ordering::Relaxed);
     assert!(Box::pin(wallet.prepare_historical_batch(3, false, true, None)).await.unwrap().is_none());
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);

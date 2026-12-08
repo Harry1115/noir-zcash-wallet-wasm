@@ -1435,6 +1435,7 @@ where
         };
         let start = suggested.block_range().start;
         let source = session.source.as_mut().expect("history source was initialized");
+        let timing_path = source.timing_path();
         let Some(coverage_end) = source.coverage_end(start) else {
             return Ok(None);
         };
@@ -1525,7 +1526,7 @@ where
                 if let Some(t) = timings {
                     *t = timing.benchmark_stages();
                 }
-                timing.log("cdn_v2", &range, started);
+                timing.log(timing_path, &range, started);
                 Ok(Some(batch))
             }
             Ok(None) => Ok(None),
