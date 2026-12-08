@@ -3487,6 +3487,7 @@ dependencies = [
  "tonic",
  "tonic-web-wasm-client",
  "tracing",
+ "web-time",
 ]
 
 [[package]]

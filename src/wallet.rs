@@ -38,7 +38,7 @@ use tonic::{
 };
 use tonic_web_wasm_client::LightwalletdRpc;
 use transparent::address::TransparentAddress;
-use web_time::Instant;
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 use zcash_address::ZcashAddress;
 use zcash_client_backend::data_api::error::Error as WalletError;
 use zcash_client_backend::data_api::wallet::decrypt_and_store_transaction;
@@ -77,6 +77,33 @@ use zip32::fingerprint::SeedFingerprint;
 
 use zcash_client_backend::data_api::chain::BlockCache;
 use zcash_client_memory::{MemBlockCache, MemoryWalletDb};
+
+// Measure in the caller so instrumentation does not wrap the sync futures in another future.
+macro_rules! time_sync_stage {
+    ($scope:literal, $stage:literal, $work:expr) => {{
+        let started = Instant::now();
+        let result = $work;
+        log_sync_stage(
+            $scope,
+            $stage,
+            started,
+            result.as_ref().err().map_or("success", |_| "error"),
+            result.as_ref().err(),
+        );
+        result
+    }};
+    (interruptible $scope:literal, $stage:literal, $work:expr) => {{
+        let started = Instant::now();
+        let result = $work;
+        let outcome = match &result {
+            Ok(Some(_)) => "success",
+            Ok(None) => "interrupted",
+            Err(_) => "error",
+        };
+        log_sync_stage($scope, $stage, started, outcome, result.as_ref().err());
+        result
+    }};
+}
 
 #[cfg(all(target_arch = "wasm32", debug_assertions))]
 mod browser_fixture;
@@ -644,6 +671,24 @@ impl SyncBatchTiming {
     }
 }
 
+fn log_sync_stage(scope: &str, stage: &str, started: Instant, outcome: &str, error: Option<&Error>) {
+    let rpc_code = match error {
+        Some(Error::Grpc(status)) => Some(status.code()),
+        _ => None,
+    };
+    tracing::info!(
+        target: "zcash_sync_timing",
+        scope,
+        stage,
+        success = outcome == "success",
+        outcome,
+        rpc_code = ?rpc_code,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        end_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+        "[SYNC STAGE TIMING]"
+    );
+}
+
 async fn fetch_tree_state<T>(
     client: &mut CompactTxStreamerClient<T>,
     network: Network,
@@ -716,27 +761,32 @@ where
 {
     use zcash_client_backend::proto::service::BlockId;
 
-    let tree_state = fetch_tree_state(&mut client, network, range.start - 1, timeout).await?;
+    let tree_state = time_sync_stage!("regular", "tree_state", fetch_tree_state(&mut client, network, range.start - 1, timeout).await)?;
     let chain_state = tree_state
         .to_chain_state()
         .map_err(|error| Error::Generic(format!("Failed to parse ChainState: {error}")))?;
-    let blocks = block_source
-        .get_block_range(
-            &mut client,
-            service::BlockRange {
-                start: Some(BlockId {
-                    height: range.start.into(),
-                    ..Default::default()
-                }),
-                end: Some(BlockId {
-                    height: (range.end - 1).into(),
-                    ..Default::default()
-                }),
-                pool_types: vec![],
-            },
-            Some(chain_state.block_hash()),
-        )
-        .await?;
+    let blocks = time_sync_stage!(
+        "regular",
+        "block_range",
+        block_source
+            .get_block_range(
+                &mut client,
+                service::BlockRange {
+                    start: Some(BlockId {
+                        height: range.start.into(),
+                        ..Default::default()
+                    }),
+                    end: Some(BlockId {
+                        height: (range.end - 1).into(),
+                        ..Default::default()
+                    }),
+                    pool_types: vec![],
+                },
+                Some(chain_state.block_hash()),
+            )
+            .await
+            .map_err(Error::from)
+    )?;
     Ok(SyncBatchDownload {
         tree_state,
         chain_state,
@@ -2214,11 +2264,19 @@ where
         let result = self
             .with_lightwalletd(async |mut client, _, _| {
                 let mut db = self.db.write().await;
-                let tip_height = self.refresh_chain_tip(&mut client, &mut *db).await?;
+                let tip_height = time_sync_stage!("session", "chain_tip", self.refresh_chain_tip(&mut client, &mut *db).await)?;
                 if !using_history {
-                    self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await?;
+                    time_sync_stage!(
+                        "session",
+                        "subtree_roots",
+                        self.do_update_subtree_roots(&mut client, &mut *db, tip_height).await
+                    )?;
                 }
-                self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db).await
+                time_sync_stage!(
+                    "session",
+                    "transparent_utxos",
+                    self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db).await
+                )
             })
             .await;
         if result.is_err()
@@ -2230,12 +2288,16 @@ where
     }
 
     async fn refresh_chain_tip(&self, client: &mut CompactTxStreamerClient<T>, db: &mut W) -> Result<BlockHeight, Error> {
+        let tip_height = self.fetch_chain_tip(client).await?;
+        db.update_chain_tip(tip_height)?;
+        Ok(tip_height)
+    }
+
+    async fn fetch_chain_tip(&self, client: &mut CompactTxStreamerClient<T>) -> Result<BlockHeight, Error> {
         let response = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_latest_block(service::ChainSpec::default()))
             .await
             .map_err(|_| chain_data_call_timed_out("the chain tip"))??;
-        let tip_height = response.get_ref().height.try_into().map_err(|_| Error::Generic("Invalid tip height".into()))?;
-        db.update_chain_tip(tip_height)?;
-        Ok(tip_height)
+        response.get_ref().height.try_into().map_err(|_| Error::Generic("Invalid tip height".into()))
     }
 
     /// Optimized journal-aware batch: identical to [`prepare_sync_batch`] but uses
@@ -2370,7 +2432,6 @@ where
         T: 'static,
     {
         use zcash_client_backend::data_api::scanning::{ScanPriority, ScanRange};
-        use zcash_client_backend::proto::service;
 
         #[cfg(target_arch = "wasm32")]
         let signal = interruption.as_ref().map(|context| context.signal);
@@ -2390,20 +2451,16 @@ where
         let mut has_unjournaled_changes = refresh;
 
         let tip_height = if refresh {
-            let tip = await_sync_stage(
-                async {
-                    tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_latest_block(service::ChainSpec::default()))
-                        .await
-                        .map_err(|_| chain_data_call_timed_out("the chain tip"))??
-                        .get_ref()
-                        .height
-                        .try_into()
-                        .map_err(|_| Error::Generic("Invalid tip height".into()))
-                },
-                #[cfg(target_arch = "wasm32")]
-                signal,
-            )
-            .await?;
+            let tip = time_sync_stage!(
+                interruptible "regular",
+                "chain_tip",
+                await_sync_stage(
+                    self.fetch_chain_tip(&mut client),
+                    #[cfg(target_arch = "wasm32")]
+                    signal,
+                )
+                .await
+            )?;
             #[cfg(target_arch = "wasm32")]
             if tip.is_none() {
                 return Ok(PreparedSyncBatch::Interrupted);
@@ -2419,12 +2476,16 @@ where
         // window. When `refresh` is false the caller has run them once via
         // `sync_session_setup`, so we skip the per-batch network round-trips.
         if let Some(tip_height) = tip_height {
-            let roots = await_sync_stage(
-                self.do_update_subtree_roots(&mut client, &mut *db, tip_height),
-                #[cfg(target_arch = "wasm32")]
-                signal,
-            )
-            .await?;
+            let roots = time_sync_stage!(
+                interruptible "regular",
+                "subtree_roots",
+                await_sync_stage(
+                    self.do_update_subtree_roots(&mut client, &mut *db, tip_height),
+                    #[cfg(target_arch = "wasm32")]
+                    signal,
+                )
+                .await
+            )?;
             #[cfg(target_arch = "wasm32")]
             if roots.is_none() {
                 return Ok(PreparedSyncBatch::RefreshInterrupted);
@@ -2439,12 +2500,16 @@ where
             db.update_chain_tip(tip_height).map_err(|e| Error::Generic(format!("DB error: {e}")))?;
 
             // 2.5. Refresh transparent UTXOs for all accounts
-            let utxos = await_sync_stage(
-                self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db),
-                #[cfg(target_arch = "wasm32")]
-                signal,
-            )
-            .await?;
+            let utxos = time_sync_stage!(
+                interruptible "regular",
+                "transparent_utxos",
+                await_sync_stage(
+                    self.refresh_transparent_utxos_for_all_accounts(&mut client, &mut *db),
+                    #[cfg(target_arch = "wasm32")]
+                    signal,
+                )
+                .await
+            )?;
             #[cfg(target_arch = "wasm32")]
             if utxos.is_none() {
                 return Ok(PreparedSyncBatch::RefreshInterrupted);
@@ -2453,6 +2518,7 @@ where
         }
 
         // 3. Handle verify-priority ranges inline (not journaled, they're small)
+        let verify_started = Instant::now();
         {
             let db_cache = MemBlockCache::new();
             loop {
@@ -2468,14 +2534,18 @@ where
                             #[cfg(target_arch = "wasm32")]
                             signal,
                         )
-                        .await?;
+                        .await
+                        .inspect_err(|error| log_sync_stage("regular", "inline_verify", verify_started, "error", Some(error)))?;
                         let Some(chain_state) = chain_state else {
                             #[cfg(target_arch = "wasm32")]
-                            return Ok(if has_unjournaled_changes {
-                                PreparedSyncBatch::CheckpointRequired
-                            } else {
-                                PreparedSyncBatch::Interrupted
-                            });
+                            {
+                                log_sync_stage("regular", "inline_verify", verify_started, "interrupted", None);
+                                return Ok(if has_unjournaled_changes {
+                                    PreparedSyncBatch::CheckpointRequired
+                                } else {
+                                    PreparedSyncBatch::Interrupted
+                                });
+                            }
                             #[cfg(not(target_arch = "wasm32"))]
                             unreachable!();
                         };
@@ -2487,10 +2557,12 @@ where
                             &chain_state,
                             scan_range.len(),
                             optimized,
-                        )?;
+                        )
+                        .inspect_err(|error| log_sync_stage("regular", "inline_verify", verify_started, "error", Some(error)))?;
                         #[cfg(target_arch = "wasm32")]
                         if interruption.is_some() {
                             if rewound {
+                                log_sync_stage("regular", "inline_verify", verify_started, "rewound", None);
                                 return Ok(PreparedSyncBatch::Rewound);
                             }
                             has_unjournaled_changes = true;
@@ -2504,6 +2576,7 @@ where
                 }
             }
         }
+        log_sync_stage("regular", "inline_verify", verify_started, "success", None);
 
         // 4. Get next scan range
         let scan_ranges = db.suggest_scan_ranges().map_err(|e| Error::Generic(format!("{e}")))?;
@@ -2530,12 +2603,16 @@ where
             Some(r) => r,
             None => {
                 drop(db);
-                let pending = await_sync_stage(
-                    self.process_pending_transaction_requests(),
-                    #[cfg(target_arch = "wasm32")]
-                    signal,
-                )
-                .await?;
+                let pending = time_sync_stage!(
+                    interruptible "regular",
+                    "enhance",
+                    await_sync_stage(
+                        self.process_pending_transaction_requests(),
+                        #[cfg(target_arch = "wasm32")]
+                        signal,
+                    )
+                    .await
+                )?;
                 #[cfg(target_arch = "wasm32")]
                 if pending.is_none() {
                     return Ok(PreparedSyncBatch::CheckpointRequired);
@@ -2591,18 +2668,22 @@ where
             if interruption.is_some() {
                 return Ok(PreparedSyncBatch::Rewound);
             }
-            self.process_pending_transaction_requests().await?;
+            time_sync_stage!("regular", "enhance", self.process_pending_transaction_requests().await)?;
             return Ok(PreparedSyncBatch::Complete);
         }
 
         let scan_finished = Instant::now();
         drop(db);
-        await_sync_stage(
-            self.process_pending_transaction_requests(),
-            #[cfg(target_arch = "wasm32")]
-            signal,
-        )
-        .await?;
+        time_sync_stage!(
+            interruptible "regular",
+            "enhance",
+            await_sync_stage(
+                self.process_pending_transaction_requests(),
+                #[cfg(target_arch = "wasm32")]
+                signal,
+            )
+            .await
+        )?;
         let timing = SyncBatchTiming {
             setup: roots_started.duration_since(started) + fetch_started.duration_since(roots_finished),
             subtree_roots: roots_finished.duration_since(roots_started),

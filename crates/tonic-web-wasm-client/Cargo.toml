@@ -12,3 +12,4 @@ tokio_with_wasm = { version = "0.7.1", features = ["time"] }
 tonic = { version = "0.14", default-features = false, features = ["codegen"] }
 tonic-web-wasm-client-upstream = { package = "tonic-web-wasm-client", version = "=0.8.0" }
 tracing = "0.1"
+web-time = "1.1"
