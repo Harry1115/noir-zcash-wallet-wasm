@@ -239,7 +239,6 @@ mod proving_runtime;
 pub use proving_runtime::{configure_proving_runtime, ProvingConfigurationError, ProvingPolicy};
 
 /// Warms the shared ZKP2 cache through the process proving budget.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn warm_zkp2_proving_cache() -> Result<(), VotingError> {
     proving_runtime::ensure_cache(
         proving_runtime::CacheKind::Vote,
