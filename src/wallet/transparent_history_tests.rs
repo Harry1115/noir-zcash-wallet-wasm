@@ -274,7 +274,22 @@ async fn sync_setup_requests_and_stores_subtree_roots_at_the_same_index() {
 async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
     let (mut wallet, _, _) = fixture();
     let main = HistoryRpc::default();
-    main.fail::<service::BlockId>("/GetLatestBlock", tonic::Status::deadline_exceeded("primary unavailable"));
+    main.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: u64::from(TIP + 1),
+            ..Default::default()
+        }],
+    );
+    main.reply(
+        "/GetSubtreeRoots",
+        vec![service::SubtreeRoot {
+            root_hash: vec![1; 32],
+            completing_block_height: u64::from(BIRTHDAY),
+            completing_block_hash: vec![],
+        }],
+    );
+    main.fail::<service::SubtreeRoot>("/GetSubtreeRoots", tonic::Status::deadline_exceeded("primary unavailable"));
     let wrong_network = HistoryRpc::default();
     wrong_network.reply(
         "/GetLightdInfo",
@@ -317,7 +332,11 @@ async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
     );
     wallet.sync_session_setup().await.unwrap();
-    assert_eq!(wallet.db.read().await.chain_height().unwrap(), Some(TIP + 2));
+    {
+        let mut db = wallet.db.write().await;
+        assert_eq!(db.chain_height().unwrap(), Some(TIP + 2));
+        assert_eq!(db.get_sapling_subtree_root(0).unwrap(), None);
+    }
     assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP + 3));
 }
 
@@ -388,16 +407,20 @@ async fn history_item_from_before_rewind_cannot_restore_orphaned_transaction() {
     let (mut wallet, tx, raw) = fixture();
     let rpc = HistoryRpc::default();
     let sender = rpc.pending("/GetTaddressTxids");
-    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    let other = rpc.pending("/GetTaddressTxids");
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
     let mut processing = Box::pin(wallet.process_pending_transaction_requests());
     assert!(poll!(&mut processing).is_pending());
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 2);
     let after_rewind = {
         let mut db = wallet.db.try_write().expect("history RPC must release the database lock");
         rewind_and_restore_tip(&mut db);
         bytes(&db)
     };
-    sender.send(Ok(raw)).await.unwrap();
+    sender.send(Ok(raw.clone())).await.unwrap();
+    other.send(Ok(raw)).await.unwrap();
     drop(sender);
+    drop(other);
     assert!(
         matches!(processing.await, Err(crate::Error::HistoryQueryStale)),
         "an old-chain reply must require a fresh sync"
@@ -813,8 +836,25 @@ async fn journal_batch_releases_wallet_during_download_and_checks_chain_before_c
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn v2_history_scans_and_replays_without_lightwalletd() {
+#[test]
+fn v2_history_scans_and_replays_then_syncs_the_rpc_tail() {
+    // The unoptimized native sync futures exceed the test harness's default stack.
+    std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(check_v2_history_and_rpc_tail());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn check_v2_history_and_rpc_tail() {
     use crate::compact_block_source::{CompactBlockCdnConfig, CompactBlockChunk, HISTORY_FIXTURE};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -887,21 +927,55 @@ async fn v2_history_scans_and_replays_without_lightwalletd() {
 
     let rpc = HistoryRpc::default();
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
-    let first = wallet.prepare_sync_batch(Some(3), false).await.unwrap().expect("first historical batch");
+    let first = Box::pin(wallet.prepare_sync_batch(Some(3), false))
+        .await
+        .unwrap()
+        .expect("first historical batch");
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 2).unwrap(), Some(BlockHash([3; 32])));
-    let second = wallet.prepare_sync_batch(Some(2), false).await.unwrap().expect("second historical batch");
+    let second = Box::pin(wallet.prepare_sync_batch(Some(2), false))
+        .await
+        .unwrap()
+        .expect("second historical batch");
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 4).unwrap(), Some(BlockHash([5; 32])));
+    let third = Box::pin(wallet.prepare_sync_batch(Some(3), false))
+        .await
+        .unwrap()
+        .expect("last historical batch");
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 5).unwrap(), Some(BlockHash([6; 32])));
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 0);
 
     let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
     *wallet.db.write().await = restored;
-    wallet.replay_journal_entries(vec![first, second]).await.unwrap();
-    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 4).unwrap(), Some(BlockHash([5; 32])));
+    Box::pin(wallet.replay_journal_entries(vec![first, second, third])).await.unwrap();
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 5).unwrap(), Some(BlockHash([6; 32])));
+
+    rpc.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: end,
+            ..Default::default()
+        }],
+    );
+    for _ in 0..2 {
+        rpc.reply::<service::SubtreeRoot>("/GetSubtreeRoots", vec![]);
+    }
+    rpc.reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream", vec![]);
+    Box::pin(wallet.sync_session_setup()).await.unwrap();
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY + 5, 6)]);
+    rpc.reply("/GetBlockRange", vec![empty_range_block(BIRTHDAY + 6, 7, 6)]);
+    Box::pin(wallet.prepare_sync_batch(Some(1), false))
+        .await
+        .unwrap()
+        .expect("one block beyond CDN coverage");
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 6).unwrap(), Some(BlockHash([7; 32])));
+
     let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
     *wallet.db.write().await = restored;
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2/corrupt".into(), None, None, None).unwrap());
-    assert!(wallet.prepare_historical_batch(3, false, true, None).await.unwrap().is_none());
+    let requests_before_corrupt_chunk = rpc.2.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(Box::pin(wallet.prepare_historical_batch(3, false, true, None)).await.unwrap().is_none());
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
-    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
 }
 
 #[tokio::test]

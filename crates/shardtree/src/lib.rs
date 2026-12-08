@@ -922,6 +922,9 @@ impl<
             .store
             .checkpoint_count()
             .map_err(ShardTreeError::Storage)?;
+        if checkpoint_count <= self.max_checkpoints {
+            return Ok(());
+        }
 
         // Checkpoints in the explicit retention set are pinned: they are excluded from the
         // `max_checkpoints` budget and are never removed by automatic pruning. The budget therefore
@@ -931,14 +934,12 @@ impl<
             .retained_checkpoints()
             .map_err(ShardTreeError::Storage)?;
         let mut retained_existing = 0usize;
-        self.store
-            .for_each_checkpoint(checkpoint_count, |cid, _| {
-                if retained.contains(cid) {
-                    retained_existing += 1;
-                }
-                Ok(())
-            })
-            .map_err(ShardTreeError::Storage)?;
+        for id in &retained {
+            // A checkpoint can be pinned before it exists, or remain pinned after a rewind.
+            if self.store.get_checkpoint(id).map_err(ShardTreeError::Storage)?.is_some() {
+                retained_existing += 1;
+            }
+        }
         let prunable_count = checkpoint_count - retained_existing;
 
         trace!(

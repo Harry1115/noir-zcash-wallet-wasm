@@ -9,7 +9,7 @@ use crate::compact_block_source::{
 use crate::*;
 
 use bip0039::{English, Mnemonic};
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use nonempty::NonEmpty;
 use pczt::Pczt;
 use pczt::roles::prover::Prover;
@@ -1798,95 +1798,77 @@ where
         // reloading an older snapshot also restores its older recovery cursors.
         let mut remaining_address_requests = 4096;
         loop {
-            let address_requests = {
+            let (chain_tip, address_requests) = {
                 let db = self.db.read().await;
                 ensure_chain_revision(&*db, &revision)?;
-                db.transaction_data_requests()?
+                let requests = db
+                    .transaction_data_requests()?
                     .into_iter()
                     .filter_map(|request| match request {
                         TransactionDataRequest::TransactionsInvolvingAddress(request) => Some(request),
                         _ => None,
                     })
                     .filter(|request| !completed_address_requests.contains(request))
-                    .collect::<BTreeSet<_>>()
+                    .collect::<BTreeSet<_>>();
+                (db.chain_height()?, requests)
             };
 
-            let mut made_progress = false;
-            for request in address_requests {
-                if !transaction_request_is_due(request.request_at()) {
-                    continue;
-                }
-
-                let chain_tip_height = {
-                    let db = self.db.read().await;
-                    ensure_chain_revision(&*db, &revision)?;
-                    db.chain_height()?
-                        .ok_or_else(|| Error::Generic("Unable to process transparent transaction request without chain height".to_string()))?
-                };
-                let block_range_end = request.block_range_end().unwrap_or(chain_tip_height + 1).min(chain_tip_height + 1);
-                if block_range_end <= request.block_range_start() {
-                    continue;
-                }
-                let as_of_height = block_range_end - 1;
-                consume_transparent_history_budget(&mut remaining_address_requests)?;
-
-                let filter = service::TransparentAddressBlockFilter {
-                    address: request.address().encode(&self.network),
-                    range: Some(service::BlockRange {
-                        start: Some(service::BlockId {
-                            height: u64::from(request.block_range_start()),
-                            hash: vec![],
-                        }),
-                        end: Some(service::BlockId {
-                            height: u64::from(as_of_height),
-                            hash: vec![],
-                        }),
-                        pool_types: vec![],
-                    }),
-                };
-                let results = self
-                    .with_lightwalletd(async |mut client, _, _| {
-                        let mut transactions = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_taddress_txids(filter.clone()))
-                            .await
-                            .map_err(|_| chain_data_call_timed_out("transparent history"))??
-                            .into_inner();
-                        let idle_timeout = self
-                            .lightwalletd_timeouts
-                            .map_or(self.zero_indexer_send_timeout, |timeouts| timeouts.stream_idle);
-                        while let Some(raw) = tokio_with_wasm::alias::time::timeout(idle_timeout, transactions.try_next())
-                            .await
-                            .map_err(|_| chain_data_call_timed_out("the transparent history stream"))??
-                        {
-                            let mut db = self.checked_history_write(&revision).await?;
-                            let mined_height = match raw.height {
-                                0 | u64::MAX => {
-                                    return Err(Error::Generic(format!(
-                                        "Transparent transaction query returned unmined transaction at height {}",
-                                        raw.height
-                                    )));
-                                }
-                                height => BlockHeight::from_u32(
-                                    u32::try_from(height)
-                                        .map_err(|_| Error::Generic(format!("Invalid mined height {height} returned for transparent transaction")))?,
-                                ),
-                            };
-                            let tx = Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, mined_height))?;
-                            decrypt_and_store_transaction(&self.network, &mut *db, &tx, Some(mined_height))?;
+            let due = address_requests.into_iter().filter(|request| transaction_request_is_due(request.request_at()));
+            let replies = futures_util::stream::iter(due)
+                .map(|request| {
+                    let plan = (|| -> Result<Option<BlockHeight>, Error> {
+                        let tip =
+                            chain_tip.ok_or_else(|| Error::Generic("Unable to process transparent transaction request without chain height".to_string()))?;
+                        let end = request.block_range_end().unwrap_or(tip + 1).min(tip + 1);
+                        if end <= request.block_range_start() {
+                            return Ok(None);
                         }
-                        Ok(())
-                    })
-                    .await;
-                if matches!(&results, Err(Error::Grpc(status)) if status.code() == tonic::Code::DeadlineExceeded) {
-                    // Leave the cursor in place until a reply covers the whole range.
-                    tracing::warn!("Transparent history timed out; deferring the remaining requests");
-                    break;
-                }
-                results?;
+                        consume_transparent_history_budget(&mut remaining_address_requests)?;
+                        Ok(Some(end - 1))
+                    })();
+                    let revision = &revision;
+                    async move {
+                        let Some(as_of_height) = plan? else {
+                            return Ok(None);
+                        };
+                        let filter = service::TransparentAddressBlockFilter {
+                            address: request.address().encode(&self.network),
+                            range: Some(service::BlockRange {
+                                start: Some(service::BlockId {
+                                    height: u64::from(request.block_range_start()),
+                                    hash: vec![],
+                                }),
+                                end: Some(service::BlockId {
+                                    height: u64::from(as_of_height),
+                                    hash: vec![],
+                                }),
+                                pool_types: vec![],
+                            }),
+                        };
+                        self.fetch_transparent_address_history(filter, revision).await?;
+                        Ok(Some((request, as_of_height)))
+                    }
+                })
+                .buffered(2);
 
-                let mut db = self.checked_history_write(&revision).await?;
-                db.notify_address_checked(request.clone(), as_of_height)?;
-                completed_address_requests.insert(request);
-                made_progress = true;
+            let mut made_progress = false;
+            futures_util::pin_mut!(replies);
+            while let Some(result) = replies.next().await {
+                match result {
+                    Ok(Some((request, as_of_height))) => {
+                        let mut db = self.checked_history_write(&revision).await?;
+                        db.notify_address_checked(request.clone(), as_of_height)?;
+                        completed_address_requests.insert(request);
+                        made_progress = true;
+                    }
+                    Ok(None) => {}
+                    Err(Error::Grpc(status)) if status.code() == tonic::Code::DeadlineExceeded => {
+                        // Leave the cursor in place until a reply covers the whole range.
+                        tracing::warn!("Transparent history timed out; deferring the remaining requests");
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             if !made_progress {
                 break;
@@ -1894,6 +1876,42 @@ where
         }
 
         Ok(())
+    }
+
+    async fn fetch_transparent_address_history(&self, filter: service::TransparentAddressBlockFilter, revision: &W::Revision) -> Result<(), Error>
+    where
+        W: WalletChainRevision,
+    {
+        self.with_lightwalletd(async |mut client, _, _| {
+            let mut transactions = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_taddress_txids(filter.clone()))
+                .await
+                .map_err(|_| chain_data_call_timed_out("transparent history"))??
+                .into_inner();
+            let idle_timeout = self
+                .lightwalletd_timeouts
+                .map_or(self.zero_indexer_send_timeout, |timeouts| timeouts.stream_idle);
+            while let Some(raw) = tokio_with_wasm::alias::time::timeout(idle_timeout, transactions.try_next())
+                .await
+                .map_err(|_| chain_data_call_timed_out("the transparent history stream"))??
+            {
+                let mut db = self.checked_history_write(revision).await?;
+                let mined_height = match raw.height {
+                    0 | u64::MAX => {
+                        return Err(Error::Generic(format!(
+                            "Transparent transaction query returned unmined transaction at height {}",
+                            raw.height
+                        )));
+                    }
+                    height => BlockHeight::from_u32(
+                        u32::try_from(height).map_err(|_| Error::Generic(format!("Invalid mined height {height} returned for transparent transaction")))?,
+                    ),
+                };
+                let tx = Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, mined_height))?;
+                decrypt_and_store_transaction(&self.network, &mut *db, &tx, Some(mined_height))?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// Fills pending scan ranges within `start..end` and commits them together on success.
@@ -2324,7 +2342,6 @@ where
             let mut session = history.lock().await;
             *session = Default::default();
             if self.load_historical_source(config, &mut session).await {
-                session.refresh_after_history = true;
                 Some(session)
             } else {
                 None
@@ -2332,29 +2349,39 @@ where
         } else {
             None
         };
-        let using_history = historical_session.is_some();
+        let historical_source = historical_session.as_ref().and_then(|session| session.source.as_ref());
         let result = self
             .with_lightwalletd(async |mut client, _, _| {
                 let revision = self.db.read().await.chain_state_revision();
                 let tip_height = time_sync_stage!("session", "chain_tip", self.fetch_chain_tip(&mut client).await)?;
-                if using_history {
-                    self.checked_history_write(&revision).await?.update_chain_tip(tip_height)?;
+                let using_history = if let Some(source) = historical_source {
+                    let mut db = self.checked_history_write(&revision).await?;
+                    db.update_chain_tip(tip_height)?;
+                    db.suggest_scan_ranges()?
+                        .into_iter()
+                        .find(|range| !range.is_empty())
+                        .is_some_and(|range| source.coverage_end(range.block_range().start).is_some())
                 } else {
+                    false
+                };
+                if !using_history {
                     time_sync_stage!("session", "subtree_roots", self.refresh_roots_and_tip(&mut client, &revision, tip_height).await)?;
                 }
                 time_sync_stage!(
                     "session",
                     "transparent_utxos",
                     self.refresh_transparent_utxos_for_all_accounts(&mut client, &revision).await
-                )
+                )?;
+                Ok(using_history)
             })
             .await;
-        if result.is_err()
-            && let Some(session) = historical_session.as_mut()
-        {
-            **session = Default::default();
+        if let Some(session) = historical_session.as_mut() {
+            match result {
+                Ok(using_history) => session.refresh_after_history = using_history,
+                Err(_) => **session = Default::default(),
+            }
         }
-        result
+        result.map(|_| ())
     }
 
     async fn refresh_chain_tip(&self, client: &mut CompactTxStreamerClient<T>, revision: &W::Revision) -> Result<BlockHeight, Error>
@@ -2999,21 +3026,34 @@ where
             ensure_chain_revision(&*db, revision)?;
             starts(&db)?
         };
-        let sapling_roots = self
-            .fetch_subtree_roots(client, service::ShieldedProtocol::Sapling, sapling_start, "the Sapling subtree roots")
-            .await?;
-        let orchard_roots = self
-            .fetch_subtree_roots(client, service::ShieldedProtocol::Orchard, orchard_start, "the Orchard subtree roots")
-            .await?;
-        let ironwood_roots = if let Some(start) = ironwood_start {
-            Some((
-                start,
-                self.fetch_subtree_roots(client, service::ShieldedProtocol::Ironwood, start, "the Ironwood subtree roots")
-                    .await?,
-            ))
-        } else {
-            None
-        };
+        let mut sapling_client = client.clone();
+        let mut orchard_client = client.clone();
+        let (sapling_roots, orchard_roots, ironwood_roots) = Box::pin(async {
+            futures_util::try_join!(
+                self.fetch_subtree_roots(
+                    &mut sapling_client,
+                    service::ShieldedProtocol::Sapling,
+                    sapling_start,
+                    "the Sapling subtree roots"
+                ),
+                self.fetch_subtree_roots(
+                    &mut orchard_client,
+                    service::ShieldedProtocol::Orchard,
+                    orchard_start,
+                    "the Orchard subtree roots"
+                ),
+                async {
+                    if let Some(start) = ironwood_start {
+                        self.fetch_subtree_roots(client, service::ShieldedProtocol::Ironwood, start, "the Ironwood subtree roots")
+                            .await
+                            .map(|roots| Some((start, roots)))
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+        })
+        .await?;
 
         let mut db = self.checked_history_write(revision).await?;
         if starts(&db)? != (sapling_start, orchard_start, ironwood_start) {
