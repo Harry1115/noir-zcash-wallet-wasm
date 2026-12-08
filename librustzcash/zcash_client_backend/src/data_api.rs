@@ -2892,7 +2892,7 @@ pub enum SeedRelevance<A: Copy> {
 }
 
 /// Metadata describing the sizes of the zcash note commitment trees as of a particular block.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockMetadata {
     block_height: BlockHeight,
     block_hash: BlockHash,

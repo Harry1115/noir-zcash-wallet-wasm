@@ -152,19 +152,23 @@
 //! ```
 
 use std::{
+    collections::HashMap,
     ops::Range,
     sync::{Arc, atomic::Ordering},
 };
 
 use incrementalmerkletree::frontier::Frontier;
 use subtle::ConditionallySelectable;
+#[cfg(feature = "transparent-inputs")]
+use transparent::{address::TransparentAddress, keys::TransparentKeyScope};
+use zcash_keys::keys::UnifiedFullViewingKey;
 use web_time::Instant;
 use zcash_primitives::block::BlockHash;
 use zcash_protocol::consensus::{self, BlockHeight};
 use zip32::Scope;
 
 use crate::{
-    data_api::WalletWrite,
+    data_api::{BlockMetadata, ScannedBlock, WalletWrite},
     proto::compact_formats::CompactBlock,
     scan::TrialDecryptionTiming,
     scanning::{
@@ -674,97 +678,10 @@ where
     DbT: WalletWrite,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
-    assert_eq!(from_height, from_state.block_height + 1);
-    let timing = ScanTiming::start();
-
-    // Fetch the UnifiedFullViewingKeys we are tracking
-    let account_ufvks = data_db
-        .get_unified_full_viewing_keys()
-        .map_err(Error::Wallet)?;
-    let scanning_keys = ScanningKeys::from_account_ufvks(account_ufvks);
-    let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys);
-    if let Some(timing) = &timing {
-        runners.set_timing(&timing.trial_decryption);
-    }
-
-    block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
-        Some(from_height),
-        Some(limit),
-        |block| runners.add_block(params, block).map_err(|e| e.into()),
-    )?;
-    runners.flush();
-    let queued = timing.as_ref().map(|_| Instant::now());
-
-    let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
-        data_db
-            .block_metadata(from_height - 1)
-            .map_err(Error::Wallet)?
-    } else {
-        None
-    };
-
-    // Get the spend identifiers for the unspent outputs we are tracking.
-    let mut spend_ids = SpendIdentifiers::unspent(data_db).map_err(Error::Wallet)?;
-
-    // Nothing writes to the wallet until the whole batch has been scanned, so the wallet's set
-    // of transparent receivers is fixed for the duration of the scan and is resolved against a
-    // single snapshot rather than by a query per transparent output.
-    #[cfg(feature = "transparent-inputs")]
-    let transparent_receivers = data_db
-        .get_transparent_receiver_accounts()
-        .map_err(Error::Wallet)?;
-
-    let mut scanned_blocks = vec![];
-    let mut scan_summary = ScanSummary::for_range(from_height..from_height);
-    block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
-        Some(from_height),
-        Some(limit),
-        |block: CompactBlock| {
-            scan_summary.scanned_range.end = block.height() + 1;
-            let scanned_block = scan_block_with_runners::<_, _, _, (), (), (), _>(
-                params,
-                block,
-                &scanning_keys,
-                &ScanningKeys::empty(),
-                &spend_ids,
-                prior_block_metadata.as_ref(),
-                Some(&mut runners),
-                #[cfg(feature = "transparent-inputs")]
-                |address| {
-                    Ok::<_, <DbT as WalletRead>::Error>(transparent_receivers.get(address).copied())
-                },
-            )
-            .map_err(|e| match e {
-                ScanBlockError::Scan(e) => Error::Scan(e),
-                ScanBlockError::AddressLookup(e) => Error::Wallet(e),
-            })?;
-
-            for wtx in &scanned_block.transactions {
-                scan_summary.spent_sapling_note_count += wtx.sapling_spends().len();
-                scan_summary.received_sapling_note_count += wtx.sapling_outputs().len();
-                #[cfg(feature = "orchard")]
-                {
-                    scan_summary.spent_orchard_note_count += wtx.orchard_spends().len();
-                    scan_summary.received_orchard_note_count += wtx.orchard_outputs().len();
-                }
-            }
-
-            spend_ids.update_with(&scanned_block);
-            prior_block_metadata = Some(scanned_block.to_block_metadata());
-            scanned_blocks.push(scanned_block);
-
-            Ok(())
-        },
-    )?;
-
-    let put_blocks_started = timing.as_ref().map(|_| Instant::now());
-    data_db
-        .put_blocks(from_state, scanned_blocks)
-        .map_err(Error::Wallet)?;
-    if let (Some(timing), Some(queued), Some(put_blocks_started)) = (timing, queued, put_blocks_started) {
-        timing.log(&scan_summary.scanned_range, queued, put_blocks_started);
-    }
-    Ok(scan_summary)
+    let inputs = ScanInputs::read(data_db, from_height, false).map_err(Error::Wallet)?;
+    scan_blocks_from_inputs(params, block_source, &inputs, from_state, limit)?
+        .apply(data_db, from_state)
+        .map_err(Error::Wallet)
 }
 
 /// Optimized variant of [`scan_cached_blocks`] that scans internal keys only for
@@ -787,27 +704,128 @@ where
     DbT: WalletWrite,
     <DbT as WalletRead>::AccountId: ConditionallySelectable + Default + Send + Sync + 'static,
 {
+    let inputs = ScanInputs::read(data_db, from_height, true).map_err(Error::Wallet)?;
+    scan_blocks_from_inputs(params, block_source, &inputs, from_state, limit)?
+        .apply(data_db, from_state)
+        .map_err(Error::Wallet)
+}
+
+/// The wallet data needed to scan a batch without accessing the database.
+pub struct ScanInputs<AccountId> {
+    from_height: BlockHeight,
+    account_ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
+    prior_block_metadata: Option<BlockMetadata>,
+    spend_ids: SpendIdentifiers<AccountId>,
+    is_contiguous: bool,
+    #[cfg(feature = "transparent-inputs")]
+    transparent_receivers: HashMap<TransparentAddress, (AccountId, Option<TransparentKeyScope>)>,
+}
+
+impl<AccountId: Copy + Eq + std::hash::Hash> ScanInputs<AccountId> {
+    /// Captures a consistent set of inputs from the wallet.
+    pub fn read<DbT: WalletRead<AccountId = AccountId>>(
+        db: &DbT,
+        from_height: BlockHeight,
+        optimized: bool,
+    ) -> Result<Self, DbT::Error> {
+        Ok(Self {
+            from_height,
+            account_ufvks: db.get_unified_full_viewing_keys()?,
+            prior_block_metadata: if from_height > BlockHeight::from_u32(0) {
+                db.block_metadata(from_height - 1)?
+            } else {
+                None
+            },
+            spend_ids: SpendIdentifiers::unspent(db)?,
+            is_contiguous: optimized
+                && db.block_fully_scanned()?.is_some_and(|meta| from_height == meta.block_height() + 1),
+            #[cfg(feature = "transparent-inputs")]
+            transparent_receivers: db.get_transparent_receiver_accounts()?,
+        })
+    }
+
+    /// Checks whether changes since capture would affect the scan. Call while
+    /// holding the same database guard that will be used to apply the batch.
+    pub fn is_current<DbT: WalletRead<AccountId = AccountId>>(
+        &self,
+        db: &DbT,
+        params: &impl consensus::Parameters,
+    ) -> Result<bool, DbT::Error> {
+        let current = Self::read(db, self.from_height, self.is_contiguous)?;
+        #[cfg(feature = "transparent-inputs")]
+        if self.transparent_receivers != current.transparent_receivers {
+            return Ok(false);
+        }
+        Ok(self.prior_block_metadata == current.prior_block_metadata
+            && self.is_contiguous == current.is_contiguous
+            && self.spend_ids == current.spend_ids
+            && self.account_ufvks.len() == current.account_ufvks.len()
+            && self.account_ufvks.iter().all(|(id, key)| {
+                current.account_ufvks.get(id).is_some_and(|other| {
+                    key.encode(params).is_ok_and(|key| other.encode(params).is_ok_and(|other| key == other))
+                })
+            }))
+    }
+}
+
+/// Compact blocks that have been scanned and are ready to apply to the wallet.
+pub struct ScannedBatch<AccountId> {
+    blocks: Vec<ScannedBlock<AccountId>>,
+    summary: ScanSummary,
+    timing: Option<ScanTiming>,
+    queued: Option<Instant>,
+}
+
+impl<AccountId: Copy + Eq + std::hash::Hash> ScannedBatch<AccountId> {
+    /// The heights covered by the batch.
+    pub fn scanned_range(&self) -> Range<BlockHeight> {
+        self.summary.scanned_range()
+    }
+
+    /// Applies this batch to the wallet using the chain state it was scanned against.
+    pub fn apply<DbT: WalletRead<AccountId = AccountId> + WalletWrite>(
+        self,
+        db: &mut DbT,
+        from_state: &ChainState,
+    ) -> Result<ScanSummary, <DbT as WalletRead>::Error> {
+        let put_blocks_started = self.timing.as_ref().map(|_| Instant::now());
+        db.put_blocks(from_state, self.blocks)?;
+        if let (Some(timing), Some(queued), Some(put_blocks_started)) = (self.timing, self.queued, put_blocks_started) {
+            timing.log(&self.summary.scanned_range, queued, put_blocks_started);
+        }
+        Ok(self.summary)
+    }
+}
+
+/// Scans the blocks against previously captured wallet data without applying them.
+pub fn scan_blocks_from_inputs<ParamsT, AccountId, BlockSourceT, WalletErr>(
+    params: &ParamsT,
+    block_source: &BlockSourceT,
+    inputs: &ScanInputs<AccountId>,
+    from_state: &ChainState,
+    limit: usize,
+) -> Result<ScannedBatch<AccountId>, Error<WalletErr, BlockSourceT::Error>>
+where
+    ParamsT: consensus::Parameters + Send + 'static,
+    AccountId: ConditionallySelectable + Default + Send + Sync + 'static + Copy + Eq + std::hash::Hash,
+    BlockSourceT: BlockSource,
+{
+    let from_height = inputs.from_height;
     assert_eq!(from_height, from_state.block_height + 1);
+    let mut prior_block_metadata = inputs.prior_block_metadata;
+    let mut spend_ids = inputs.spend_ids.clone();
+    let account_ufvks = || inputs.account_ufvks.iter().map(|(id, ufvk)| (*id, ufvk.clone()));
     let timing = ScanTiming::start();
-
-    let account_ufvks = data_db
-        .get_unified_full_viewing_keys()
-        .map_err(Error::Wallet)?;
-    let fully_scanned = data_db.block_fully_scanned().map_err(Error::Wallet)?;
-    let is_contiguous = fully_scanned
-        .as_ref()
-        .is_some_and(|meta| from_height == meta.block_height() + 1);
-
-    let scanning_keys = if is_contiguous {
+    let scanning_keys = if inputs.is_contiguous {
         ScanningKeys::from_account_ufvks_with_scopes(
-            account_ufvks.iter().map(|(id, ufvk)| (*id, ufvk.clone())),
+            account_ufvks(),
             &[Scope::External],
         )
     } else {
-        ScanningKeys::from_account_ufvks(account_ufvks.clone())
+        ScanningKeys::from_account_ufvks(account_ufvks())
     };
-    let internal_keys = if is_contiguous {
-        ScanningKeys::from_account_ufvks_with_scopes(account_ufvks, &[Scope::Internal])
+    let internal_keys = if inputs.is_contiguous {
+        ScanningKeys::from_account_ufvks_with_scopes(account_ufvks(), &[Scope::Internal])
     } else {
         ScanningKeys::empty()
     };
@@ -816,7 +834,7 @@ where
         runners.set_timing(&timing.trial_decryption);
     }
 
-    block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
+    block_source.with_blocks::<_, WalletErr>(
         Some(from_height),
         Some(limit),
         |block| runners.add_block(params, block).map_err(|e| e.into()),
@@ -824,22 +842,9 @@ where
     runners.flush();
     let queued = timing.as_ref().map(|_| Instant::now());
 
-    let mut prior_block_metadata = if from_height > BlockHeight::from(0) {
-        data_db
-            .block_metadata(from_height - 1)
-            .map_err(Error::Wallet)?
-    } else {
-        None
-    };
-    let mut spend_ids = SpendIdentifiers::unspent(data_db).map_err(Error::Wallet)?;
-    #[cfg(feature = "transparent-inputs")]
-    let transparent_receivers = data_db
-        .get_transparent_receiver_accounts()
-        .map_err(Error::Wallet)?;
-
     let mut scanned_blocks = vec![];
     let mut scan_summary = ScanSummary::for_range(from_height..from_height);
-    block_source.with_blocks::<_, <DbT as WalletRead>::Error>(
+    block_source.with_blocks::<_, WalletErr>(
         Some(from_height),
         Some(limit),
         |block: CompactBlock| {
@@ -854,7 +859,7 @@ where
                 Some(&mut runners),
                 #[cfg(feature = "transparent-inputs")]
                 |address| {
-                    Ok::<_, <DbT as WalletRead>::Error>(transparent_receivers.get(address).copied())
+                    Ok::<_, WalletErr>(inputs.transparent_receivers.get(address).copied())
                 },
             )
             .map_err(|e| match e {
@@ -879,14 +884,7 @@ where
         },
     )?;
 
-    let put_blocks_started = timing.as_ref().map(|_| Instant::now());
-    data_db
-        .put_blocks(from_state, scanned_blocks)
-        .map_err(Error::Wallet)?;
-    if let (Some(timing), Some(queued), Some(put_blocks_started)) = (timing, queued, put_blocks_started) {
-        timing.log(&scan_summary.scanned_range, queued, put_blocks_started);
-    }
-    Ok(scan_summary)
+    Ok(ScannedBatch { blocks: scanned_blocks, summary: scan_summary, timing, queued })
 }
 
 #[cfg(feature = "test-dependencies")]

@@ -711,6 +711,7 @@ impl WebWallet {
             .await?;
         let value = match result {
             PreparedSyncBatch::Complete => JsValue::UNDEFINED,
+            PreparedSyncBatch::Scanned { .. } => unreachable!("A journal batch returns its journal"),
             PreparedSyncBatch::Interrupted => JsValue::from_str("interrupted"),
             PreparedSyncBatch::RefreshInterrupted => JsValue::from_str("refresh-interrupted"),
             PreparedSyncBatch::CheckpointRequired => JsValue::from_str("checkpoint-required"),

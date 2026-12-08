@@ -89,7 +89,7 @@ impl HistoricalSource {
         Ok(bytes)
     }
 
-    pub(crate) async fn roots<W: WalletCommitmentTrees>(&mut self, db: &W, tip: BlockHeight) -> Result<HistoricalRoots, CdnError> {
+    pub(crate) async fn load_roots(&mut self) -> Result<(), CdnError> {
         if self.roots.is_none() {
             let mut roots = [vec![], vec![], vec![]];
             let manifest = self.source.manifest.as_ref().expect("manifest was loaded");
@@ -133,6 +133,10 @@ impl HistoricalSource {
             }
             self.roots = Some(roots);
         }
+        Ok(())
+    }
+
+    pub(crate) fn roots<W: WalletCommitmentTrees>(&self, db: &W, tip: BlockHeight) -> Result<HistoricalRoots, CdnError> {
         let mut pools = Vec::new();
         for (index, (pool, roots)) in POOLS.into_iter().zip(self.roots.as_ref().unwrap()).enumerate() {
             let start_index = db.subtree_root_start_index(pool, tip).map_err(|error| invalid(format!("{error:?}")))?;

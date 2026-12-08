@@ -76,6 +76,10 @@ impl HistoryRpc {
     }
 
     fn pending(&self, path: &'static str) -> tokio::sync::mpsc::Sender<Result<service::RawTransaction, tonic::Status>> {
+        self.pending_reply(path)
+    }
+
+    fn pending_reply<M: Message + Send + 'static>(&self, path: &'static str) -> tokio::sync::mpsc::Sender<Result<M, tonic::Status>> {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         self.0
             .lock()
@@ -171,6 +175,7 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
     let raw = service::RawTransaction { data, height: u64::from(TIP) };
     let wallet = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(db)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
@@ -746,7 +751,10 @@ async fn unresponsive_chain_tip_lookup_fails_the_session_setup() {
     let stalled = rpc.pending("/GetLatestBlock");
     wallet.client = super::CompactTxStreamerClient::new(rpc);
 
-    let setup = tokio::time::timeout(std::time::Duration::from_secs(5), wallet.sync_session_setup()).await;
+    let mut setup = Box::pin(wallet.sync_session_setup());
+    assert!(poll!(&mut setup).is_pending());
+    assert!(wallet.db.try_read().is_ok(), "the chain tip RPC must leave the wallet readable");
+    let setup = tokio::time::timeout(std::time::Duration::from_secs(5), setup).await;
     let result = setup.expect("a chain tip lookup that never answers must not hold the setup");
     assert!(result.is_err(), "the lookup must report its deadline");
     drop(stalled);
@@ -767,6 +775,40 @@ fn empty_range_anchor(height: BlockHeight, hash: u8) -> service::TreeState {
         height: height.into(),
         hash: hex::encode([hash; 32]),
         ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn journal_batch_releases_wallet_during_download_and_checks_chain_before_commit() {
+    for rewind in [false, true] {
+        let (mut wallet, _, _) = fixture();
+        let rpc = HistoryRpc::default();
+        rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+        let blocks = rpc.pending_reply("/GetBlockRange");
+        wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+        let mut batch = Box::pin(wallet.prepare_sync_batch(Some(1), false));
+        assert!(poll!(&mut batch).is_pending());
+        assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let expected = {
+            let mut db = wallet.db.try_write().expect("the pending block download must release the wallet database");
+            if rewind {
+                rewind_and_restore_tip(&mut db);
+            }
+            bytes(&db)
+        };
+
+        blocks.send(Ok(empty_range_block(BIRTHDAY, 1, 0))).await.unwrap();
+        drop(blocks);
+        let result = batch.await;
+        let db = wallet.db.read().await;
+        if rewind {
+            assert!(matches!(result, Err(crate::Error::HistoryQueryStale)));
+            assert_eq!(bytes(&db), expected);
+        } else {
+            assert!(result.unwrap().is_some());
+            assert_eq!(db.get_block_hash(BIRTHDAY).unwrap(), Some(BlockHash([1; 32])));
+        }
     }
 }
 
@@ -857,7 +899,7 @@ async fn v2_history_scans_and_replays_without_lightwalletd() {
     let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
     *wallet.db.write().await = restored;
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2/corrupt".into(), None, None, None).unwrap());
-    assert!(wallet.prepare_historical_batch(3, false, None).await.unwrap().is_none());
+    assert!(wallet.prepare_historical_batch(3, false, true, None).await.unwrap().is_none());
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
     assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 0);
 }
@@ -953,6 +995,7 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
     let empty = MemoryWalletDb::<Network>::new(Network::MainNetwork, 100);
     let no_birthday = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(empty)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
@@ -988,6 +1031,7 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         .unwrap();
     let no_tip = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(unsynced)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
@@ -1139,6 +1183,7 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
     let restored_db = MemoryWalletDb::<Network>::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
     let restored = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(restored_db)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
@@ -1395,6 +1440,7 @@ async fn snapshot_restore_keeps_pending_requests_retryable() {
     let restored_db = MemoryWalletDb::<Network>::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
     wallet = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(restored_db)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,

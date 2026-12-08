@@ -1082,48 +1082,69 @@ where
         max_entries: 0,
     };
 
-    if request.addresses.is_empty() {
-        info!("{:?} has no transparent receivers", account_id);
-    } else {
-        client
-            .get_address_utxos_stream(request)
-            .await?
-            .into_inner()
-            .map_err(Error::Server)
-            .and_then(|reply| async move {
-                WalletTransparentOutput::from_parts(
-                    OutPoint::new(
-                        reply.txid[..]
-                            .try_into()
-                            .map_err(|_| Error::MisbehavingServer)?,
-                        reply
-                            .index
-                            .try_into()
-                            .map_err(|_| Error::MisbehavingServer)?,
-                    ),
-                    TxOut::new(
-                        Zatoshis::from_nonnegative_i64(reply.value_zat)
-                            .map_err(|_| Error::MisbehavingServer)?,
-                        Script(script::Code(reply.script)),
-                    ),
-                    Some(
-                        BlockHeight::try_from(reply.height)
-                            .map_err(|_| Error::MisbehavingServer)?,
-                    ),
-                    Some(account_id),
-                    None,
-                    None,
-                )
-                .ok_or(Error::MisbehavingServer)
-            })
-            .try_for_each(|output| {
-                let res = db_data.put_received_transparent_utxo(&output).map(|_| ());
-                async move { res.map_err(Error::Wallet) }
-            })
-            .await?;
+    let mut outputs = std::pin::pin!(stream_utxos(client, request, account_id).await?);
+    while let Some(output) = outputs.try_next().await? {
+        db_data.put_received_transparent_utxo(&output).map_err(Error::Wallet)?;
     }
-
     Ok(())
+}
+
+/// Fetches the UTXOs for a prepared request so callers can apply each reply
+/// without holding a wallet database lock while awaiting the stream.
+#[cfg(all(feature = "sync", feature = "transparent-inputs"))]
+pub async fn stream_utxos<ChT, AccountId, CaErr, DbErr, TrErr>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    request: service::GetAddressUtxosArg,
+    account_id: AccountId,
+) -> Result<
+    impl futures_util::Stream<Item = Result<WalletTransparentOutput<AccountId>, Error<CaErr, DbErr, TrErr>>>
+    + use<ChT, AccountId, CaErr, DbErr, TrErr>,
+    Error<CaErr, DbErr, TrErr>,
+>
+where
+    ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+    AccountId: Copy + std::fmt::Debug,
+{
+    use futures_util::StreamExt;
+
+    let response = if request.addresses.is_empty() {
+        info!("{:?} has no transparent receivers", account_id);
+        None
+    } else {
+        Some(client.get_address_utxos_stream(request).await?.into_inner())
+    };
+    Ok(futures_util::stream::iter(response)
+        .flatten()
+        .map_err(Error::Server)
+        .and_then(move |reply| async move {
+            WalletTransparentOutput::from_parts(
+                OutPoint::new(
+                    reply.txid[..]
+                        .try_into()
+                        .map_err(|_| Error::MisbehavingServer)?,
+                    reply
+                        .index
+                        .try_into()
+                        .map_err(|_| Error::MisbehavingServer)?,
+                ),
+                TxOut::new(
+                    Zatoshis::from_nonnegative_i64(reply.value_zat)
+                        .map_err(|_| Error::MisbehavingServer)?,
+                    Script(script::Code(reply.script)),
+                ),
+                Some(
+                    BlockHeight::try_from(reply.height)
+                        .map_err(|_| Error::MisbehavingServer)?,
+                ),
+                Some(account_id),
+                None,
+                None,
+            )
+            .ok_or(Error::MisbehavingServer)
+        }))
 }
 
 /// Errors that can occur while syncing.

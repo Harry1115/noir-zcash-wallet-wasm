@@ -462,6 +462,7 @@ impl<AccountId: Copy + Eq + Hash + Send + Sync + 'static>
 /// that a local side-channel observer does not learn which of a block's nullifiers are the
 /// wallet's. That mitigation is partial: the comparison runs once per tracked nullifier, so its
 /// duration still discloses how many notes the wallet holds.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Nullifiers<AccountId> {
     sapling: Vec<(AccountId, sapling::Nullifier)>,
     #[cfg(feature = "orchard")]
@@ -643,6 +644,7 @@ impl<AccountId: Copy> Nullifiers<AccountId> {
 // TODO: Recognize transparent outputs and spends in constant time, across both the address
 // resolution and spend matching paths.
 // https://github.com/zcash/librustzcash/issues/2994
+#[derive(Clone, PartialEq, Eq)]
 pub struct SpendIdentifiers<AccountId> {
     shielded: Nullifiers<AccountId>,
     #[cfg(feature = "transparent-inputs")]
