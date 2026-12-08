@@ -45,8 +45,8 @@ const INDEX_FORMAT_VERSION: u32 = 2;
 const PROFILE: &str = "shielded-default";
 const DEFAULT_TIMEOUT_MS: u32 = 30_000;
 const DEFAULT_MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_MAX_CONCURRENT_CHUNK_REQUESTS: usize = 8;
-const MAX_CONCURRENT_CHUNK_REQUESTS: usize = 8;
+const DEFAULT_MAX_CONCURRENT_CHUNK_REQUESTS: usize = 16;
+const MAX_CONCURRENT_CHUNK_REQUESTS: usize = 16;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1343,12 +1343,17 @@ mod tests {
     #[test]
     fn validates_chunk_request_concurrency() {
         let config = CompactBlockCdnConfig::new("https://cdn.example/compact-blocks/v1".to_owned(), None, None, None).unwrap();
-        assert_eq!(config.max_concurrent_chunk_requests, 8);
+        assert_eq!(config.max_concurrent_chunk_requests, 16);
 
-        for invalid in [0, 9] {
+        for valid in [8, 16] {
+            let config = CompactBlockCdnConfig::new("https://cdn.example/compact-blocks/v1".to_owned(), None, None, Some(valid)).unwrap();
+            assert_eq!(config.max_concurrent_chunk_requests, valid);
+        }
+
+        for invalid in [0, 17] {
             let error = CompactBlockCdnConfig::new("https://cdn.example/compact-blocks/v1".to_owned(), None, None, Some(invalid))
                 .expect_err("out-of-range concurrency must fail");
-            assert!(error.contains("between 1 and 8"));
+            assert!(error.contains("between 1 and 16"));
         }
     }
 
