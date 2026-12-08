@@ -136,7 +136,7 @@ export interface CompactBlockCdnOptions {
     requestTimeoutMs?: number;
     /** Maximum decompressed chunk size. Defaults to 128 MiB. */
     maxChunkBytes?: number;
-    /** Maximum concurrent CDN chunk requests. Defaults to 4; valid range is 1 through 8. */
+    /** Maximum concurrent CDN chunk requests. Defaults to 8; valid range is 1 through 8. */
     maxConcurrentChunkRequests?: number;
 }
 

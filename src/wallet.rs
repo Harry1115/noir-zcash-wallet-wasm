@@ -3,7 +3,7 @@
 // Modified by NoirWallet; see THIRD_PARTY_NOTICES.md for licensing.
 
 use crate::compact_block_source::{
-    BlockDownloadOptions, CdnFallbackBlockSource, CompactBlockCdnConfig, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT, HistoricalRoots, HistoricalSource,
+    BlockDownloadOptions, CdnFallbackBlockSource, CompactBlockCdnConfig, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT, FrontierUpdate, HistoricalRoots, HistoricalSource,
     fetch_lightwalletd_chunk, validate_sequence,
 };
 use crate::*;
@@ -1430,7 +1430,11 @@ where
             let roots_started = Instant::now();
             source.load_roots().await.map_err(historical_data_error)?;
             let fetch_started = Instant::now();
-            let (tree, blocks, frontier) = source.download(range.start, range.end).await.map_err(historical_data_error)?;
+            let (tree, blocks, initial_frontier) = source.download(range.start, range.end).await.map_err(historical_data_error)?;
+            let frontier_started = Instant::now();
+            let mut frontier_update = FrontierUpdate::new(&tree, &blocks).map_err(historical_data_error)?;
+            let downloaded = Instant::now();
+            let initial_frontier = initial_frontier + downloaded.duration_since(frontier_started);
             let verify_started = Instant::now();
             let state = tree.to_chain_state()?;
 
@@ -1475,18 +1479,22 @@ where
             roots.apply(&mut staged).map_err(historical_data_error)?;
             let apply_roots_finished = Instant::now();
             scanned.apply(&mut staged, &state)?;
+            let scanned_at = Instant::now();
+            frontier_update.reuse_scanned_subtrees(&mut staged);
+            let predecessor = frontier_update.finish().map_err(historical_data_error)?;
+            let frontier = initial_frontier + scanned_at.elapsed();
             *db = staged;
-            let committed = Instant::now();
             drop(db);
+            source.set_predecessor(predecessor);
             let timing = SyncBatchTiming {
                 setup: roots_started.duration_since(started),
                 subtree_roots: fetch_started.duration_since(roots_started),
-                fetch: verify_started.duration_since(fetch_started).saturating_sub(frontier),
+                fetch: downloaded.duration_since(fetch_started).saturating_sub(initial_frontier),
                 frontier,
                 verify: journal_started.duration_since(verify_started),
                 apply_roots: apply_roots_finished.duration_since(apply_roots_started),
                 journal: scan_started.duration_since(journal_started),
-                scan: scan_finished.duration_since(scan_started) + committed.duration_since(apply_roots_finished),
+                scan: scan_finished.duration_since(scan_started) + scanned_at.duration_since(apply_roots_finished),
                 enhance: Duration::ZERO,
             };
             let batch = journal_data.map_or(PreparedSyncBatch::Scanned { rewound: false }, PreparedSyncBatch::Journal);
@@ -2033,7 +2041,13 @@ where
             source.load_roots().await.map_err(historical_data_error)?;
             let roots = source.roots(&*self.db.read().await, tip).map_err(historical_data_error)?;
             let (tree, blocks, _) = source.download(start, end).await.map_err(historical_data_error)?;
-            Ok::<_, Error>((tree.to_chain_state()?, blocks, roots))
+            let state = tree.to_chain_state()?;
+            source.set_predecessor(
+                FrontierUpdate::new(&tree, &blocks)
+                    .and_then(FrontierUpdate::finish)
+                    .map_err(historical_data_error)?,
+            );
+            Ok::<_, Error>((state, blocks, roots))
         }
         .await;
         match result {

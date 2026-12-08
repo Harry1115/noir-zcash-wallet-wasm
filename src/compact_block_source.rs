@@ -22,7 +22,7 @@ use crate::Network;
 
 #[path = "compact_block_history.rs"]
 mod history;
-pub(crate) use history::{HistoricalRoots, HistoricalSource};
+pub(crate) use history::{FrontierUpdate, HistoricalRoots, HistoricalSource};
 
 #[derive(Default)]
 pub(crate) struct HistoricalSession {
@@ -45,7 +45,7 @@ const INDEX_FORMAT_VERSION: u32 = 2;
 const PROFILE: &str = "shielded-default";
 const DEFAULT_TIMEOUT_MS: u32 = 30_000;
 const DEFAULT_MAX_CHUNK_BYTES: usize = 128 * 1024 * 1024;
-const DEFAULT_MAX_CONCURRENT_CHUNK_REQUESTS: usize = 4;
+const DEFAULT_MAX_CONCURRENT_CHUNK_REQUESTS: usize = 8;
 const MAX_CONCURRENT_CHUNK_REQUESTS: usize = 8;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
@@ -1343,7 +1343,7 @@ mod tests {
     #[test]
     fn validates_chunk_request_concurrency() {
         let config = CompactBlockCdnConfig::new("https://cdn.example/compact-blocks/v1".to_owned(), None, None, None).unwrap();
-        assert_eq!(config.max_concurrent_chunk_requests, 4);
+        assert_eq!(config.max_concurrent_chunk_requests, 8);
 
         for invalid in [0, 9] {
             let error = CompactBlockCdnConfig::new("https://cdn.example/compact-blocks/v1".to_owned(), None, None, Some(invalid))

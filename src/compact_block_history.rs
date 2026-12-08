@@ -81,6 +81,10 @@ impl HistoricalSource {
             .then(|| BlockHeight::from_u32((manifest.published_through + 1) as u32))
     }
 
+    pub(crate) fn set_predecessor(&mut self, tree: service::TreeState) {
+        self.predecessor = Some(tree);
+    }
+
     async fn object(&self, object: &ObjectRef, limit: usize) -> Result<Vec<u8>, CdnError> {
         let config = self.source.config.as_ref().unwrap();
         let url = join_object_url(&config.base_url, self.source.network, &object.path)?;
@@ -233,10 +237,8 @@ impl HistoricalSource {
         blocks.drain(..offset);
         let state = tree.to_chain_state().map_err(|error| invalid(error.to_string()))?;
         validate_sequence(&blocks, start, end, Some(state.block_hash()))?;
-        let started = Instant::now();
-        self.predecessor = Some(advance_tree(tree.clone(), &blocks)?);
         self.last_chunk = last_chunk;
-        Ok((tree, blocks, frontier_time + started.elapsed()))
+        Ok((tree, blocks, frontier_time))
     }
 }
 
@@ -267,65 +269,146 @@ fn decode_roots<H: HashSer>(roots: &[service::SubtreeRoot]) -> Result<Vec<Commit
         .collect()
 }
 
-fn advance_tree(mut tree: service::TreeState, blocks: &[CompactBlock]) -> Result<service::TreeState, CdnError> {
-    let Some(last) = blocks.last() else {
+fn advance_tree(tree: service::TreeState, blocks: &[CompactBlock]) -> Result<service::TreeState, CdnError> {
+    if blocks.is_empty() {
         return Ok(tree);
-    };
-    let sapling = tree.sapling_tree().map_err(|error| invalid(error.to_string()))?;
-    let orchard = tree.orchard_tree().map_err(|error| invalid(error.to_string()))?;
-    let ironwood = tree.ironwood_tree().map_err(|error| invalid(error.to_string()))?;
-    let prior_sizes = [sapling.size() as u64, orchard.size() as u64, ironwood.size() as u64];
-    let mut sapling_leaves = Vec::new();
-    let mut orchard_leaves = Vec::new();
-    let mut ironwood_leaves = Vec::new();
-    for block in blocks {
-        for tx in &block.vtx {
-            for output in &tx.outputs {
-                let cmu = sapling::Node::read(output.cmu.as_slice()).map_err(|error| invalid(error.to_string()))?;
-                sapling_leaves.push(cmu);
+    }
+    FrontierUpdate::new(&tree, blocks)?.finish()
+}
+
+type SaplingFrontierUpdate = PoolFrontierUpdate<sapling::Node, { sapling::NOTE_COMMITMENT_TREE_DEPTH }>;
+type OrchardFrontierUpdate = PoolFrontierUpdate<orchard::tree::MerkleHashOrchard, { zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT * 2 }>;
+
+pub(crate) struct FrontierUpdate {
+    tree: service::TreeState,
+    sapling: SaplingFrontierUpdate,
+    orchard: OrchardFrontierUpdate,
+    ironwood: OrchardFrontierUpdate,
+}
+
+struct PoolFrontierUpdate<H, const DEPTH: u8> {
+    prior: CommitmentTree<H, DEPTH>,
+    leaves: Vec<H>,
+    roots: BTreeMap<Address, H>,
+}
+
+impl FrontierUpdate {
+    pub(crate) fn new(tree: &service::TreeState, blocks: &[CompactBlock]) -> Result<Self, CdnError> {
+        let last = blocks.last().ok_or_else(|| invalid("empty history frontier update"))?;
+        let mut sapling = PoolFrontierUpdate::new(tree.sapling_tree().map_err(|error| invalid(error.to_string()))?);
+        let mut orchard = PoolFrontierUpdate::new(tree.orchard_tree().map_err(|error| invalid(error.to_string()))?);
+        let mut ironwood = PoolFrontierUpdate::new(tree.ironwood_tree().map_err(|error| invalid(error.to_string()))?);
+        let prior_sizes = [sapling.prior.size() as u64, orchard.prior.size() as u64, ironwood.prior.size() as u64];
+        for block in blocks {
+            for tx in &block.vtx {
+                for output in &tx.outputs {
+                    let cmu = sapling::Node::read(output.cmu.as_slice()).map_err(|error| invalid(error.to_string()))?;
+                    sapling.leaves.push(cmu);
+                }
+                for (actions, leaves) in [(&tx.actions, &mut orchard.leaves), (&tx.ironwood_actions, &mut ironwood.leaves)] {
+                    for action in actions {
+                        let cmx = orchard::tree::MerkleHashOrchard::read(action.cmx.as_slice()).map_err(|error| invalid(error.to_string()))?;
+                        leaves.push(cmx);
+                    }
+                }
             }
-            for (actions, leaves) in [(&tx.actions, &mut orchard_leaves), (&tx.ironwood_actions, &mut ironwood_leaves)] {
-                for action in actions {
-                    let cmx = orchard::tree::MerkleHashOrchard::read(action.cmx.as_slice()).map_err(|error| invalid(error.to_string()))?;
-                    leaves.push(cmx);
+            if let Some(metadata) = &block.chain_metadata {
+                let [sapling_size, orchard_size, ironwood_size] = prior_sizes;
+                if sapling_size + sapling.leaves.len() as u64 != u64::from(metadata.sapling_commitment_tree_size)
+                    || orchard_size + orchard.leaves.len() as u64 != u64::from(metadata.orchard_commitment_tree_size)
+                    || ironwood_size + ironwood.leaves.len() as u64 != u64::from(metadata.ironwood_commitment_tree_size)
+                {
+                    return Err(invalid("history commitment tree sizes do not match compact block metadata"));
                 }
             }
         }
-        if let Some(metadata) = &block.chain_metadata {
-            let [sapling_size, orchard_size, ironwood_size] = prior_sizes;
-            if sapling_size + sapling_leaves.len() as u64 != u64::from(metadata.sapling_commitment_tree_size)
-                || orchard_size + orchard_leaves.len() as u64 != u64::from(metadata.orchard_commitment_tree_size)
-                || ironwood_size + ironwood_leaves.len() as u64 != u64::from(metadata.ironwood_commitment_tree_size)
-            {
-                return Err(invalid("history commitment tree sizes do not match compact block metadata"));
-            }
+        let mut tree = tree.clone();
+        let mut hash = last.hash.clone();
+        hash.reverse();
+        tree.hash = hex::encode(hash);
+        tree.height = last.height;
+        tree.time = last.time;
+        Ok(Self {
+            tree,
+            sapling,
+            orchard,
+            ironwood,
+        })
+    }
+
+    pub(crate) fn reuse_scanned_subtrees<W: WalletCommitmentTrees>(&mut self, db: &mut W) {
+        let _ = db.with_sapling_tree_mut(|tree| self.sapling.reuse_roots(|address| tree.root(address, address.position_range_end())));
+        let _ = db.with_orchard_tree_mut(|tree| self.orchard.reuse_roots(|address| tree.root(address, address.position_range_end())));
+        let _ = db.with_ironwood_tree_mut(|tree| self.ironwood.reuse_roots(|address| tree.root(address, address.position_range_end())));
+    }
+
+    pub(crate) fn finish(self) -> Result<service::TreeState, CdnError> {
+        let mut tree = self.tree;
+        let sapling = self.sapling.finish()?;
+        let orchard = self.orchard.finish()?;
+        let ironwood = self.ironwood.finish()?;
+        let mut bytes = Vec::new();
+        write_commitment_tree(&sapling, &mut bytes).map_err(|error| invalid(error.to_string()))?;
+        tree.sapling_tree = hex::encode(&bytes);
+        bytes.clear();
+        write_commitment_tree(&orchard, &mut bytes).map_err(|error| invalid(error.to_string()))?;
+        tree.orchard_tree = hex::encode(&bytes);
+        bytes.clear();
+        write_commitment_tree(&ironwood, &mut bytes).map_err(|error| invalid(error.to_string()))?;
+        tree.ironwood_tree = hex::encode(bytes);
+        Ok(tree)
+    }
+}
+
+impl<H: Hashable + Clone + Send + Sync, const DEPTH: u8> PoolFrontierUpdate<H, DEPTH> {
+    fn new(prior: CommitmentTree<H, DEPTH>) -> Self {
+        Self {
+            prior,
+            leaves: Vec::new(),
+            roots: BTreeMap::new(),
         }
     }
-    let sapling = append_leaves(sapling, sapling_leaves)?;
-    let orchard = append_leaves(orchard, orchard_leaves)?;
-    let ironwood = append_leaves(ironwood, ironwood_leaves)?;
-    let mut hash = last.hash.clone();
-    hash.reverse();
-    tree.hash = hex::encode(hash);
-    tree.height = last.height;
-    tree.time = last.time;
-    let mut bytes = Vec::new();
-    write_commitment_tree(&sapling, &mut bytes).map_err(|error| invalid(error.to_string()))?;
-    tree.sapling_tree = hex::encode(&bytes);
-    bytes.clear();
-    write_commitment_tree(&orchard, &mut bytes).map_err(|error| invalid(error.to_string()))?;
-    tree.orchard_tree = hex::encode(&bytes);
-    bytes.clear();
-    write_commitment_tree(&ironwood, &mut bytes).map_err(|error| invalid(error.to_string()))?;
-    tree.ironwood_tree = hex::encode(bytes);
-    Ok(tree)
+
+    fn reuse_roots<E>(&mut self, mut root: impl FnMut(Address) -> Result<H, E>) -> Result<(), E> {
+        let prior_size = self.prior.size() as u64;
+        let size = prior_size + self.leaves.len() as u64;
+        if self.leaves.is_empty() || size > 1u64 << DEPTH {
+            return Ok(());
+        }
+        let position = Position::from(size - 1);
+        for (address, source) in position.witness_addrs(DEPTH.into()) {
+            if matches!(source, Source::Past(_)) {
+                reuse_subtree_root(address, prior_size, &mut self.roots, &mut root);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<CommitmentTree<H, DEPTH>, CdnError> {
+        append_leaves(self.prior, self.leaves, self.roots)
+    }
+}
+
+fn reuse_subtree_root<H, E>(address: Address, prior_size: u64, roots: &mut BTreeMap<Address, H>, root: &mut impl FnMut(Address) -> Result<H, E>) {
+    if u64::from(address.position_range_start()) >= prior_size {
+        // Only reuse complete subtrees covered by this scan. A pruned tree may
+        // no longer have this address, so fall back to the compact block leaves.
+        if let Ok(hash) = root(address) {
+            roots.insert(address, hash);
+        }
+    } else if u64::from(address.position_range_end()) > prior_size {
+        let (left, right) = address.children().expect("a subtree crossing the start has children");
+        reuse_subtree_root(left, prior_size, roots, root);
+        reuse_subtree_root(right, prior_size, roots, root);
+    }
 }
 
 fn append_leaves<H: Hashable + Clone + Send + Sync, const DEPTH: u8>(
     mut tree: CommitmentTree<H, DEPTH>,
     leaves: Vec<H>,
+    roots: BTreeMap<Address, H>,
 ) -> Result<CommitmentTree<H, DEPTH>, CdnError> {
-    if leaves.len() < PARALLEL_SUBTREE_LEAVES || rayon::current_num_threads() == 1 {
+    if roots.is_empty() && (leaves.len() < PARALLEL_SUBTREE_LEAVES || rayon::current_num_threads() == 1) {
         for leaf in leaves {
             tree.append(leaf).map_err(|()| invalid("history commitment tree is full"))?;
         }
@@ -338,7 +421,7 @@ fn append_leaves<H: Hashable + Clone + Send + Sync, const DEPTH: u8>(
         return Err(invalid("history commitment tree is full"));
     }
     let prior = tree.to_frontier();
-    let mut known_roots = BTreeMap::new();
+    let mut known_roots: BTreeMap<_, _> = roots.iter().map(|(&address, root)| (address, root)).collect();
     if let Some(prior) = prior.value() {
         known_roots.insert(Address::above_position(0.into(), prior.position()), prior.leaf());
         for (address, source) in prior.position().witness_addrs(DEPTH.into()) {
@@ -370,15 +453,14 @@ fn append_leaves<H: Hashable + Clone + Send + Sync, const DEPTH: u8>(
 }
 
 fn frontier_subtree_root<H: Hashable + Clone + Send + Sync>(address: Address, prior_size: u64, known_roots: &BTreeMap<Address, &H>, leaves: &[H]) -> H {
+    if let Some(&root) = known_roots.get(&address) {
+        return root.clone();
+    }
     let start = u64::from(address.position_range_start());
     if start >= prior_size {
         let end = u64::from(address.position_range_end());
         return hash_complete_subtree(address.level(), &leaves[(start - prior_size) as usize..(end - prior_size) as usize]);
     }
-    if let Some(&root) = known_roots.get(&address) {
-        return root.clone();
-    }
-
     // A subtree spanning the prior frontier can be split until its old children match
     // the stored frontier and its new children contain only leaves from this batch.
     let (left, right) = address.children().expect("old frontier contains every required prior leaf");
@@ -421,13 +503,59 @@ mod tests {
             for leaf in &leaves[range.clone()] {
                 serial.append(*leaf).unwrap();
             }
-            parallel = threads.install(|| append_leaves(parallel, leaves[range].to_vec())).unwrap();
+            parallel = threads.install(|| append_leaves(parallel, leaves[range].to_vec(), BTreeMap::new())).unwrap();
             let mut serial_bytes = Vec::new();
             let mut parallel_bytes = Vec::new();
             write_commitment_tree(&serial, &mut serial_bytes).unwrap();
             write_commitment_tree(&parallel, &mut parallel_bytes).unwrap();
             assert_eq!(serial_bytes, parallel_bytes);
         }
-        assert!(threads.install(|| append_leaves(parallel, leaves[4096..].to_vec())).is_err());
+        assert!(threads.install(|| append_leaves(parallel, leaves[4096..].to_vec(), BTreeMap::new())).is_err());
+    }
+
+    #[test]
+    fn frontier_reuses_scanned_roots_with_fallback_for_pruned_nodes() {
+        let leaf = |value: u8| {
+            let mut encoded = [0; 32];
+            encoded[0] = value;
+            orchard::tree::MerkleHashOrchard::read(&encoded[..]).unwrap()
+        };
+        let mut prior = CommitmentTree::<_, 5>::empty();
+        for value in 1..=5 {
+            prior.append(leaf(value)).unwrap();
+        }
+        let leaves: Vec<_> = (6..=17).map(leaf).collect();
+        let mut expected = prior.clone();
+        for &leaf in &leaves {
+            expected.append(leaf).unwrap();
+        }
+
+        let mut update = PoolFrontierUpdate::new(prior);
+        update.leaves = leaves;
+        let mut looked_up = Vec::new();
+        update
+            .reuse_roots(|address| {
+                let start = u64::from(address.position_range_start()) as usize;
+                let end = u64::from(address.position_range_end()) as usize;
+                looked_up.push(start..end);
+                if start == 8 {
+                    let mut shard = CommitmentTree::<_, 3>::empty();
+                    for value in 9..=16 {
+                        shard.append(leaf(value)).unwrap();
+                    }
+                    Ok(shard.root())
+                } else {
+                    Err(())
+                }
+            })
+            .unwrap();
+        assert_eq!(looked_up, vec![5..6, 6..8, 8..16]);
+
+        let actual = update.finish().unwrap();
+        let mut expected_bytes = Vec::new();
+        let mut actual_bytes = Vec::new();
+        write_commitment_tree(&expected, &mut expected_bytes).unwrap();
+        write_commitment_tree(&actual, &mut actual_bytes).unwrap();
+        assert_eq!(actual_bytes, expected_bytes);
     }
 }
