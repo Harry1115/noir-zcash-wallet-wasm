@@ -3025,8 +3025,6 @@ dependencies = [
 [[package]]
 name = "shardtree"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "211c5ae6ff1fda9efe2cd8b90737744b3b3989f98740319284946bf110b862ed"
 dependencies = [
  "bitflags",
  "either",

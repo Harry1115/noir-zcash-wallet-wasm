@@ -117,6 +117,7 @@ panic = 'abort'
 strip = true
 
 [patch.crates-io]
+shardtree = { path = "./crates/shardtree" }
 voting-crypto-deps = { path = "./zcash_voting/browser-deps/voting-crypto-deps" }
 pczt = { path = "./librustzcash/pczt" }
 zcash_client_backend = { path = "./librustzcash/zcash_client_backend" }

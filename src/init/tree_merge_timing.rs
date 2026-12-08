@@ -15,6 +15,10 @@ const MERGE_SPAN: &str = "put_blocks_tree_merge";
 // shardtree's instrumented methods provide the boundaries for the synchronous calls.
 const INSERT_TREE_SPAN: &str = "insert_tree";
 const PRUNE_SPAN: &str = "prune_excess_checkpoints";
+const READ_SHARD_SPAN: &str = "read_shard";
+const MERGE_SHARD_SPAN: &str = "merge_shard";
+const CHECK_SHARD_CAP_SPAN: &str = "check_shard_cap";
+const WRITE_SHARD_SPAN: &str = "write_shard";
 
 pub(crate) fn enable_timing(filter: EnvFilter) -> EnvFilter {
     filter
@@ -24,7 +28,11 @@ pub(crate) fn enable_timing(filter: EnvFilter) -> EnvFilter {
 }
 
 fn is_tree_operation(metadata: &Metadata<'_>) -> bool {
-    metadata.target() == "shardtree" && matches!(metadata.name(), INSERT_TREE_SPAN | PRUNE_SPAN)
+    metadata.target() == "shardtree"
+        && matches!(
+            metadata.name(),
+            INSERT_TREE_SPAN | PRUNE_SPAN | READ_SHARD_SPAN | MERGE_SHARD_SPAN | CHECK_SHARD_CAP_SPAN | WRITE_SHARD_SPAN
+        )
 }
 
 pub(crate) fn is_timing_span(metadata: &Metadata<'_>) -> bool {
@@ -36,11 +44,25 @@ struct TreeMergeTiming {
     from_height: u64,
     end_height_exclusive: u64,
     complete: bool,
-    inserts: usize,
-    insert_time: Duration,
-    prune_calls: usize,
-    prune_time: Duration,
+    insert: OperationTiming,
+    prune: OperationTiming,
     prune_time_during_inserts: Duration,
+    shard_read: OperationTiming,
+    shard_merge: OperationTiming,
+    shard_cap_check: OperationTiming,
+    shard_write: OperationTiming,
+}
+
+#[derive(Default)]
+struct OperationTiming {
+    calls: usize,
+    elapsed: Duration,
+}
+
+impl OperationTiming {
+    fn ms(&self) -> f64 {
+        self.elapsed.as_secs_f64() * 1_000.0
+    }
 }
 
 impl Visit for TreeMergeTiming {
@@ -69,6 +91,11 @@ fn merge_scope<'a, S: LookupSpan<'a>>(span: &SpanRef<'a, S>) -> Option<SpanRef<'
         .find(|parent| parent.name() == MERGE_SPAN && parent.metadata().target() == "zcash_sync_timing")
 }
 
+fn inside_insert<'a, S: LookupSpan<'a>>(span: &SpanRef<'a, S>) -> bool {
+    span.parent()
+        .is_some_and(|parent| parent.name() == INSERT_TREE_SPAN && parent.metadata().target() == "shardtree")
+}
+
 pub(crate) struct TreeMergeTimingLayer(pub(crate) fn(String));
 
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TreeMergeTimingLayer {
@@ -85,6 +112,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TreeMergeTimingLayer {
     fn on_enter(&self, id: &Id, ctx: Context<'_, S>) {
         if let Some(span) = ctx.span(id)
             && is_tree_operation(span.metadata())
+            // Count shard operations performed by insert_tree itself. Frontier
+            // insertion and pruning can also read or write shards.
+            && (matches!(span.name(), INSERT_TREE_SPAN | PRUNE_SPAN) || inside_insert(&span))
             && merge_scope(&span).is_some()
         {
             span.extensions_mut().insert(OperationStart(Instant::now()));
@@ -105,21 +135,23 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TreeMergeTimingLayer {
             return;
         };
 
-        match span.name() {
-            INSERT_TREE_SPAN => {
-                timing.inserts += 1;
-                timing.insert_time += elapsed;
-            }
+        let operation = match span.name() {
+            INSERT_TREE_SPAN => &mut timing.insert,
             PRUNE_SPAN => {
-                timing.prune_calls += 1;
-                timing.prune_time += elapsed;
                 // Frontier insertion can prune independently of subtree insertion.
-                if span.parent().is_some_and(|parent| parent.name() == INSERT_TREE_SPAN) {
+                if inside_insert(&span) {
                     timing.prune_time_during_inserts += elapsed;
                 }
+                &mut timing.prune
             }
-            _ => {}
-        }
+            READ_SHARD_SPAN => &mut timing.shard_read,
+            MERGE_SHARD_SPAN => &mut timing.shard_merge,
+            CHECK_SHARD_CAP_SPAN => &mut timing.shard_cap_check,
+            WRITE_SHARD_SPAN => &mut timing.shard_write,
+            _ => return,
+        };
+        operation.calls += 1;
+        operation.elapsed += elapsed;
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>, ctx: Context<'_, S>) {
@@ -137,15 +169,31 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TreeMergeTimingLayer {
             && let Some(timing) = span.extensions_mut().remove::<TreeMergeTiming>()
             && timing.complete
         {
-            let merge = timing.insert_time.saturating_sub(timing.prune_time_during_inserts);
+            let merge = timing.insert.elapsed.saturating_sub(timing.prune_time_during_inserts);
             (self.0)(format!(
-                "[SYNC TREE MERGE TIMING] from_height={} end_height_exclusive={} subtree_merge_ms={:.3} subtree_merge_calls={} checkpoint_prune_ms={:.3} checkpoint_prune_calls={}",
+                concat!(
+                    "[SYNC TREE MERGE TIMING] from_height={} end_height_exclusive={}",
+                    " subtree_merge_ms={:.3} subtree_merge_calls={}",
+                    " checkpoint_prune_ms={:.3} checkpoint_prune_calls={}",
+                    " shard_read_ms={:.3} shard_read_calls={}",
+                    " shard_merge_ms={:.3} shard_merge_calls={}",
+                    " shard_cap_check_ms={:.3} shard_cap_check_calls={}",
+                    " shard_write_ms={:.3} shard_write_calls={}",
+                ),
                 timing.from_height,
                 timing.end_height_exclusive,
                 merge.as_secs_f64() * 1_000.0,
-                timing.inserts,
-                timing.prune_time.as_secs_f64() * 1_000.0,
-                timing.prune_calls,
+                timing.insert.calls,
+                timing.prune.ms(),
+                timing.prune.calls,
+                timing.shard_read.ms(),
+                timing.shard_read.calls,
+                timing.shard_merge.ms(),
+                timing.shard_merge.calls,
+                timing.shard_cap_check.ms(),
+                timing.shard_cap_check.calls,
+                timing.shard_write.ms(),
+                timing.shard_write.calls,
             ));
         }
     }
