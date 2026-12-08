@@ -130,13 +130,13 @@ export interface ConfirmationsPolicy {
 }
 
 export interface CompactBlockCdnOptions {
-    /** Dataset root, such as compact-blocks/v2 or compact-blocks/v3. */
+    /** Dataset root. WASM appends /{network}/shielded-default/manifest.json. */
     baseUrl: string;
     /** Per-request timeout. Defaults to 30000. */
     requestTimeoutMs?: number;
     /** Maximum decompressed chunk size. Defaults to 128 MiB. */
     maxChunkBytes?: number;
-    /** Maximum concurrent CDN chunk requests. Defaults to 8; valid range is 1 through 8. */
+    /** Maximum concurrent CDN chunk requests. Defaults to 16 and accepts 1 through 16. */
     maxConcurrentChunkRequests?: number;
 }
 

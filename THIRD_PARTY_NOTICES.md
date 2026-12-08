@@ -10,6 +10,7 @@ package.
 | --- | --- | --- |
 | ChainSafe WebZjs-derived wallet code within `src/` | [ChainSafe/WebZjs](https://github.com/ChainSafe/WebZjs), MIT or Apache-2.0 at the recipient's option | File-level source mapping below. This does not describe NoirWallet as a Git fork. |
 | `librustzcash/`, including Sprout test vectors | [zcash/librustzcash](https://github.com/zcash/librustzcash), MIT or Apache-2.0 | [`librustzcash/COPYING.md`](librustzcash/COPYING.md) and its license files; source revision in [`librustzcash/UPSTREAM.md`](librustzcash/UPSTREAM.md). |
+| `crates/shardtree/` | `shardtree` 0.8.0 from [zcash/incrementalmerkletree](https://github.com/zcash/incrementalmerkletree), MIT or Apache-2.0 | The vendored package retains its [upstream revision](crates/shardtree/.cargo_vcs_info.json), [MIT license](crates/shardtree/LICENSE-MIT), and [Apache-2.0 license](crates/shardtree/LICENSE-APACHE). |
 | `zcash_voting/` | [valargroup/zcash_voting](https://github.com/valargroup/zcash_voting), MIT or Apache-2.0 | [`zcash_voting/LICENSE-MIT`](zcash_voting/LICENSE-MIT), [`zcash_voting/LICENSE-APACHE`](zcash_voting/LICENSE-APACHE), and [`zcash_voting/UPSTREAM.md`](zcash_voting/UPSTREAM.md). |
 | `zcash_voting/browser-deps/rusqlite/` | rusqlite, MIT | [`zcash_voting/browser-deps/rusqlite/LICENSE`](zcash_voting/browser-deps/rusqlite/LICENSE). |
 | `zcash_voting/browser-deps/pir-client/` | [valargroup/vote-nullifier-pir](https://github.com/valargroup/vote-nullifier-pir), MIT or Apache-2.0 | The vendored crate manifest declares its upstream and license. |

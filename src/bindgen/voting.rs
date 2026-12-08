@@ -81,6 +81,9 @@ impl WebVotingSession {
         self.inner.storage_key()
     }
 
+    /// Receives submission progress as `(stage, elapsedMs, completed, total)`.
+    /// A negative `elapsedMs` indicates work is in progress. Proof counters are
+    /// zero for stage-level events. Pass `null` to clear the listener.
     #[wasm_bindgen(js_name = setProgressListener)]
     pub fn set_progress_listener(&self, listener: Option<js_sys::Function>) {
         self.inner.submission_progress.set_listener(listener);
