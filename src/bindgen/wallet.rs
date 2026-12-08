@@ -215,7 +215,7 @@ impl WebWallet {
         if self.applied_sync_journal.borrow().is_empty() || entry.len() < 12 {
             return Ok(false);
         }
-        let db = self.inner.db.read().await;
+        let db = self.inner.sync_db_read("check_applied_journal").await;
         let revision = db.chain_state_revision();
         let digest = sync_journal_digest(entry);
         if !self
@@ -664,7 +664,7 @@ impl WebWallet {
         if let Err(error) = self.inner.process_pending_transaction_requests().await {
             tracing::warn!("Unable to enhance transaction history: {error}");
         }
-        let db = self.inner.db.read().await;
+        let db = self.inner.sync_db_read("read_transaction_history").await;
         let entries = db.get_transaction_history(AccountId::from(account_id));
         serde_wasm_bindgen::to_value(&entries).map_err(Error::from)
     }
@@ -717,7 +717,7 @@ impl WebWallet {
             PreparedSyncBatch::CheckpointRequired => JsValue::from_str("checkpoint-required"),
             PreparedSyncBatch::Rewound => JsValue::from_str("rewound"),
             PreparedSyncBatch::Journal(entry) => {
-                let revision = self.inner.db.read().await.chain_state_revision();
+                let revision = self.inner.sync_db_read("read_applied_journal_revision").await.chain_state_revision();
                 let mut applied = self.applied_sync_journal.borrow_mut();
                 if applied.len() == 32 {
                     applied.pop_front();

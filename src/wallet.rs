@@ -108,6 +108,8 @@ macro_rules! time_sync_stage {
 
 #[cfg(all(target_arch = "wasm32", debug_assertions))]
 mod browser_fixture;
+pub(crate) mod lock_timing;
+use lock_timing::{SyncLockGuard, SyncLockWait};
 
 #[cfg(test)]
 mod confirmations_tests;
@@ -686,6 +688,7 @@ impl SyncBatchTiming {
             scan_ms = self.scan.as_millis() as u64,
             enhance_ms = self.enhance.as_millis() as u64,
             total_ms = started.elapsed().as_millis() as u64,
+            end_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
             "[SYNC TIMING]"
         );
     }
@@ -1075,6 +1078,11 @@ pub struct Wallet<W, T> {
 }
 
 impl<W, T> Wallet<W, T> {
+    pub(crate) async fn sync_db_read(&self, operation: &'static str) -> SyncLockGuard<tokio::sync::RwLockReadGuard<'_, W>> {
+        let timing = SyncLockWait::new("wallet_db", "read", operation);
+        timing.acquired(self.db.read().await)
+    }
+
     /// Records that enhancing `txid` failed, keeping the attempt count for reporting.
     fn record_enhancement_failure(&self, txid: TxId, kind: EnhancementFailureKind) {
         let mut failures = self.lock_enhancement_failures();
@@ -1088,10 +1096,11 @@ impl<W, T> Wallet<W, T> {
         self.lock_enhancement_failures().remove(&txid);
     }
 
-    fn lock_enhancement_failures(&self) -> std::sync::MutexGuard<'_, BTreeMap<TxId, TrackedEnhancementFailure>> {
+    fn lock_enhancement_failures(&self) -> SyncLockGuard<std::sync::MutexGuard<'_, BTreeMap<TxId, TrackedEnhancementFailure>>> {
         // The map is presentation state updated from a single critical section, so a poisoned
         // lock carries no corrupted wallet data behind it.
-        self.enhancement_failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        let timing = SyncLockWait::new("enhancement_failures", "mutex", "access_enhancement_failures");
+        timing.acquired(self.enhancement_failures.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
     /// Counts one pass over the request queue.
@@ -1173,7 +1182,7 @@ where
     // Encodes the MemoryWallet into protobuf bytes
     pub async fn db_to_bytes(&self) -> Result<Vec<u8>, Error> {
         let mut memory_wallet_bytes = Vec::new();
-        let db = self.db.read().await;
+        let db = self.sync_db_read("export_snapshot").await;
         let encoded_len = db.encoded_len()?;
         memory_wallet_bytes
             .try_reserve_exact(encoded_len)
@@ -1183,7 +1192,7 @@ where
     }
 
     pub async fn db_to_bytes_chunked<F: FnMut(&[u8])>(&self, flush_fn: F) -> Result<(), Error> {
-        let db = self.db.read().await;
+        let db = self.sync_db_read("export_snapshot_chunked").await;
         db.encode_chunked(flush_fn)?;
         Ok(())
     }
@@ -1392,13 +1401,13 @@ where
             return Ok(None);
         };
         let started = Instant::now();
-        let mut session = history.lock().await;
+        let mut session = SyncLockWait::new("cdn_session", "mutex", "prepare_historical_batch").acquired(history.lock().await);
         if !self.load_historical_source(config, &mut session).await {
             return Ok(None);
         }
-        if self.db.read().await.chain_height()?.is_none() {
+        if self.sync_db_read("check_historical_tip").await.chain_height()?.is_none() {
             self.with_lightwalletd(async |mut client, _, _| {
-                let revision = self.db.read().await.chain_state_revision();
+                let revision = self.sync_db_read("read_historical_revision").await.chain_state_revision();
                 self.refresh_chain_tip(&mut client, &revision).await?;
                 self.refresh_transparent_utxos_for_all_accounts(&mut client, &revision).await
             })
@@ -1406,7 +1415,7 @@ where
             session.refresh_after_history = true;
         }
         let (tip, suggested, revision) = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("plan_historical_batch").await;
             let Some(tip) = db.chain_height()? else {
                 return Ok(None);
             };
@@ -1439,7 +1448,7 @@ where
             let state = tree.to_chain_state()?;
 
             let (roots, inputs) = {
-                let db = self.db.read().await;
+                let db = self.sync_db_read("verify_historical_batch").await;
                 ensure_chain_revision(&*db, &revision)?;
                 if db.get_block_hash(state.block_height())?.is_some_and(|hash| hash != state.block_hash()) {
                     return Err(Error::Sync("Historical checkpoint differs from the stored blockchain".into()));
@@ -1467,7 +1476,7 @@ where
             }
             let scan_finished = Instant::now();
 
-            let mut db = self.checked_sync_range_write(&revision, &suggested, &inputs).await?;
+            let mut db = self.checked_sync_range_write(&revision, &suggested, &inputs, "commit_historical_batch").await?;
             if db.chain_height()? != Some(tip) || roots != source.roots(&*db, tip).map_err(historical_data_error)? {
                 return Err(Error::HistoryQueryStale);
             }
@@ -1578,11 +1587,12 @@ where
 
     // The check and mutation must use the same guard: checking before acquiring
     // the write lock would leave a race with a concurrent chain rewind.
-    async fn checked_history_write(&self, revision: &W::Revision) -> Result<tokio::sync::RwLockWriteGuard<'_, W>, Error>
+    async fn checked_history_write(&self, revision: &W::Revision, operation: &'static str) -> Result<SyncLockGuard<tokio::sync::RwLockWriteGuard<'_, W>>, Error>
     where
         W: WalletChainRevision,
     {
-        let db = self.db.write().await;
+        let timing = SyncLockWait::new("wallet_db", "write", operation);
+        let db = timing.acquired(self.db.write().await);
         ensure_chain_revision(&*db, revision)?;
         Ok(db)
     }
@@ -1628,16 +1638,19 @@ where
         let prefer_zero_indexer = if needs_enhancement {
             false
         } else {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("inspect_transaction_request").await;
             matches!(db.get_transaction(requested_txid), Ok(Some(tx)) if requires_zero_indexer(&tx))
         };
         let response = self.fetch_transaction_for_request(requested_txid, prefer_zero_indexer).await;
-        let mut db = self.checked_history_write(revision).await.map_err(|error| match error {
-            // The chain moved underneath the snapshot: nothing in this batch can be trusted.
-            Error::HistoryQueryStale => RequestFailure::Stale,
-            // The wallet could not even be opened for writing.
-            other => RequestFailure::fatal(other),
-        })?;
+        let mut db = self
+            .checked_history_write(revision, "apply_transaction_request")
+            .await
+            .map_err(|error| match error {
+                // The chain moved underneath the snapshot: nothing in this batch can be trusted.
+                Error::HistoryQueryStale => RequestFailure::Stale,
+                // The wallet could not even be opened for writing.
+                other => RequestFailure::fatal(other),
+            })?;
         let raw = match response {
             Ok(raw) => raw,
             Err(status) if status.code() == tonic::Code::NotFound => {
@@ -1745,7 +1758,7 @@ where
         // database guard across an RPC or stream await. Each reply is checked
         // under its write guard so a rewind cannot be undone by an old reply.
         let (revision, transaction_requests) = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("read_transaction_requests").await;
             let requests = db.transaction_data_requests()?.into_iter().fold(BTreeMap::new(), |mut requests, request| {
                 match request {
                     TransactionDataRequest::GetStatus(txid) => {
@@ -1799,7 +1812,7 @@ where
         let mut remaining_address_requests = 4096;
         loop {
             let (chain_tip, address_requests) = {
-                let db = self.db.read().await;
+                let db = self.sync_db_read("plan_address_history").await;
                 ensure_chain_revision(&*db, &revision)?;
                 let requests = db
                     .transaction_data_requests()?
@@ -1856,7 +1869,7 @@ where
             while let Some(result) = replies.next().await {
                 match result {
                     Ok(Some((request, as_of_height))) => {
-                        let mut db = self.checked_history_write(&revision).await?;
+                        let mut db = self.checked_history_write(&revision, "advance_address_history").await?;
                         db.notify_address_checked(request.clone(), as_of_height)?;
                         completed_address_requests.insert(request);
                         made_progress = true;
@@ -1894,7 +1907,7 @@ where
                 .await
                 .map_err(|_| chain_data_call_timed_out("the transparent history stream"))??
             {
-                let mut db = self.checked_history_write(revision).await?;
+                let mut db = self.checked_history_write(revision, "store_address_history_transaction").await?;
                 let mined_height = match raw.height {
                     0 | u64::MAX => {
                         return Err(Error::Generic(format!(
@@ -1920,7 +1933,7 @@ where
         W: WalletChainRevision + Clone,
     {
         let (bounds, revision, ranges, chain_tip) = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("plan_rescan").await;
             let birthday = db
                 .get_wallet_birthday()?
                 .ok_or_else(|| Error::Generic("Range sync needs an account".to_owned()))?;
@@ -1989,7 +2002,7 @@ where
             }
         }
 
-        let mut db = self.checked_history_write(&revision).await?;
+        let mut db = self.checked_history_write(&revision, "commit_rescan").await?;
         if Self::pending_ranges_with_successors(&*db, &bounds)? != ranges {
             return Err(Error::HistoryQueryStale);
         }
@@ -2047,7 +2060,7 @@ where
         let Some((config, history)) = self.history_config() else {
             return Ok(None);
         };
-        let mut session = history.lock().await;
+        let mut session = SyncLockWait::new("cdn_session", "mutex", "download_historical_rescan").acquired(history.lock().await);
         if !self.load_historical_source(config, &mut session).await {
             return Ok(None);
         }
@@ -2057,7 +2070,9 @@ where
         }
         let result = async {
             source.load_roots().await.map_err(historical_data_error)?;
-            let roots = source.roots(&*self.db.read().await, tip).map_err(historical_data_error)?;
+            let roots = source
+                .roots(&*self.sync_db_read("read_rescan_roots").await, tip)
+                .map_err(historical_data_error)?;
             let (tree, blocks, _) = source.download(start, end).await.map_err(historical_data_error)?;
             let state = tree.to_chain_state()?;
             source.set_predecessor(
@@ -2187,7 +2202,7 @@ where
         W: WalletChainRevision,
     {
         let revision = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("read_enhancement_revision").await;
             db.chain_state_revision()
         };
         match self.process_transaction_request(txid, true, &revision).await {
@@ -2256,11 +2271,12 @@ where
         revision: &W::Revision,
         pending_range: &ScanRange,
         inputs: &ScanInputs<AccountId>,
-    ) -> Result<tokio::sync::RwLockWriteGuard<'_, W>, Error>
+        operation: &'static str,
+    ) -> Result<SyncLockGuard<tokio::sync::RwLockWriteGuard<'_, W>>, Error>
     where
         W: WalletChainRevision,
     {
-        let db = self.checked_history_write(revision).await?;
+        let db = self.checked_history_write(revision, operation).await?;
         if db.suggest_scan_ranges()?.iter().find(|range| !range.is_empty()) != Some(pending_range) || !inputs.is_current(&*db, &self.network)? {
             return Err(Error::HistoryQueryStale);
         }
@@ -2280,13 +2296,18 @@ where
         W: WalletChainRevision,
     {
         let inputs = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("read_scan_inputs").await;
             ensure_chain_revision(&*db, revision)?;
             ScanInputs::read(&*db, range.block_range().start, optimized)?
         };
         let scanned = scan_blocks_from_inputs(&self.network, cache, &inputs, chain_state, range.len());
 
-        let mut db = self.checked_sync_range_write(revision, pending_range, &inputs).await?;
+        let operation = if range.priority() == ScanPriority::Verify {
+            "commit_inline_verify"
+        } else {
+            "commit_regular_batch"
+        };
+        let mut db = self.checked_sync_range_write(revision, pending_range, &inputs, operation).await?;
         let result = scanned.and_then(|scanned: ScannedBatch<AccountId>| scanned.apply(&mut *db, chain_state).map_err(ChainError::Wallet));
         Self::handle_scan_result(&mut *db, result)
     }
@@ -2337,9 +2358,9 @@ where
     where
         W: WalletChainRevision,
     {
-        let _sync = self.sync_lock.lock().await;
+        let _sync = SyncLockWait::new("sync", "mutex", "sync_session_setup").acquired(self.sync_lock.lock().await);
         let mut historical_session = if let Some((config, history)) = self.history_config() {
-            let mut session = history.lock().await;
+            let mut session = SyncLockWait::new("cdn_session", "mutex", "setup_cdn_session").acquired(history.lock().await);
             *session = Default::default();
             if self.load_historical_source(config, &mut session).await {
                 Some(session)
@@ -2352,10 +2373,10 @@ where
         let historical_source = historical_session.as_ref().and_then(|session| session.source.as_ref());
         let result = self
             .with_lightwalletd(async |mut client, _, _| {
-                let revision = self.db.read().await.chain_state_revision();
+                let revision = self.sync_db_read("read_setup_revision").await.chain_state_revision();
                 let tip_height = time_sync_stage!("session", "chain_tip", self.fetch_chain_tip(&mut client).await)?;
                 let using_history = if let Some(source) = historical_source {
-                    let mut db = self.checked_history_write(&revision).await?;
+                    let mut db = self.checked_history_write(&revision, "update_historical_tip").await?;
                     db.update_chain_tip(tip_height)?;
                     db.suggest_scan_ranges()?
                         .into_iter()
@@ -2389,7 +2410,7 @@ where
         W: WalletChainRevision,
     {
         let tip_height = self.fetch_chain_tip(client).await?;
-        self.checked_history_write(revision).await?.update_chain_tip(tip_height)?;
+        self.checked_history_write(revision, "update_chain_tip").await?.update_chain_tip(tip_height)?;
         Ok(tip_height)
     }
 
@@ -2464,7 +2485,7 @@ where
         T: 'static,
     {
         let Some(_sync) = await_sync_stage(
-            async { Ok(self.sync_lock.lock().await) },
+            async { Ok(SyncLockWait::new("sync", "mutex", "prepare_sync_batch").acquired(self.sync_lock.lock().await)) },
             #[cfg(target_arch = "wasm32")]
             interruption.as_ref().map(|context| context.signal),
         )
@@ -2489,7 +2510,8 @@ where
                 None => return Ok(PreparedSyncBatch::RefreshInterrupted),
                 _ => {}
             }
-            refresh |= history.lock().await.refresh_after_history;
+            let timing = SyncLockWait::new("cdn_session", "mutex", "read_cdn_refresh_flag");
+            refresh |= timing.acquired(history.lock().await).refresh_after_history;
         }
         let result = self
             .with_lightwalletd_interruptible(
@@ -2530,7 +2552,8 @@ where
             Ok(PreparedSyncBatch::Complete | PreparedSyncBatch::Scanned { .. } | PreparedSyncBatch::Journal(_))
         ) && let Some((_, history)) = self.history_config()
         {
-            history.lock().await.refresh_after_history = false;
+            let timing = SyncLockWait::new("cdn_session", "mutex", "clear_cdn_refresh_flag");
+            timing.acquired(history.lock().await).refresh_after_history = false;
         }
         result
     }
@@ -2561,7 +2584,7 @@ where
         let mut block_source = self.block_source();
 
         let started = Instant::now();
-        let revision = self.db.read().await.chain_state_revision();
+        let revision = self.sync_db_read("read_regular_revision").await.chain_state_revision();
 
         #[cfg(target_arch = "wasm32")]
         let mut has_unjournaled_changes = refresh;
@@ -2637,7 +2660,7 @@ where
             let db_cache = MemBlockCache::new();
             loop {
                 let (revision, scan_ranges) = {
-                    let db = self.db.read().await;
+                    let db = self.sync_db_read("plan_inline_verify").await;
                     (db.chain_state_revision(), db.suggest_scan_ranges()?)
                 };
                 match scan_ranges.first() {
@@ -2697,7 +2720,7 @@ where
 
         // 4. Get next scan range
         let (revision, pending_range) = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("plan_regular_batch").await;
             (db.chain_state_revision(), db.suggest_scan_ranges()?.into_iter().find(|range| !range.is_empty()))
         };
         let pending_range = match pending_range {
@@ -2889,12 +2912,12 @@ where
         db_cache.insert(compact_blocks).await.map_err(|e| Error::Generic(format!("{e}")))?;
 
         let (revision, inputs) = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("read_journal_inputs").await;
             (db.chain_state_revision(), ScanInputs::read(&*db, from_height, false)?)
         };
         let scanned = scan_blocks_from_inputs(&self.network, &db_cache, &inputs, &chain_state, block_count);
 
-        let mut db = self.checked_history_write(&revision).await?;
+        let mut db = self.checked_history_write(&revision, "commit_journal").await?;
         if !inputs.is_current(&*db, &self.network)? {
             return Err(Error::HistoryQueryStale);
         }
@@ -3022,7 +3045,7 @@ where
             ))
         };
         let (sapling_start, orchard_start, ironwood_start) = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("plan_subtree_roots").await;
             ensure_chain_revision(&*db, revision)?;
             starts(&db)?
         };
@@ -3055,7 +3078,7 @@ where
         })
         .await?;
 
-        let mut db = self.checked_history_write(revision).await?;
+        let mut db = self.checked_history_write(revision, "commit_subtree_roots").await?;
         if starts(&db)? != (sapling_start, orchard_start, ironwood_start) {
             return Err(Error::HistoryQueryStale);
         }
@@ -3076,7 +3099,7 @@ where
         W: WalletChainRevision,
     {
         let account_ids = {
-            let db = self.db.read().await;
+            let db = self.sync_db_read("list_utxo_accounts").await;
             ensure_chain_revision(&*db, revision)?;
             db.get_account_ids()?
         };
@@ -3086,7 +3109,7 @@ where
         };
         for account_id in account_ids {
             let request = {
-                let db = self.db.read().await;
+                let db = self.sync_db_read("plan_utxo_query").await;
                 ensure_chain_revision(&*db, revision)?;
                 service::GetAddressUtxosArg {
                     start_height: db.utxo_query_height(account_id)?.into(),
@@ -3100,18 +3123,23 @@ where
             };
             let mut outputs = std::pin::pin!(zcash_client_backend::sync::stream_utxos(client, request, account_id).await.map_err(rpc_error)?);
             while let Some(output) = outputs.try_next().await.map_err(rpc_error)? {
-                self.checked_history_write(revision).await?.put_received_transparent_utxo(&output)?;
+                self.checked_history_write(revision, "store_utxo")
+                    .await?
+                    .put_received_transparent_utxo(&output)?;
             }
         }
         Ok(())
     }
 
     pub async fn get_wallet_summary(&self) -> Result<Option<WalletSummary<AccountId>>, Error> {
-        Ok(self.db.read().await.get_wallet_summary(self.query_confirmations_policy())?)
+        Ok(self
+            .sync_db_read("read_wallet_summary")
+            .await
+            .get_wallet_summary(self.query_confirmations_policy())?)
     }
 
     pub(crate) async fn get_wallet_summary_with_shieldable_balances(&self) -> Result<Option<(WalletSummary<AccountId>, HashMap<AccountId, Zatoshis>)>, Error> {
-        let db = self.db.read().await;
+        let db = self.sync_db_read("read_wallet_summary").await;
         let Some(summary) = db.get_wallet_summary(self.query_confirmations_policy())? else {
             return Ok(None);
         };
