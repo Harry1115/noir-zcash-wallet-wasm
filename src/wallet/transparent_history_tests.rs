@@ -183,6 +183,7 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -375,6 +376,54 @@ async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert!(main.0.lock().unwrap().is_empty());
     assert!(backup.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn transparent_history_fallback_shares_network_check_and_skips_a_timed_out_endpoint() {
+    let (mut wallet, _, _) = fixture();
+    let primary = HistoryRpc::default();
+    let fallback = HistoryRpc::default();
+    let network_info = fallback.pending_reply::<service::LightdInfo>("/GetLightdInfo");
+    let revision = wallet.db.read().await.chain_state_revision();
+    let first_rpc = primary.pending("/GetTaddressTxids");
+    let second_rpc = primary.pending("/GetTaddressTxids");
+    primary.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: u64::from(TIP),
+            ..Default::default()
+        }],
+    );
+    wallet.client = super::CompactTxStreamerClient::new(primary.clone());
+    wallet.set_lightwalletd_options(
+        vec![fallback.clone()],
+        std::time::Duration::from_secs(1),
+        super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+    );
+
+    let history =
+        |address| wallet.fetch_transparent_address_history(transparent::address::TransparentAddress::PublicKeyHash([address; 20]), BIRTHDAY..TIP, &revision);
+    let mut first = Box::pin(async { tokio::join!(history(1), history(2)) });
+    assert!(poll!(first.as_mut()).is_pending());
+    for rpc in [first_rpc, second_rpc] {
+        rpc.send(Err(tonic::Status::deadline_exceeded("no history response"))).await.unwrap();
+    }
+    assert!(poll!(first.as_mut()).is_pending());
+    assert_eq!(fallback.2.load(std::sync::atomic::Ordering::Relaxed), 1);
+    network_info
+        .send(Ok(service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    drop(network_info);
+    let (left, right) = first.await;
+    left.unwrap();
+    right.unwrap();
+    history(3).await.unwrap();
+    assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP));
+    assert_eq!(fallback.2.load(std::sync::atomic::Ordering::Relaxed), 4);
 }
 
 #[tokio::test]
@@ -1195,6 +1244,7 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: Network::MainNetwork,
@@ -1231,6 +1281,7 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -1383,6 +1434,7 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: wallet.network,
@@ -1640,6 +1692,7 @@ async fn snapshot_restore_keeps_pending_requests_retryable() {
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: wallet.network,

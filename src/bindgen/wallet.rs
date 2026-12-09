@@ -87,6 +87,7 @@ struct ZeroIndexerOptions {
 struct LightwalletdOptions {
     #[serde(default)]
     fallback_urls: Vec<String>,
+    transparent_history_concurrency: Option<usize>,
     request_timeout_ms: Option<NonZeroU32>,
     stream_idle_timeout_ms: Option<NonZeroU32>,
     stream_total_timeout_ms: Option<NonZeroU32>,
@@ -136,7 +137,7 @@ export interface CompactBlockCdnOptions {
     requestTimeoutMs?: number;
     /** Maximum decompressed chunk size. Defaults to 128 MiB. */
     maxChunkBytes?: number;
-    /** Maximum concurrent CDN chunk requests. Defaults to 16 and accepts 1 through 16. */
+    /** Maximum concurrent CDN chunk requests. Defaults to 25 and accepts 1 through 25. */
     maxConcurrentChunkRequests?: number;
 }
 
@@ -156,6 +157,8 @@ export interface ZeroIndexerOptions {
 export interface LightwalletdOptions {
     /** Ordered fallback gRPC-Web endpoints for the wallet's network. */
     fallbackUrls?: string[];
+    /** Concurrent transparent address history requests. Defaults to 2 and accepts 1 through 4. */
+    transparentHistoryConcurrency?: number;
     /** Timeout for unary requests and for the first message of a stream, in milliseconds. Defaults to 10000. */
     requestTimeoutMs?: number;
     /** Timeout between messages in a block or transparent history stream, in milliseconds. Defaults to 30000. */
@@ -263,14 +266,14 @@ impl WebWallet {
         Ok((urls.into_iter().map(|url| Client::new_with_options(url, options.clone())).collect(), timeout))
     }
 
-    fn parse_lightwalletd_options(primary_url: &str, value: JsValue) -> Result<(Client, Vec<Client>, Duration, Duration), Error> {
+    fn parse_lightwalletd_options(primary_url: &str, value: JsValue) -> Result<(Client, Vec<Client>, Duration, Duration, usize), Error> {
         let options: LightwalletdOptions = if value.is_null_or_undefined() {
             LightwalletdOptions::default()
         } else {
             for key in js_sys::Reflect::own_keys(&value).map_err(Error::Js)? {
                 if !matches!(
                     key.as_string().as_deref(),
-                    Some("fallbackUrls" | "requestTimeoutMs" | "streamIdleTimeoutMs" | "streamTotalTimeoutMs")
+                    Some("fallbackUrls" | "requestTimeoutMs" | "streamIdleTimeoutMs" | "streamTotalTimeoutMs" | "transparentHistoryConcurrency")
                 ) {
                     return Err(Error::Generic("Lightwalletd options contain an unsupported key".into()));
                 }
@@ -310,7 +313,15 @@ impl WebWallet {
         };
         let mut urls = urls.into_iter();
         let primary = make_client(urls.next().expect("primary URL"));
-        Ok((primary, urls.map(make_client).collect(), request_timeout, stream_idle_timeout))
+        Ok((
+            primary,
+            urls.map(make_client).collect(),
+            request_timeout,
+            stream_idle_timeout,
+            options
+                .transparent_history_concurrency
+                .unwrap_or(crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY),
+        ))
     }
 
     #[cfg(feature = "voting")]
@@ -375,7 +386,8 @@ impl WebWallet {
             let options: ConfirmationsPolicyOptions = serde_wasm_bindgen::from_value(confirmations_policy)?;
             options.try_into()?
         };
-        let (client, fallback_clients, request_timeout, stream_idle_timeout) = Self::parse_lightwalletd_options(lightwalletd_url, lightwalletd_options)?;
+        let (client, fallback_clients, request_timeout, stream_idle_timeout, transparent_history_concurrency) =
+            Self::parse_lightwalletd_options(lightwalletd_url, lightwalletd_options)?;
         let compact_block_cdn = if compact_block_cdn.is_null_or_undefined() {
             None
         } else {
@@ -401,6 +413,7 @@ impl WebWallet {
             zero_indexer_send_timeout,
         )?;
         inner.set_lightwalletd_options(fallback_clients, request_timeout, stream_idle_timeout);
+        inner.set_transparent_history_concurrency(transparent_history_concurrency)?;
         Ok(Self {
             inner,
             #[cfg(target_arch = "wasm32")]

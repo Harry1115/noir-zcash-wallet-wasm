@@ -1110,9 +1110,21 @@ struct LightwalletdTimeouts {
     stream_idle: Duration,
 }
 
+const TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(30);
+const TRANSPARENT_HISTORY_NETWORK_CHECK_TTL: Duration = Duration::from_secs(300);
+pub(crate) const DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY: usize = 2;
+pub(crate) const MAX_TRANSPARENT_HISTORY_CONCURRENCY: usize = 4;
+
+#[derive(Default)]
+struct TransparentHistoryEndpoint {
+    cooldown_until: std::sync::Mutex<Option<Instant>>,
+    network_check: tokio::sync::Mutex<Option<(Instant, bool)>>,
+}
+
 struct LightwalletdFallback<T> {
     clients: Vec<CompactTxStreamerClient<T>>,
     preferred: AtomicUsize,
+    transparent_history: Vec<TransparentHistoryEndpoint>,
 }
 
 pub struct Wallet<W, T> {
@@ -1124,6 +1136,7 @@ pub struct Wallet<W, T> {
     pub(crate) client: CompactTxStreamerClient<T>,
     lightwalletd_fallback: Option<Arc<LightwalletdFallback<T>>>,
     lightwalletd_timeouts: Option<LightwalletdTimeouts>,
+    transparent_history_concurrency: usize,
     zero_indexer_clients: Vec<CompactTxStreamerClient<T>>,
     zero_indexer_send_timeout: Duration,
     pub(crate) network: Network,
@@ -1218,6 +1231,7 @@ impl<W, T: Clone> Clone for Wallet<W, T> {
             client: self.client.clone(),
             lightwalletd_fallback: self.lightwalletd_fallback.clone(),
             lightwalletd_timeouts: self.lightwalletd_timeouts,
+            transparent_history_concurrency: self.transparent_history_concurrency,
             zero_indexer_clients: self.zero_indexer_clients.clone(),
             zero_indexer_send_timeout: self.zero_indexer_send_timeout,
             network: self.network,
@@ -1291,10 +1305,21 @@ where
         self.lightwalletd_timeouts = Some(LightwalletdTimeouts { request, stream_idle });
         self.lightwalletd_fallback = (!clients.is_empty()).then(|| {
             Arc::new(LightwalletdFallback {
+                transparent_history: (0..=clients.len()).map(|_| TransparentHistoryEndpoint::default()).collect(),
                 clients: clients.into_iter().map(CompactTxStreamerClient::new).collect(),
                 preferred: AtomicUsize::new(0),
             })
         });
+    }
+
+    pub(crate) fn set_transparent_history_concurrency(&mut self, concurrency: usize) -> Result<(), Error> {
+        if !(1..=MAX_TRANSPARENT_HISTORY_CONCURRENCY).contains(&concurrency) {
+            return Err(Error::Generic(format!(
+                "Lightwalletd transparentHistoryConcurrency must be between 1 and {MAX_TRANSPARENT_HISTORY_CONCURRENCY}"
+            )));
+        }
+        self.transparent_history_concurrency = concurrency;
+        Ok(())
     }
 
     fn chain_data_timeout(&self) -> Duration {
@@ -1343,23 +1368,10 @@ where
         };
 
         for index in (0..=fallback.clients.len()).filter(|index| *index != preferred) {
-            let mut client = client_at(index);
+            let client = client_at(index);
             if index != 0 {
-                let expected = match self.network {
-                    Network::MainNetwork => "main",
-                    Network::TestNetwork => "test",
-                };
                 let info = await_sync_stage(
-                    log_lightwalletd_failure(async {
-                        let response = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_lightd_info(service::Empty {}))
-                            .await
-                            .map_err(|_| chain_data_call_timed_out("Lightwalletd network information"))??;
-                        let actual = &response.get_ref().chain_name;
-                        if actual != expected {
-                            return Err(tonic::Status::failed_precondition(format!("Expected Lightwalletd network {expected}, received {actual}")).into());
-                        }
-                        Ok(())
-                    }),
+                    self.check_lightwalletd_network(client.clone()),
                     #[cfg(target_arch = "wasm32")]
                     signal,
                 )
@@ -1381,6 +1393,40 @@ where
             }
         }
         Err(last_error.into())
+    }
+
+    async fn check_lightwalletd_network(&self, mut client: CompactTxStreamerClient<T>) -> Result<(), Error> {
+        let expected = match self.network {
+            Network::MainNetwork => "main",
+            Network::TestNetwork => "test",
+        };
+        log_lightwalletd_failure(async {
+            let response = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_lightd_info(service::Empty {}))
+                .await
+                .map_err(|_| chain_data_call_timed_out("Lightwalletd network information"))??;
+            let actual = &response.get_ref().chain_name;
+            if actual != expected {
+                return Err(tonic::Status::failed_precondition(format!("Expected Lightwalletd network {expected}, received {actual}")).into());
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn transparent_history_network_matches(&self, endpoint: &TransparentHistoryEndpoint, client: CompactTxStreamerClient<T>) -> bool {
+        // The check may await network I/O. Only callers selecting this endpoint wait on it.
+        let mut check = endpoint.network_check.lock().await;
+        if let Some((_, matches)) = check.filter(|(expires_at, _)| *expires_at > Instant::now()) {
+            return matches;
+        }
+        let matches = self.check_lightwalletd_network(client).await.is_ok();
+        let ttl = if matches {
+            TRANSPARENT_HISTORY_NETWORK_CHECK_TTL
+        } else {
+            TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN
+        };
+        *check = Some((Instant::now() + ttl, matches));
+        matches
     }
 
     fn transfer_confirmations_policy(&self, db: &W, expiry_delta_blocks: Option<u32>) -> Result<ConfirmationsPolicy, Error> {
@@ -1420,6 +1466,7 @@ where
             client: CompactTxStreamerClient::new(client),
             lightwalletd_fallback: None,
             lightwalletd_timeouts: None,
+            transparent_history_concurrency: DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
             zero_indexer_clients: zero_indexer_clients.into_iter().map(CompactTxStreamerClient::new).collect(),
             zero_indexer_send_timeout,
             network,
@@ -1939,6 +1986,7 @@ where
             tracing::info!(
                 target: "zcash_sync_timing",
                 due_addresses = due.len(),
+                concurrency = self.transparent_history_concurrency,
                 planning_ms = planning_started.elapsed().as_millis() as u64,
                 remaining_budget = remaining_address_requests,
                 "[SYNC TRANSPARENT HISTORY PLAN]"
@@ -1956,7 +2004,7 @@ where
                         Ok((request, as_of_height))
                     }
                 })
-                .buffer_unordered(2);
+                .buffer_unordered(self.transparent_history_concurrency);
 
             futures_util::pin_mut!(replies);
             while let Some(result) = replies.next().await {
@@ -2010,13 +2058,51 @@ where
                 pool_types: vec![],
             }),
         };
-        self.with_lightwalletd(async |client, endpoint_index, _| {
+        let attempt = async |client, endpoint_index| {
             let mut timing = TransparentHistoryTiming::new(range.clone(), endpoint_index);
             let result = self.read_transparent_address_history(client, filter.clone(), revision, &mut timing).await;
             timing.finish(&result);
             result
-        })
-        .await
+        };
+        let Some(fallback) = &self.lightwalletd_fallback else {
+            return attempt(self.client.clone(), 0).await;
+        };
+        let preferred = fallback.preferred.load(Ordering::Relaxed);
+        let order = std::iter::once(preferred).chain((0..=fallback.clients.len()).filter(|index| *index != preferred));
+        let mut last_error = None;
+        for index in order {
+            let endpoint = &fallback.transparent_history[index];
+            if endpoint.cooldown_until.lock().unwrap().is_some_and(|until| until > Instant::now()) {
+                continue;
+            }
+            let client = if index == 0 {
+                self.client.clone()
+            } else {
+                let client = fallback.clients[index - 1].clone();
+                if !self.transparent_history_network_matches(endpoint, client.clone()).await {
+                    continue;
+                }
+                client
+            };
+            match log_lightwalletd_failure(attempt(client, index)).await {
+                Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => {
+                    if status.code() == tonic::Code::DeadlineExceeded {
+                        *endpoint.cooldown_until.lock().unwrap() = Some(Instant::now() + TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN);
+                        tracing::info!(
+                            target: "zcash_sync_timing",
+                            endpoint_index = index,
+                            cooldown_ms = TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN.as_millis() as u64,
+                            "[SYNC TRANSPARENT HISTORY COOLDOWN]"
+                        );
+                    }
+                    last_error = Some(status);
+                }
+                result => return result,
+            }
+        }
+        Err(last_error
+            .unwrap_or_else(|| tonic::Status::deadline_exceeded("No eligible Lightwalletd endpoint for transparent history"))
+            .into())
     }
 
     async fn read_transparent_address_history(
@@ -3769,6 +3855,7 @@ mod tests {
             client: super::CompactTxStreamerClient::new(PendingHistory(request_started.clone())),
             lightwalletd_fallback: None,
             lightwalletd_timeouts: None,
+            transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
             zero_indexer_clients: vec![],
             zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
             network,
