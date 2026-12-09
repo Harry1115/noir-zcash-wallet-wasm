@@ -28,7 +28,7 @@ use std::ops::Range;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use subtle::ConditionallySelectable;
 use tokio::sync::RwLock;
@@ -710,6 +710,73 @@ fn log_sync_stage(scope: &str, stage: &str, started: Instant, outcome: &str, err
         end_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
         "[SYNC STAGE TIMING]"
     );
+}
+
+struct TransparentHistoryTiming {
+    range: Range<BlockHeight>,
+    endpoint_index: usize,
+    started: Instant,
+    open: Duration,
+    read: Duration,
+    decode: Duration,
+    lock_wait: Duration,
+    apply: Duration,
+    transactions: usize,
+    outcome: &'static str,
+    rpc_code: Option<tonic::Code>,
+}
+
+impl TransparentHistoryTiming {
+    fn new(range: Range<BlockHeight>, endpoint_index: usize) -> Self {
+        Self {
+            range,
+            endpoint_index,
+            started: Instant::now(),
+            open: Duration::ZERO,
+            read: Duration::ZERO,
+            decode: Duration::ZERO,
+            lock_wait: Duration::ZERO,
+            apply: Duration::ZERO,
+            transactions: 0,
+            outcome: "cancelled",
+            rpc_code: None,
+        }
+    }
+
+    fn finish(&mut self, result: &Result<(), Error>) {
+        if let Err(Error::Grpc(status)) = result {
+            self.rpc_code = Some(status.code());
+        }
+        self.outcome = match result {
+            Ok(()) => "success",
+            Err(Error::HistoryQueryStale) => "stale",
+            Err(_) if self.rpc_code == Some(tonic::Code::DeadlineExceeded) => "timeout",
+            Err(_) if self.rpc_code == Some(tonic::Code::Cancelled) => "cancelled",
+            Err(_) => "error",
+        };
+    }
+}
+
+impl Drop for TransparentHistoryTiming {
+    fn drop(&mut self) {
+        tracing::info!(
+            target: "zcash_sync_timing",
+            from_height = u32::from(self.range.start),
+            end_height_exclusive = u32::from(self.range.end),
+            endpoint_index = self.endpoint_index,
+            transactions = self.transactions,
+            outcome = self.outcome,
+            rpc_code = ?self.rpc_code,
+            rpc_open_ms = self.open.as_millis() as u64,
+            stream_read_ms = self.read.as_millis() as u64,
+            decode_us = self.decode.as_micros() as u64,
+            db_wait_us = self.lock_wait.as_micros() as u64,
+            db_apply_us = self.apply.as_micros() as u64,
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            end_unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+            "[SYNC TRANSPARENT HISTORY TIMING]"
+        );
+    }
 }
 
 async fn fetch_tree_state<T>(
@@ -1788,6 +1855,7 @@ where
         // the wallet cannot fetch, decode or store stays queued for a later sync, while the
         // requests after it are still handled. Only a chain that moved underneath the snapshot
         // invalidates the batch, since then no reply can be trusted.
+        let transaction_started = Instant::now();
         let cycle = self.begin_request_cycle();
         for (requested_txid, needs_enhancement) in transaction_requests {
             if self.request_backoff_hit(requested_txid, cycle) {
@@ -1811,7 +1879,23 @@ where
                 }
             }
         }
+        log_sync_stage("transaction_requests", "transaction_status_and_data", transaction_started, "success", None);
+        let started = Instant::now();
+        let result = self.process_transparent_history(&revision).await;
+        let outcome = match &result {
+            Ok(true) => "success",
+            Ok(false) => "deferred",
+            Err(_) => "error",
+        };
+        log_sync_stage("transaction_requests", "transparent_history", started, outcome, result.as_ref().err());
+        result.map(|_| ())
+    }
 
+    /// Returns whether all due requests were processed within this invocation.
+    async fn process_transparent_history(&self, revision: &W::Revision) -> Result<bool, Error>
+    where
+        W: WalletChainRevision,
+    {
         // Processing change history may advance the recovery gap and discover
         // another window. Drain those windows before reporting sync complete.
         let mut completed_address_requests = BTreeSet::new();
@@ -1821,9 +1905,10 @@ where
         // reloading an older snapshot also restores its older recovery cursors.
         let mut remaining_address_requests = 4096;
         loop {
+            let planning_started = Instant::now();
             let (chain_tip, address_requests) = {
                 let db = self.sync_db_read("plan_address_history").await;
-                ensure_chain_revision(&*db, &revision)?;
+                ensure_chain_revision(&*db, revision)?;
                 let requests = db
                     .transaction_data_requests()?
                     .into_iter()
@@ -1836,105 +1921,156 @@ where
                 (db.chain_height()?, requests)
             };
 
-            let due = address_requests.into_iter().filter(|request| transaction_request_is_due(request.request_at()));
+            // Run only the first due range for each address in this round.
+            let mut scheduled_addresses = BTreeSet::new();
+            let mut due = Vec::new();
+            for request in address_requests.into_iter().filter(|request| transaction_request_is_due(request.request_at())) {
+                let tip = chain_tip.ok_or_else(|| Error::Generic("Unable to process transparent transaction request without chain height".to_owned()))?;
+                let start = request.block_range_start();
+                let end = request.block_range_end().unwrap_or(tip + 1).min(tip + 1);
+                if start < end && scheduled_addresses.insert(request.address()) {
+                    due.push((request, start..end));
+                }
+            }
+
+            if due.is_empty() {
+                return Ok(true);
+            }
+            tracing::info!(
+                target: "zcash_sync_timing",
+                due_addresses = due.len(),
+                planning_ms = planning_started.elapsed().as_millis() as u64,
+                remaining_budget = remaining_address_requests,
+                "[SYNC TRANSPARENT HISTORY PLAN]"
+            );
+
+            let timed_out = AtomicBool::new(false);
             let replies = futures_util::stream::iter(due)
-                .map(|request| {
-                    let plan = (|| -> Result<Option<BlockHeight>, Error> {
-                        let tip =
-                            chain_tip.ok_or_else(|| Error::Generic("Unable to process transparent transaction request without chain height".to_string()))?;
-                        let end = request.block_range_end().unwrap_or(tip + 1).min(tip + 1);
-                        if end <= request.block_range_start() {
-                            return Ok(None);
-                        }
-                        consume_transparent_history_budget(&mut remaining_address_requests)?;
-                        Ok(Some(end - 1))
-                    })();
-                    let revision = &revision;
+                .take_while(|_| std::future::ready(!timed_out.load(Ordering::Relaxed)))
+                .map(|(request, range)| {
+                    let budget = consume_transparent_history_budget(&mut remaining_address_requests);
                     async move {
-                        let Some(as_of_height) = plan? else {
-                            return Ok(None);
-                        };
-                        let filter = service::TransparentAddressBlockFilter {
-                            address: request.address().encode(&self.network),
-                            range: Some(service::BlockRange {
-                                start: Some(service::BlockId {
-                                    height: u64::from(request.block_range_start()),
-                                    hash: vec![],
-                                }),
-                                end: Some(service::BlockId {
-                                    height: u64::from(as_of_height),
-                                    hash: vec![],
-                                }),
-                                pool_types: vec![],
-                            }),
-                        };
-                        self.fetch_transparent_address_history(filter, revision).await?;
-                        Ok(Some((request, as_of_height)))
+                        budget?;
+                        let as_of_height = range.end - 1;
+                        self.fetch_transparent_address_history(request.address(), range, revision).await?;
+                        Ok((request, as_of_height))
                     }
                 })
-                .buffered(2);
+                .buffer_unordered(2);
 
-            let mut made_progress = false;
             futures_util::pin_mut!(replies);
             while let Some(result) = replies.next().await {
                 match result {
-                    Ok(Some((request, as_of_height))) => {
-                        let mut db = self.checked_history_write(&revision, "advance_address_history").await?;
-                        db.notify_address_checked(request.clone(), as_of_height)?;
+                    Ok((request, as_of_height)) => {
+                        let started = Instant::now();
+                        let mut db = self.checked_history_write(revision, "advance_address_history").await?;
+                        let updated = db.notify_address_checked(request.clone(), as_of_height).map_err(Error::from);
+                        drop(db);
+                        log_sync_stage(
+                            "transparent_history",
+                            "advance_cursor",
+                            started,
+                            if updated.is_ok() { "success" } else { "error" },
+                            updated.as_ref().err(),
+                        );
+                        updated?;
                         completed_address_requests.insert(request);
-                        made_progress = true;
                     }
-                    Ok(None) => {}
                     Err(Error::Grpc(status)) if status.code() == tonic::Code::DeadlineExceeded => {
-                        // Leave the cursor in place until a reply covers the whole range.
-                        tracing::warn!("Transparent history timed out; deferring the remaining requests");
-                        break;
+                        // Save completed work from the other in-flight address before
+                        // deferring unfinished requests to a later invocation.
+                        if !timed_out.swap(true, Ordering::Relaxed) {
+                            tracing::warn!("Transparent history timed out; deferring the remaining requests");
+                        }
                     }
                     Err(error) => return Err(error),
                 }
             }
-            if !made_progress {
-                break;
+            if timed_out.load(Ordering::Relaxed) {
+                return Ok(false);
             }
         }
-
-        Ok(())
     }
 
-    async fn fetch_transparent_address_history(&self, filter: service::TransparentAddressBlockFilter, revision: &W::Revision) -> Result<(), Error>
+    async fn fetch_transparent_address_history(&self, address: TransparentAddress, range: Range<BlockHeight>, revision: &W::Revision) -> Result<(), Error>
     where
         W: WalletChainRevision,
     {
-        self.with_lightwalletd(async |mut client, _, _| {
-            let mut transactions = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_taddress_txids(filter.clone()))
-                .await
-                .map_err(|_| chain_data_call_timed_out("transparent history"))??
-                .into_inner();
-            let idle_timeout = self
-                .lightwalletd_timeouts
-                .map_or(self.zero_indexer_send_timeout, |timeouts| timeouts.stream_idle);
-            while let Some(raw) = tokio_with_wasm::alias::time::timeout(idle_timeout, transactions.try_next())
-                .await
-                .map_err(|_| chain_data_call_timed_out("the transparent history stream"))??
-            {
-                let mut db = self.checked_history_write(revision, "store_address_history_transaction").await?;
-                let mined_height = match raw.height {
-                    0 | u64::MAX => {
-                        return Err(Error::Generic(format!(
-                            "Transparent transaction query returned unmined transaction at height {}",
-                            raw.height
-                        )));
-                    }
-                    height => BlockHeight::from_u32(
-                        u32::try_from(height).map_err(|_| Error::Generic(format!("Invalid mined height {height} returned for transparent transaction")))?,
-                    ),
-                };
-                let tx = Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, mined_height))?;
-                decrypt_and_store_transaction(&self.network, &mut *db, &tx, Some(mined_height))?;
-            }
-            Ok(())
+        let filter = service::TransparentAddressBlockFilter {
+            address: address.encode(&self.network),
+            range: Some(service::BlockRange {
+                start: Some(service::BlockId {
+                    height: range.start.into(),
+                    hash: vec![],
+                }),
+                end: Some(service::BlockId {
+                    height: u64::from(range.end) - 1,
+                    hash: vec![],
+                }),
+                pool_types: vec![],
+            }),
+        };
+        self.with_lightwalletd(async |client, endpoint_index, _| {
+            let mut timing = TransparentHistoryTiming::new(range.clone(), endpoint_index);
+            let result = self.read_transparent_address_history(client, filter.clone(), revision, &mut timing).await;
+            timing.finish(&result);
+            result
         })
         .await
+    }
+
+    async fn read_transparent_address_history(
+        &self,
+        mut client: CompactTxStreamerClient<T>,
+        filter: service::TransparentAddressBlockFilter,
+        revision: &W::Revision,
+        timing: &mut TransparentHistoryTiming,
+    ) -> Result<(), Error>
+    where
+        W: WalletChainRevision,
+    {
+        let response = tokio_with_wasm::alias::time::timeout(self.chain_data_timeout(), client.get_taddress_txids(filter)).await;
+        timing.open = timing.started.elapsed();
+        let mut transactions = response.map_err(|_| chain_data_call_timed_out("transparent history"))??.into_inner();
+        let idle_timeout = self
+            .lightwalletd_timeouts
+            .map_or(self.zero_indexer_send_timeout, |timeouts| timeouts.stream_idle);
+        loop {
+            let started = Instant::now();
+            let item = tokio_with_wasm::alias::time::timeout(idle_timeout, transactions.try_next()).await;
+            timing.read += started.elapsed();
+            let Some(raw) = item.map_err(|_| chain_data_call_timed_out("the transparent history stream"))?? else {
+                return Ok(());
+            };
+            timing.transactions += 1;
+
+            let started = Instant::now();
+            let decoded = (|| -> Result<_, Error> {
+                if matches!(raw.height, 0 | u64::MAX) {
+                    return Err(Error::Generic(format!(
+                        "Transparent transaction query returned unmined transaction at height {}",
+                        raw.height
+                    )));
+                }
+                let mined_height = BlockHeight::from_u32(
+                    u32::try_from(raw.height)
+                        .map_err(|_| Error::Generic(format!("Invalid mined height {} returned for transparent transaction", raw.height)))?,
+                );
+                let tx = Transaction::read(raw.data.as_slice(), BranchId::for_height(&self.network, mined_height))?;
+                Ok((mined_height, tx))
+            })();
+            timing.decode += started.elapsed();
+
+            let started = Instant::now();
+            let locked = self.checked_history_write(revision, "store_address_history_transaction").await;
+            timing.lock_wait += started.elapsed();
+            let mut db = locked?;
+            let (mined_height, tx) = decoded?;
+            let started = Instant::now();
+            let applied = decrypt_and_store_transaction(&self.network, &mut *db, &tx, Some(mined_height));
+            timing.apply += started.elapsed();
+            applied?;
+        }
     }
 
     /// Fills pending scan ranges within `start..end` and commits them together on success.

@@ -383,11 +383,28 @@ async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
     let rpc = HistoryRpc::default();
     let sender = rpc.pending("/GetTaddressTxids");
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let pending_addresses = |db: &MemoryWalletDb<Network>| {
+        db.transaction_data_requests()
+            .unwrap()
+            .into_iter()
+            .filter_map(|request| match request {
+                TransactionDataRequest::TransactionsInvolvingAddress(request) => Some(request.address()),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let initial_addresses = pending_addresses(&*wallet.db.read().await);
+    assert!(initial_addresses.len() > 2, "the fixture needs work beyond the two concurrent requests");
     let mut processing = Box::pin(wallet.process_pending_transaction_requests());
     assert!(poll!(&mut processing).is_pending());
     assert!(wallet.db.try_read().is_ok(), "stream waiting must not block wallet reads");
     assert!(wallet.db.try_write().is_ok(), "stream waiting must not block wallet writes");
     assert!(wallet.db_to_bytes().now_or_never().unwrap().is_ok());
+    assert_eq!(
+        pending_addresses(&*wallet.db.read().await),
+        initial_addresses.into_iter().take(1).collect(),
+        "independent address ranges should finish while the first stream waits"
+    );
 
     sender.send(Ok(raw.clone())).await.unwrap();
     assert!(poll!(&mut processing).is_pending());
