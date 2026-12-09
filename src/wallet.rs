@@ -17,8 +17,8 @@ use pczt::roles::updater::Updater;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use sapling::ProofGenerationKey;
 use secrecy::{ExposeSecret, SecretVec, Zeroize};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
@@ -1081,6 +1081,48 @@ pub struct SyncDiagnostics {
     pub transparent_history_incomplete: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TransparentHistoryMode {
+    #[default]
+    Inline,
+    Background,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum TransparentHistoryState {
+    Drained,
+    More,
+    Retry,
+    Cancelled,
+    Busy,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TransparentHistorySliceResult {
+    state: TransparentHistoryState,
+    pending: bool,
+    wallet_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_eligible_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_ms: Option<u32>,
+}
+
+impl TransparentHistorySliceResult {
+    fn pending(state: TransparentHistoryState, retry_after_ms: Option<u32>) -> Self {
+        Self {
+            state,
+            pending: true,
+            wallet_changed: false,
+            next_eligible_height: None,
+            retry_after_ms,
+        }
+    }
+}
+
 /// Bookkeeping for a request this instance has seen fail.
 #[derive(Clone)]
 struct TrackedEnhancementFailure {
@@ -1127,6 +1169,7 @@ struct LightwalletdTimeouts {
 }
 
 const TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(30);
+const TRANSPARENT_HISTORY_RETRY_DELAY_MS: u32 = 1_000;
 const TRANSPARENT_HISTORY_NETWORK_CHECK_TTL: Duration = Duration::from_secs(300);
 const TRANSPARENT_HISTORY_PREFERENCE_TTL: Duration = Duration::from_secs(300);
 pub(crate) const DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY: usize = 6;
@@ -1157,6 +1200,8 @@ pub struct Wallet<W, T> {
     lightwalletd_fallback: Option<Arc<LightwalletdFallback<T>>>,
     lightwalletd_timeouts: Option<LightwalletdTimeouts>,
     transparent_history_concurrency: usize,
+    transparent_history_mode: TransparentHistoryMode,
+    transparent_history_lock: Arc<tokio::sync::Mutex<()>>,
     zero_indexer_clients: Vec<CompactTxStreamerClient<T>>,
     zero_indexer_send_timeout: Duration,
     pub(crate) network: Network,
@@ -1252,6 +1297,8 @@ impl<W, T: Clone> Clone for Wallet<W, T> {
             lightwalletd_fallback: self.lightwalletd_fallback.clone(),
             lightwalletd_timeouts: self.lightwalletd_timeouts,
             transparent_history_concurrency: self.transparent_history_concurrency,
+            transparent_history_mode: self.transparent_history_mode,
+            transparent_history_lock: self.transparent_history_lock.clone(),
             zero_indexer_clients: self.zero_indexer_clients.clone(),
             zero_indexer_send_timeout: self.zero_indexer_send_timeout,
             network: self.network,
@@ -1341,6 +1388,10 @@ where
         }
         self.transparent_history_concurrency = concurrency;
         Ok(())
+    }
+
+    pub(crate) fn set_transparent_history_mode(&mut self, mode: TransparentHistoryMode) {
+        self.transparent_history_mode = mode;
     }
 
     fn chain_data_timeout(&self) -> Duration {
@@ -1488,6 +1539,8 @@ where
             lightwalletd_fallback: None,
             lightwalletd_timeouts: None,
             transparent_history_concurrency: DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+            transparent_history_mode: TransparentHistoryMode::default(),
+            transparent_history_lock: Default::default(),
             zero_indexer_clients: zero_indexer_clients.into_iter().map(CompactTxStreamerClient::new).collect(),
             zero_indexer_send_timeout,
             network,
@@ -1948,24 +2001,85 @@ where
             }
         }
         log_sync_stage("transaction_requests", "transaction_status_and_data", transaction_started, "success", None);
+        if self.transparent_history_mode == TransparentHistoryMode::Background {
+            return Ok(());
+        }
+
         let started = Instant::now();
-        let result = self.process_transparent_history(&revision).await;
+        let result = self.process_transparent_history(&revision, None, &AtomicBool::new(false)).await;
         let outcome = match &result {
-            Ok(true) => "success",
-            Ok(false) => "deferred",
+            Ok(result) if result.state == TransparentHistoryState::Drained => "success",
+            Ok(_) => "deferred",
             Err(_) => "error",
         };
         log_sync_stage("transaction_requests", "transparent_history", started, outcome, result.as_ref().err());
         result.map(|_| ())
     }
 
-    /// Returns whether all due requests were processed within this invocation.
-    async fn process_transparent_history(&self, revision: &W::Revision) -> Result<bool, Error>
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) async fn process_transparent_history_slice(
+        &self,
+        budget: Duration,
+        #[cfg(target_arch = "wasm32")] signal: &web_sys::AbortSignal,
+    ) -> Result<TransparentHistorySliceResult, Error>
     where
         W: WalletChainRevision,
     {
-        // Processing change history may advance the recovery gap and discover
-        // another window. Drain those windows before reporting sync complete.
+        use TransparentHistoryState::*;
+        if self.transparent_history_mode != TransparentHistoryMode::Background {
+            return Err(Error::Generic("Background transparent history mode must be enabled".into()));
+        }
+        if budget.is_zero() {
+            return Err(Error::Generic("Transparent history budget must be positive".into()));
+        }
+        let Ok(_guard) = self.transparent_history_lock.try_lock() else {
+            return Ok(TransparentHistorySliceResult::pending(Busy, None));
+        };
+        let started = Instant::now();
+        let wallet_changed = AtomicBool::new(false);
+        let result = await_sync_stage(
+            async {
+                let revision = self.sync_db_read("read_address_history_revision").await.chain_state_revision();
+                self.process_transparent_history(&revision, Some(budget), &wallet_changed).await
+            },
+            #[cfg(target_arch = "wasm32")]
+            Some(signal),
+        )
+        .await;
+        let mut result = match result {
+            Ok(Some(result)) => result,
+            Ok(None) => TransparentHistorySliceResult::pending(Cancelled, None),
+            Err(Error::HistoryQueryStale) => TransparentHistorySliceResult::pending(Retry, Some(TRANSPARENT_HISTORY_RETRY_DELAY_MS)),
+            Err(error) => {
+                log_sync_stage("transparent_history", "background_slice", started, "error", Some(&error));
+                return Err(error);
+            }
+        };
+        result.wallet_changed = wallet_changed.load(Ordering::Relaxed);
+        tracing::info!(
+            target: "zcash_sync_timing",
+            state = ?result.state,
+            pending = result.pending,
+            wallet_changed = result.wallet_changed,
+            budget_ms = budget.as_millis() as u64,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "[SYNC TRANSPARENT HISTORY SLICE]"
+        );
+        Ok(result)
+    }
+
+    async fn process_transparent_history(
+        &self,
+        revision: &W::Revision,
+        dispatch_budget: Option<Duration>,
+        wallet_changed: &AtomicBool,
+    ) -> Result<TransparentHistorySliceResult, Error>
+    where
+        W: WalletChainRevision,
+    {
+        let started = Instant::now();
+        let budget_expired = || dispatch_budget.is_some_and(|budget| started.elapsed() >= budget);
+        // Processing change history can discover another recovery window.
         let mut completed_address_requests = BTreeSet::new();
         // This limits one invocation, not the account's address space. A peer
         // must not be able to grow the recovery window indefinitely in one call.
@@ -1994,21 +2108,38 @@ where
             let mut due = Vec::new();
             let mut demand = BTreeMap::new();
             let mut deferred_change_addresses = 0;
-            for request in address_requests.into_iter().filter(|request| transaction_request_is_due(request.request_at())) {
+            let pending = !address_requests.is_empty();
+            let mut next_eligible_height = None;
+            let mut retry_after_ms = None;
+            for request in address_requests {
+                if let Some(at) = request.request_at().filter(|at| !transaction_request_is_due(Some(*at))) {
+                    let delay = (time::OffsetDateTime::from(at) - time::OffsetDateTime::now_utc()).whole_milliseconds();
+                    let delay_ms = delay.clamp(1, u32::MAX.into()) as u32;
+                    retry_after_ms = Some(retry_after_ms.map_or(delay_ms, |ms: u32| ms.min(delay_ms)));
+                    continue;
+                }
                 let tip = chain_tip.ok_or_else(|| Error::Generic("Unable to process transparent transaction request without chain height".to_owned()))?;
                 let start = request.block_range_start();
                 let end = request.block_range_end().unwrap_or(tip + 1).min(tip + 1);
+                if start > tip {
+                    let height = u32::from(start);
+                    next_eligible_height = Some(next_eligible_height.map_or(height, |previous: u32| previous.min(height)));
+                }
                 if start < end && scheduled_addresses.insert(request.address()) {
                     let blocks = u32::from(end) - u32::from(start);
-                    let kind = match history_kinds.get(&request.address()).copied() {
-                        Some(TransparentHistoryRequestKind::RecurringChangeDiscovery) if blocks < RECURRING_CHANGE_DISCOVERY_INTERVAL => {
+                    let kind = history_kinds.get(&request.address()).copied();
+                    let kind_for_log = if kind == Some(TransparentHistoryRequestKind::RecurringChangeDiscovery) {
+                        if blocks < RECURRING_CHANGE_DISCOVERY_INTERVAL {
+                            let height = u32::from(start).saturating_add(RECURRING_CHANGE_DISCOVERY_INTERVAL - 1);
+                            next_eligible_height = Some(next_eligible_height.map_or(height, |previous| previous.min(height)));
                             deferred_change_addresses += 1;
                             continue;
                         }
-                        Some(TransparentHistoryRequestKind::RecurringChangeDiscovery) => Some(TransparentHistoryRequestKind::ChangeDiscovery),
-                        kind => kind,
+                        Some(TransparentHistoryRequestKind::ChangeDiscovery)
+                    } else {
+                        kind
                     };
-                    let (addresses, from, through, address_blocks) = demand.entry(kind).or_insert((0, start, end, 0u64));
+                    let (addresses, from, through, address_blocks) = demand.entry(kind_for_log).or_insert((0, start, end, 0u64));
                     *addresses += 1;
                     *from = (*from).min(start);
                     *through = (*through).max(end);
@@ -2017,21 +2148,29 @@ where
                 }
             }
 
-            if due.is_empty() && deferred_change_addresses == 0 {
-                return Ok(true);
+            if !due.is_empty() || deferred_change_addresses > 0 {
+                tracing::info!(
+                    target: "zcash_sync_timing",
+                    due_addresses = due.len(),
+                    deferred_change_addresses,
+                    change_discovery_interval_blocks = RECURRING_CHANGE_DISCOVERY_INTERVAL,
+                    concurrency = self.transparent_history_concurrency,
+                    planning_ms = planning_started.elapsed().as_millis() as u64,
+                    remaining_budget = remaining_address_requests,
+                    "[SYNC TRANSPARENT HISTORY PLAN]"
+                );
             }
-            tracing::info!(
-                target: "zcash_sync_timing",
-                due_addresses = due.len(),
-                deferred_change_addresses,
-                change_discovery_interval_blocks = RECURRING_CHANGE_DISCOVERY_INTERVAL,
-                concurrency = self.transparent_history_concurrency,
-                planning_ms = planning_started.elapsed().as_millis() as u64,
-                remaining_budget = remaining_address_requests,
-                "[SYNC TRANSPARENT HISTORY PLAN]"
-            );
             if due.is_empty() {
-                return Ok(true);
+                return Ok(TransparentHistorySliceResult {
+                    state: TransparentHistoryState::Drained,
+                    pending,
+                    wallet_changed: false,
+                    next_eligible_height,
+                    retry_after_ms,
+                });
+            }
+            if dispatch_budget.is_some() && (budget_expired() || remaining_address_requests == 0) {
+                return Ok(TransparentHistorySliceResult::pending(TransparentHistoryState::More, None));
             }
             for (kind, (addresses, from, end, address_blocks)) in demand {
                 let kind = match kind {
@@ -2050,22 +2189,24 @@ where
                     "[SYNC TRANSPARENT HISTORY DEMAND]"
                 );
             }
-            due.sort_by_key(|(kind, _, _)| {
-                !matches!(
-                    kind,
-                    Some(TransparentHistoryRequestKind::SpendCheck | TransparentHistoryRequestKind::ChangeAndSpend)
-                )
+            due.sort_by_key(|(kind, _, _)| match kind {
+                Some(TransparentHistoryRequestKind::SpendCheck | TransparentHistoryRequestKind::ChangeAndSpend) => 0,
+                Some(TransparentHistoryRequestKind::RecurringChangeDiscovery) if dispatch_budget.is_some() => 2,
+                _ => 1,
             });
 
-            let timed_out = AtomicBool::new(false);
+            let retry_after = std::sync::atomic::AtomicU32::new(0);
+            let address_limit = if dispatch_budget.is_some() { remaining_address_requests } else { usize::MAX };
             let replies = futures_util::stream::iter(due)
-                .take_while(|_| std::future::ready(!timed_out.load(Ordering::Relaxed)))
+                .take(address_limit)
+                .take_while(|_| std::future::ready(retry_after.load(Ordering::Relaxed) == 0 && !budget_expired()))
                 .map(|(_, request, range)| {
                     let budget = consume_transparent_history_budget(&mut remaining_address_requests);
                     async move {
                         budget?;
                         let as_of_height = range.end - 1;
-                        self.fetch_transparent_address_history(request.address(), range, revision).await?;
+                        self.fetch_transparent_address_history(request.address(), range, revision, wallet_changed)
+                            .await?;
                         Ok((request, as_of_height))
                     }
                 })
@@ -2087,25 +2228,39 @@ where
                             updated.as_ref().err(),
                         );
                         updated?;
+                        wallet_changed.store(true, Ordering::Relaxed);
                         completed_address_requests.insert(request);
                     }
-                    Err(Error::Grpc(status)) if status.code() == tonic::Code::DeadlineExceeded => {
-                        // Save completed work from the other in-flight address before
-                        // deferring unfinished requests to a later invocation.
-                        if !timed_out.swap(true, Ordering::Relaxed) {
-                            tracing::warn!("Transparent history timed out; deferring the remaining requests");
+                    Err(Error::Grpc(status))
+                        if status.code() == tonic::Code::DeadlineExceeded || (dispatch_budget.is_some() && lightwalletd_can_retry(&status)) =>
+                    {
+                        // Drain the other in-flight streams before retrying the unfinished ranges.
+                        let delay = if status.code() == tonic::Code::DeadlineExceeded {
+                            TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN.as_millis() as u32
+                        } else {
+                            TRANSPARENT_HISTORY_RETRY_DELAY_MS
+                        };
+                        if retry_after.fetch_max(delay, Ordering::Relaxed) == 0 {
+                            tracing::warn!(code = ?status.code(), "Deferring remaining transparent history requests");
                         }
                     }
                     Err(error) => return Err(error),
                 }
             }
-            if timed_out.load(Ordering::Relaxed) {
-                return Ok(false);
+            let retry_ms = retry_after.load(Ordering::Relaxed);
+            if retry_ms > 0 {
+                return Ok(TransparentHistorySliceResult::pending(TransparentHistoryState::Retry, Some(retry_ms)));
             }
         }
     }
 
-    async fn fetch_transparent_address_history(&self, address: TransparentAddress, range: Range<BlockHeight>, revision: &W::Revision) -> Result<(), Error>
+    async fn fetch_transparent_address_history(
+        &self,
+        address: TransparentAddress,
+        range: Range<BlockHeight>,
+        revision: &W::Revision,
+        wallet_changed: &AtomicBool,
+    ) -> Result<(), Error>
     where
         W: WalletChainRevision,
     {
@@ -2125,7 +2280,9 @@ where
         };
         let attempt = async |client, endpoint_index| {
             let mut timing = TransparentHistoryTiming::new(range.clone(), endpoint_index);
-            let result = self.read_transparent_address_history(client, filter.clone(), revision, &mut timing).await;
+            let result = self
+                .read_transparent_address_history(client, filter.clone(), revision, &mut timing, wallet_changed)
+                .await;
             timing.finish(&result);
             result
         };
@@ -2191,6 +2348,7 @@ where
         filter: service::TransparentAddressBlockFilter,
         revision: &W::Revision,
         timing: &mut TransparentHistoryTiming,
+        wallet_changed: &AtomicBool,
     ) -> Result<(), Error>
     where
         W: WalletChainRevision,
@@ -2236,6 +2394,7 @@ where
             let applied = decrypt_and_store_transaction(&self.network, &mut *db, &tx, Some(mined_height));
             timing.apply += started.elapsed();
             applied?;
+            wallet_changed.store(true, Ordering::Relaxed);
         }
     }
 
@@ -3945,6 +4104,8 @@ mod tests {
             lightwalletd_fallback: None,
             lightwalletd_timeouts: None,
             transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+            transparent_history_mode: Default::default(),
+            transparent_history_lock: Default::default(),
             zero_indexer_clients: vec![],
             zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
             network,

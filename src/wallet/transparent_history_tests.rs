@@ -6,6 +6,7 @@ use std::{
     marker::PhantomData,
     pin::Pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use futures_util::{FutureExt, poll};
@@ -42,7 +43,7 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
-use super::Wallet;
+use super::{TransparentHistoryMode, TransparentHistoryState, Wallet};
 use crate::Network;
 
 const BIRTHDAY: BlockHeight = BlockHeight::from_u32(3_000_000);
@@ -184,6 +185,8 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -453,8 +456,15 @@ async fn transparent_history_fallback_shares_network_check_and_skips_a_timed_out
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
     );
 
-    let history =
-        |address| wallet.fetch_transparent_address_history(transparent::address::TransparentAddress::PublicKeyHash([address; 20]), BIRTHDAY..TIP, &revision);
+    let wallet_changed = std::sync::atomic::AtomicBool::new(false);
+    let history = |address| {
+        wallet.fetch_transparent_address_history(
+            transparent::address::TransparentAddress::PublicKeyHash([address; 20]),
+            BIRTHDAY..TIP,
+            &revision,
+            &wallet_changed,
+        )
+    };
     let mut first = Box::pin(async { tokio::join!(history(1), history(2)) });
     assert!(poll!(first.as_mut()).is_pending());
     for rpc in [first_rpc, second_rpc] {
@@ -1005,6 +1015,124 @@ async fn journal_batch_releases_wallet_during_download_and_checks_chain_before_c
 }
 
 #[tokio::test]
+async fn background_history_does_not_hold_up_block_sync_or_journal_replay() {
+    let (mut wallet, _, _) = fixture();
+    wallet.set_transparent_history_mode(TransparentHistoryMode::Background);
+    wallet.set_transparent_history_concurrency(1).unwrap();
+    let rpc = HistoryRpc::default();
+    let history = rpc.pending("/GetTaddressTxids");
+    let snapshot = wallet.db_to_bytes().await.unwrap();
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    let blocks = (0..=u32::from(TIP - BIRTHDAY))
+        .map(|offset| empty_range_block(BIRTHDAY + offset, (offset + 1) as u8, offset as u8))
+        .collect();
+    rpc.reply("/GetBlockRange", blocks);
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let mut slice = Box::pin(wallet.process_transparent_history_slice(Duration::from_secs(5)));
+    assert!(poll!(&mut slice).is_pending());
+    assert_eq!(
+        wallet.clone().process_transparent_history_slice(Duration::from_secs(5)).await.unwrap().state,
+        TransparentHistoryState::Busy
+    );
+
+    let batch = wallet
+        .prepare_sync_batch(Some(100), false)
+        .now_or_never()
+        .expect("unfinished history must not hold the batch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(wallet.db.read().await.get_block_hash(TIP).unwrap(), Some(BlockHash([11; 32])));
+    assert!(
+        wallet
+            .prepare_sync_batch(Some(100), false)
+            .now_or_never()
+            .expect("terminal batch must not wait for the stream")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        rpc.2.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "only the background stream and the two block RPCs should have started"
+    );
+    assert!(wallet.sync_diagnostics().await.unwrap().transparent_history_incomplete);
+
+    let restored = Wallet {
+        db: Arc::new(tokio::sync::RwLock::new(
+            MemoryWalletDb::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap(),
+        )),
+        ..wallet.clone()
+    };
+    restored
+        .scan_journal_entry(&batch)
+        .now_or_never()
+        .expect("journal recovery must not wait for history")
+        .unwrap();
+    assert_eq!(restored.db.read().await.get_block_hash(TIP).unwrap(), Some(BlockHash([11; 32])));
+    assert!(restored.sync_diagnostics().await.unwrap().transparent_history_incomplete);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+    drop(history);
+    let finished = slice.await.unwrap();
+    assert_eq!(finished.state, TransparentHistoryState::Drained);
+    assert!(!finished.pending);
+    assert!(finished.wallet_changed);
+    assert!(!wallet.sync_diagnostics().await.unwrap().transparent_history_incomplete);
+}
+
+#[tokio::test]
+async fn background_history_budget_drains_started_streams_and_resumes_from_completed_cursors() {
+    let (mut wallet, _, _) = fixture();
+    wallet.set_transparent_history_mode(TransparentHistoryMode::Background);
+    wallet.set_transparent_history_concurrency(1).unwrap();
+    let rpc = HistoryRpc::default();
+    let history = rpc.pending("/GetTaddressTxids");
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let mut slice = Box::pin(wallet.process_transparent_history_slice(Duration::from_millis(250)));
+    assert!(poll!(&mut slice).is_pending());
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 1);
+    tokio::time::sleep(Duration::from_millis(275)).await;
+    assert!(poll!(&mut slice).is_pending(), "budget expiry lets a started stream finish");
+    drop(history);
+    let finished = slice.await.unwrap();
+    assert_eq!(finished.state, TransparentHistoryState::More);
+    assert!(finished.pending && finished.wallet_changed);
+    assert_eq!(
+        rpc.2.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "no new stream may start after the dispatch budget"
+    );
+
+    let (mut restored, _, _) = fixture();
+    let snapshot = wallet.db_to_bytes().await.unwrap();
+    *restored.db.write().await = MemoryWalletDb::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
+    restored.set_transparent_history_mode(TransparentHistoryMode::Background);
+    restored.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let restored_requests = restored.db.read().await.transaction_data_requests().unwrap();
+    let remaining = restored_requests
+        .iter()
+        .filter(|request| matches!(request, TransactionDataRequest::TransactionsInvolvingAddress(_)))
+        .count();
+    assert!(remaining > 0);
+    let resumed = restored.process_transparent_history_slice(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(resumed.state, TransparentHistoryState::Drained);
+    assert!(!resumed.pending);
+    assert_eq!(
+        rpc.2.load(std::sync::atomic::Ordering::Relaxed),
+        1 + remaining,
+        "already snapshotted cursors should not be queried again"
+    );
+
+    restored.db.write().await.update_chain_tip(TIP + 1).unwrap();
+    let deferred = restored.process_transparent_history_slice(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(deferred.state, TransparentHistoryState::Drained);
+    assert!(deferred.pending && !deferred.wallet_changed);
+    assert_eq!(deferred.next_eligible_height, Some(u32::from(TIP + super::RECURRING_CHANGE_DISCOVERY_INTERVAL)));
+}
+
+#[tokio::test]
 async fn verifies_the_scanned_chain_before_filling_an_earlier_gap() {
     let (mut wallet, _, _) = fixture();
     queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
@@ -1328,6 +1456,8 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: Network::MainNetwork,
@@ -1365,6 +1495,8 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -1523,6 +1655,8 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: wallet.network,
@@ -1781,6 +1915,8 @@ async fn snapshot_restore_keeps_pending_requests_retryable() {
         lightwalletd_fallback: None,
         lightwalletd_timeouts: None,
         transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: wallet.network,
