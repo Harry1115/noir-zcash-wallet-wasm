@@ -1358,6 +1358,18 @@ async fn check_cdn_history_and_rpc_tail(version: u8) {
     assert!(Box::pin(wallet.prepare_historical_batch(3, false, true, None)).await.unwrap().is_none());
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
     assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
+
+    if version == 2 {
+        wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(format!("{base_url}/corrupt"), None, None, None).unwrap());
+        Box::pin(wallet.prepare_historical_batch(2, false, true, None))
+            .await
+            .unwrap()
+            .expect("the first batch can commit while prefetching a corrupt successor");
+        assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 1).unwrap(), Some(BlockHash([2; 32])));
+        assert!(Box::pin(wallet.prepare_historical_batch(2, false, true, None)).await.unwrap().is_none());
+        assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 2).unwrap(), None);
+        assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
+    }
 }
 
 #[tokio::test]

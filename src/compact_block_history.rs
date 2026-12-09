@@ -1,9 +1,12 @@
 use super::*;
+use futures_util::future::{AbortHandle, Abortable};
 use incrementalmerkletree::{
     Address, Hashable, Level, Position, Source,
     frontier::{CommitmentTree, Frontier},
 };
 use rayon::prelude::*;
+use std::{future::Future, ops::Range, task::Poll};
+use tokio::sync::oneshot;
 use web_time::Instant;
 use zcash_client_backend::data_api::{WalletCommitmentTrees, chain::CommitmentTreeRoot};
 use zcash_primitives::merkle_tree::{HashSer, write_commitment_tree};
@@ -16,6 +19,7 @@ const ROOTS_PER_PAGE: usize = 1024;
 const MAX_SUBTREE_ROOTS: usize = 65_536;
 const POOLS: [ShieldedPool; 3] = [ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood];
 const PARALLEL_SUBTREE_LEAVES: usize = 1024;
+const MAX_PREFETCH_BYTES: usize = 64 * 1024 * 1024;
 
 fn invalid(message: impl Into<String>) -> CdnError {
     CdnError::Invalid(message.into())
@@ -56,7 +60,39 @@ pub(crate) struct HistoricalSource {
     // Retain only state derived from verified chunk data. A subsequent request uses it
     // when it starts at the next height and otherwise reloads the appropriate checkpoint.
     predecessor: Option<service::TreeState>,
-    last_chunk: Option<(CompactBlockChunk, ObjectRef)>,
+    last_chunk: Option<Arc<(CompactBlockChunk, ObjectRef)>>,
+}
+
+struct HistoricalBlocks {
+    first_chunk: u64,
+    checkpoint: ObjectRef,
+    blocks: Vec<CompactBlock>,
+    last_chunk: Option<Arc<(CompactBlockChunk, ObjectRef)>>,
+}
+
+struct PrefetchedBlocks {
+    blocks: HistoricalBlocks,
+    indexes: BTreeMap<String, Arc<ChunkIndex>>,
+    elapsed: Duration,
+}
+
+pub(crate) struct HistoricalPrefetch {
+    range: Range<BlockHeight>,
+    predecessor: BlockHash,
+    result: oneshot::Receiver<Result<Option<PrefetchedBlocks>, CdnError>>,
+    abort: AbortHandle,
+}
+
+impl HistoricalPrefetch {
+    pub(crate) fn matches(&self, range: &Range<BlockHeight>, predecessor: Option<BlockHash>) -> bool {
+        &self.range == range && predecessor == Some(self.predecessor)
+    }
+}
+
+impl Drop for HistoricalPrefetch {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
 }
 
 impl HistoricalSource {
@@ -163,32 +199,93 @@ impl HistoricalSource {
         Ok(HistoricalRoots { pools })
     }
 
-    pub(crate) async fn download(&mut self, start: BlockHeight, end: BlockHeight) -> Result<(service::TreeState, Vec<CompactBlock>, Duration), CdnError> {
-        let start = u64::from(start);
-        let end = u64::from(end);
-        let manifest = self.source.manifest.as_ref().expect("manifest was loaded");
+    pub(crate) async fn start_prefetch(&self, range: Range<BlockHeight>, predecessor: BlockHash) -> Option<HistoricalPrefetch> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        let mut source = self.source.clone();
+        let cached_chunk = self.last_chunk.clone();
+        let requested = range.clone();
+        let (send, result) = oneshot::channel();
+        let (abort, registration) = AbortHandle::new_pair();
+        let work = async move {
+            let started = Instant::now();
+            let blocks = Self::fetch_blocks(&mut source, cached_chunk.as_deref(), requested, Some(MAX_PREFETCH_BYTES)).await?;
+            Ok(blocks.map(|blocks| PrefetchedBlocks {
+                blocks,
+                indexes: source.indexes,
+                elapsed: started.elapsed(),
+            }))
+        };
+        let mut work = Box::pin(Abortable::new(work, registration));
+        // Start the browser requests before the caller enters synchronous WASM scanning.
+        match std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await {
+            Poll::Ready(Ok(result)) => {
+                let _ = send.send(result);
+            }
+            Poll::Ready(Err(_)) => return None,
+            Poll::Pending => {
+                let task = async move {
+                    if let Ok(result) = work.await {
+                        let _ = send.send(result);
+                    }
+                };
+                #[cfg(target_arch = "wasm32")]
+                wasm_bindgen_futures::spawn_local(task);
+                #[cfg(not(target_arch = "wasm32"))]
+                runtime.spawn(task);
+            }
+        }
+        Some(HistoricalPrefetch {
+            range,
+            predecessor,
+            result,
+            abort,
+        })
+    }
+
+    async fn fetch_blocks(
+        source: &mut CdnFallbackBlockSource,
+        cached_chunk: Option<&(CompactBlockChunk, ObjectRef)>,
+        range: Range<BlockHeight>,
+        byte_limit: Option<usize>,
+    ) -> Result<Option<HistoricalBlocks>, CdnError> {
+        let start = u64::from(range.start);
+        let end = u64::from(range.end);
+        let manifest = source.manifest.as_ref().expect("manifest was loaded");
         if start >= end || start == 0 || start < manifest.first_height || end - 1 > manifest.published_through {
             return Err(invalid("requested range is outside verified history"));
         }
-        let cached_chunk = self.last_chunk.as_ref();
         let mut chunk_refs = Vec::new();
+        let mut bytes = 0usize;
         for segment in manifest.plan(start, end)? {
-            let SourceSegment::Cdn { start, end_exclusive, chunk_start, chunk_end_exclusive } = segment else {
+            let SourceSegment::Cdn {
+                start,
+                end_exclusive,
+                chunk_start,
+                chunk_end_exclusive,
+            } = segment
+            else {
                 return Err(invalid("history plan contains a gap"));
             };
-            let chunk_ref = if cached_chunk.is_some_and(|(chunk, _)| {
-                chunk.start_height == chunk_start && chunk.end_height_exclusive == chunk_end_exclusive
-            }) {
-                None
+            let (chunk_ref, size) = if let Some((chunk, _)) =
+                cached_chunk.filter(|(chunk, _)| chunk.start_height == chunk_start && chunk.end_height_exclusive == chunk_end_exclusive)
+            {
+                (None, byte_limit.map_or(0, |_| chunk.encoded_len()))
             } else {
-                Some(self.source.prepare_chunk(chunk_start, chunk_end_exclusive).await?)
+                let chunk_ref = source.prepare_chunk(chunk_start, chunk_end_exclusive).await?;
+                let size = chunk_ref.uncompressed_size;
+                (Some(chunk_ref), size)
             };
+            bytes = bytes.saturating_add(size);
+            if byte_limit.is_some_and(|limit| bytes > limit) {
+                return Ok(None);
+            }
             chunk_refs.push((start, end_exclusive, chunk_ref));
         }
 
-        let config = self.source.config.as_ref().expect("historical source has CDN config");
-        let network = self.source.network;
-        let genesis = self.source.expected_genesis_hash()?;
+        let config = source.config.as_ref().expect("historical source has CDN config");
+        let network = source.network;
+        let genesis = source.expected_genesis_hash()?;
         let downloads = stream::iter(chunk_refs)
             .map(|(start, end, chunk_ref)| {
                 let genesis = &genesis;
@@ -222,7 +319,7 @@ impl HistoricalSource {
                 let to = (segment_end - chunk.start_height) as usize;
                 if segment_end == end && chunk.end_height_exclusive > end {
                     blocks.extend_from_slice(&chunk.blocks[from..to]);
-                    last_chunk = Some((chunk, tree_state));
+                    last_chunk = Some(Arc::new((chunk, tree_state)));
                 } else {
                     blocks.extend(chunk.blocks.drain(from..to));
                 }
@@ -230,6 +327,59 @@ impl HistoricalSource {
         }
         let (first_chunk, checkpoint) = checkpoint.ok_or_else(|| invalid("history plan contains no chunks"))?;
         validate_sequence(&blocks, first_chunk, end, None)?;
+        Ok(Some(HistoricalBlocks {
+            first_chunk,
+            checkpoint,
+            blocks,
+            last_chunk,
+        }))
+    }
+
+    pub(crate) async fn download(
+        &mut self,
+        range: Range<BlockHeight>,
+        prefetch: Option<HistoricalPrefetch>,
+    ) -> Result<(service::TreeState, Vec<CompactBlock>, Duration), CdnError> {
+        let download = if let Some(mut prefetch) = prefetch {
+            let waiting = Instant::now();
+            let result = (&mut prefetch.result).await;
+            let (outcome, elapsed) = match &result {
+                Ok(Ok(Some(batch))) => ("used", batch.elapsed),
+                Ok(Ok(None)) => ("byte_limit", Duration::ZERO),
+                Ok(Err(_)) => ("failed", Duration::ZERO),
+                Err(_) => ("cancelled", Duration::ZERO),
+            };
+            tracing::info!(
+                target: "zcash_sync_timing",
+                from_height = u32::from(range.start),
+                end_height_exclusive = u32::from(range.end),
+                outcome,
+                prefetch_wait_ms = waiting.elapsed().as_millis() as u64,
+                prefetch_elapsed_ms = elapsed.as_millis() as u64,
+                "[SYNC CDN PREFETCH TIMING]"
+            );
+            if let Ok(Ok(Some(batch))) = result {
+                self.source.indexes.extend(batch.indexes);
+                Some(batch.blocks)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let HistoricalBlocks {
+            first_chunk,
+            checkpoint,
+            mut blocks,
+            last_chunk,
+        } = match download {
+            Some(blocks) => blocks,
+            None => Self::fetch_blocks(&mut self.source, self.last_chunk.as_deref(), range.clone(), None)
+                .await?
+                .expect("on-demand fetch has no prefetch byte limit"),
+        };
+        let start = u64::from(range.start);
+        let end = u64::from(range.end);
         let offset = (start - first_chunk) as usize;
         let mut frontier_time = Duration::ZERO;
         let tree = match &self.predecessor {

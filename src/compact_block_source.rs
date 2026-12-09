@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use futures_util::{StreamExt as _, future::join_all, stream};
 use prost::Message;
@@ -22,11 +22,12 @@ use crate::Network;
 
 #[path = "compact_block_history.rs"]
 mod history;
-pub(crate) use history::{FrontierUpdate, HistoricalRoots, HistoricalSource};
+pub(crate) use history::{FrontierUpdate, HistoricalPrefetch, HistoricalRoots, HistoricalSource};
 
 #[derive(Default)]
 pub(crate) struct HistoricalSession {
     pub(crate) source: Option<HistoricalSource>,
+    pub(crate) prefetch: Option<HistoricalPrefetch>,
     pub(crate) disabled: bool,
     pub(crate) refresh_after_history: bool,
 }
@@ -287,11 +288,12 @@ impl Default for BlockDownloadOptions {
     }
 }
 
+#[derive(Clone)]
 pub struct CdnFallbackBlockSource {
     network: &'static str,
     config: Option<CompactBlockCdnConfig>,
-    manifest: Option<Manifest>,
-    indexes: BTreeMap<String, ChunkIndex>,
+    manifest: Option<Arc<Manifest>>,
+    indexes: BTreeMap<String, Arc<ChunkIndex>>,
     disabled: bool,
     failures: u8,
     lightwalletd: BlockDownloadOptions,
@@ -462,7 +464,7 @@ impl CdnFallbackBlockSource {
         let bytes = fetch_bytes(&url, config.request_timeout, MAX_MANIFEST_BYTES).await?;
         let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|error| CdnError::Invalid(format!("manifest JSON: {error}")))?;
         validate_manifest(&manifest, self.network)?;
-        self.manifest = Some(manifest);
+        self.manifest = Some(Arc::new(manifest));
         Ok(())
     }
 
@@ -479,7 +481,7 @@ impl CdnFallbackBlockSource {
         let index_path = index_ref.path.clone();
         if !self.indexes.contains_key(&index_path) {
             let index = self.load_index(index_ref, chunk_end - chunk_start).await?;
-            self.indexes.insert(index_path.clone(), index);
+            self.indexes.insert(index_path.clone(), Arc::new(index));
         }
 
         self.indexes
@@ -1057,13 +1059,26 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
 
+    struct FetchAbort(Option<web_sys::AbortController>);
+    impl Drop for FetchAbort {
+        fn drop(&mut self) {
+            if let Some(controller) = &self.0 {
+                controller.abort();
+            }
+        }
+    }
+
     let global = js_sys::global();
     let fetch = Reflect::get(&global, &JsValue::from_str("fetch"))
         .map_err(|error| CdnError::Http(format!("fetch lookup failed: {error:?}")))?
         .dyn_into::<Function>()
         .map_err(|_| CdnError::Http("global fetch is unavailable".to_owned()))?;
+    let controller = web_sys::AbortController::new().map_err(|error| CdnError::Http(format!("fetch controller failed: {error:?}")))?;
+    let request = web_sys::RequestInit::new();
+    request.set_signal(Some(&controller.signal()));
+    let mut abort = FetchAbort(Some(controller));
     let promise = fetch
-        .call1(&global, &JsValue::from_str(url))
+        .call2(&global, &JsValue::from_str(url), request.as_ref())
         .map_err(|error| CdnError::Http(format!("fetch call failed: {error:?}")))?
         .dyn_into::<Promise>()
         .map_err(|_| CdnError::Http("fetch did not return a Promise".to_owned()))?;
@@ -1092,6 +1107,7 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
         .await
         .map_err(|_| CdnError::Http("response body timed out".to_owned()))?
         .map_err(|error| CdnError::Http(format!("response body failed: {error:?}")))?;
+    abort.0 = None;
     let bytes = Uint8Array::new(&buffer);
     if bytes.length() as usize > max_bytes {
         return Err(CdnError::Invalid(format!(

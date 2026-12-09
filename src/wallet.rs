@@ -1602,6 +1602,7 @@ where
         if !self.load_historical_source(config, &mut session).await {
             return Ok(None);
         }
+        let prefetch = session.prefetch.take();
         if self.sync_db_read("check_historical_tip").await.chain_height()?.is_none() {
             self.with_lightwalletd(async |mut client, _, _| {
                 let revision = self.sync_db_read("read_historical_revision").await.chain_state_revision();
@@ -1611,7 +1612,7 @@ where
             .await?;
             session.refresh_after_history = true;
         }
-        let (tip, suggested, revision) = {
+        let (tip, suggested, revision, predecessor_hash) = {
             let db = self.sync_db_read("plan_historical_batch").await;
             let Some(tip) = db.chain_height()? else {
                 return Ok(None);
@@ -1619,7 +1620,12 @@ where
             let Some(suggested) = Self::next_sync_range(&*db)? else {
                 return Ok(None);
             };
-            (tip, suggested, db.chain_state_revision())
+            let predecessor = if prefetch.is_some() {
+                db.get_block_hash(suggested.block_range().start.saturating_sub(1))?
+            } else {
+                None
+            };
+            (tip, suggested, db.chain_state_revision(), predecessor)
         };
         let start = suggested.block_range().start;
         let source = session.source.as_mut().expect("history source was initialized");
@@ -1637,7 +1643,15 @@ where
             let roots_started = Instant::now();
             source.load_roots().await.map_err(historical_data_error)?;
             let fetch_started = Instant::now();
-            let (tree, blocks, initial_frontier) = source.download(range.start, range.end).await.map_err(historical_data_error)?;
+            let prefetch = prefetch.filter(|prefetch| suggested.priority() != ScanPriority::Verify && prefetch.matches(&range, predecessor_hash));
+            let (tree, blocks, initial_frontier) = source.download(range.clone(), prefetch).await.map_err(historical_data_error)?;
+            let next_prefetch = if range.end < available_end && suggested.priority() != ScanPriority::Verify {
+                let next_end = range.end + (available_end - range.end).min(batch_size);
+                let last_hash = blocks.last().expect("download validated a non-empty range").hash();
+                source.start_prefetch(range.end..next_end, last_hash).await
+            } else {
+                None
+            };
             let frontier_started = Instant::now();
             let mut frontier_update = FrontierUpdate::new(&tree, &blocks).map_err(historical_data_error)?;
             let downloaded = Instant::now();
@@ -1705,12 +1719,13 @@ where
                 enhance: Duration::ZERO,
             };
             let batch = journal_data.map_or(PreparedSyncBatch::Scanned { rewound: false }, PreparedSyncBatch::Journal);
-            Ok(Some((batch, timing)))
+            Ok(Some((batch, timing, next_prefetch)))
         }
         .await;
         match result {
-            Ok(Some((batch, timing))) => {
+            Ok(Some((batch, timing, next_prefetch))) => {
                 session.refresh_after_history = true;
+                session.prefetch = next_prefetch;
                 if let Some(t) = timings {
                     *t = timing.benchmark_stages();
                 }
@@ -2532,6 +2547,7 @@ where
             return Ok(None);
         };
         let mut session = SyncLockWait::new("cdn_session", "mutex", "download_historical_rescan").acquired(history.lock().await);
+        session.prefetch = None;
         if !self.load_historical_source(config, &mut session).await {
             return Ok(None);
         }
@@ -2544,7 +2560,7 @@ where
             let roots = source
                 .roots(&*self.sync_db_read("read_rescan_roots").await, tip)
                 .map_err(historical_data_error)?;
-            let (tree, blocks, _) = source.download(start, end).await.map_err(historical_data_error)?;
+            let (tree, blocks, _) = source.download(start..end, None).await.map_err(historical_data_error)?;
             let state = tree.to_chain_state()?;
             source.set_predecessor(
                 FrontierUpdate::new(&tree, &blocks)
