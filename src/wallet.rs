@@ -77,7 +77,7 @@ use zcash_protocol::value::Zatoshis;
 use zip32::fingerprint::SeedFingerprint;
 
 use zcash_client_backend::data_api::chain::{BlockCache, ChainState, ScanInputs, ScannedBatch, error::Error as ChainError, scan_blocks_from_inputs};
-use zcash_client_memory::{MemBlockCache, MemoryWalletDb};
+use zcash_client_memory::{MemBlockCache, MemoryWalletDb, TransparentHistoryRequestKind};
 
 // Measure in the caller so instrumentation does not wrap the sync futures in another future.
 macro_rules! time_sync_stage {
@@ -550,6 +550,16 @@ pub trait WalletChainRevision {
     /// Captures the current revision while the caller holds the database lock.
     fn chain_state_revision(&self) -> Self::Revision;
 
+    /// Returns pending transaction requests and any address history priorities the backend knows.
+    fn transaction_data_requests_with_history_kinds(
+        &self,
+    ) -> Result<(Vec<TransactionDataRequest>, BTreeMap<TransparentAddress, TransparentHistoryRequestKind>), <Self as WalletRead>::Error>
+    where
+        Self: WalletRead,
+    {
+        Ok((self.transaction_data_requests()?, BTreeMap::new()))
+    }
+
     /// Creates a staged database for applying a verified historical batch atomically.
     fn stage_historical_batch(&self) -> Option<Self>
     where
@@ -1009,6 +1019,12 @@ impl<P: Parameters> WalletChainRevision for MemoryWalletDb<P> {
         MemoryWalletDb::chain_state_revision(self)
     }
 
+    fn transaction_data_requests_with_history_kinds(
+        &self,
+    ) -> Result<(Vec<TransactionDataRequest>, BTreeMap<TransparentAddress, TransparentHistoryRequestKind>), <Self as WalletRead>::Error> {
+        MemoryWalletDb::transaction_data_requests_with_history_kinds(self)
+    }
+
     fn stage_historical_batch(&self) -> Option<Self> {
         Some(self.clone())
     }
@@ -1112,8 +1128,10 @@ struct LightwalletdTimeouts {
 
 const TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(30);
 const TRANSPARENT_HISTORY_NETWORK_CHECK_TTL: Duration = Duration::from_secs(300);
-pub(crate) const DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY: usize = 2;
+const TRANSPARENT_HISTORY_PREFERENCE_TTL: Duration = Duration::from_secs(300);
+pub(crate) const DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY: usize = 4;
 pub(crate) const MAX_TRANSPARENT_HISTORY_CONCURRENCY: usize = 4;
+const MAX_CONCURRENT_UTXO_ACCOUNTS: usize = 4;
 
 #[derive(Default)]
 struct TransparentHistoryEndpoint {
@@ -1125,6 +1143,7 @@ struct LightwalletdFallback<T> {
     clients: Vec<CompactTxStreamerClient<T>>,
     preferred: AtomicUsize,
     transparent_history: Vec<TransparentHistoryEndpoint>,
+    transparent_history_preferred: std::sync::Mutex<Option<(usize, Instant)>>,
 }
 
 pub struct Wallet<W, T> {
@@ -1308,6 +1327,7 @@ where
                 transparent_history: (0..=clients.len()).map(|_| TransparentHistoryEndpoint::default()).collect(),
                 clients: clients.into_iter().map(CompactTxStreamerClient::new).collect(),
                 preferred: AtomicUsize::new(0),
+                transparent_history_preferred: Default::default(),
             })
         });
     }
@@ -1953,11 +1973,11 @@ where
         let mut remaining_address_requests = 4096;
         loop {
             let planning_started = Instant::now();
-            let (chain_tip, address_requests) = {
+            let (chain_tip, address_requests, history_kinds) = {
                 let db = self.sync_db_read("plan_address_history").await;
                 ensure_chain_revision(&*db, revision)?;
-                let requests = db
-                    .transaction_data_requests()?
+                let (requests, history_kinds) = db.transaction_data_requests_with_history_kinds()?;
+                let requests = requests
                     .into_iter()
                     .filter_map(|request| match request {
                         TransactionDataRequest::TransactionsInvolvingAddress(request) => Some(request),
@@ -1965,18 +1985,25 @@ where
                     })
                     .filter(|request| !completed_address_requests.contains(request))
                     .collect::<BTreeSet<_>>();
-                (db.chain_height()?, requests)
+                (db.chain_height()?, requests, history_kinds)
             };
 
             // Run only the first due range for each address in this round.
             let mut scheduled_addresses = BTreeSet::new();
             let mut due = Vec::new();
+            let mut demand = BTreeMap::new();
             for request in address_requests.into_iter().filter(|request| transaction_request_is_due(request.request_at())) {
                 let tip = chain_tip.ok_or_else(|| Error::Generic("Unable to process transparent transaction request without chain height".to_owned()))?;
                 let start = request.block_range_start();
                 let end = request.block_range_end().unwrap_or(tip + 1).min(tip + 1);
                 if start < end && scheduled_addresses.insert(request.address()) {
-                    due.push((request, start..end));
+                    let kind = history_kinds.get(&request.address()).copied();
+                    let (addresses, from, through, address_blocks) = demand.entry(kind).or_insert((0, start, end, 0u64));
+                    *addresses += 1;
+                    *from = (*from).min(start);
+                    *through = (*through).max(end);
+                    *address_blocks += u64::from(u32::from(end) - u32::from(start));
+                    due.push((kind, request, start..end));
                 }
             }
 
@@ -1991,11 +2018,34 @@ where
                 remaining_budget = remaining_address_requests,
                 "[SYNC TRANSPARENT HISTORY PLAN]"
             );
+            for (kind, (addresses, from, end, address_blocks)) in demand {
+                let kind = match kind {
+                    Some(TransparentHistoryRequestKind::ChangeDiscovery) => "change_discovery",
+                    Some(TransparentHistoryRequestKind::SpendCheck) => "spend_check",
+                    Some(TransparentHistoryRequestKind::ChangeAndSpend) => "change_and_spend",
+                    None => "other",
+                };
+                tracing::info!(
+                    target: "zcash_sync_timing",
+                    kind,
+                    addresses,
+                    from_height = u32::from(from),
+                    end_height_exclusive = u32::from(end),
+                    address_blocks,
+                    "[SYNC TRANSPARENT HISTORY DEMAND]"
+                );
+            }
+            due.sort_by_key(|(kind, _, _)| {
+                !matches!(
+                    kind,
+                    Some(TransparentHistoryRequestKind::SpendCheck | TransparentHistoryRequestKind::ChangeAndSpend)
+                )
+            });
 
             let timed_out = AtomicBool::new(false);
             let replies = futures_util::stream::iter(due)
                 .take_while(|_| std::future::ready(!timed_out.load(Ordering::Relaxed)))
-                .map(|(request, range)| {
+                .map(|(_, request, range)| {
                     let budget = consume_transparent_history_budget(&mut remaining_address_requests);
                     async move {
                         budget?;
@@ -2067,7 +2117,12 @@ where
         let Some(fallback) = &self.lightwalletd_fallback else {
             return attempt(self.client.clone(), 0).await;
         };
-        let preferred = fallback.preferred.load(Ordering::Relaxed);
+        let preferred = fallback
+            .transparent_history_preferred
+            .lock()
+            .unwrap()
+            .filter(|(_, expires_at)| *expires_at > Instant::now())
+            .map_or_else(|| fallback.preferred.load(Ordering::Relaxed), |(index, _)| index);
         let order = std::iter::once(preferred).chain((0..=fallback.clients.len()).filter(|index| *index != preferred));
         let mut last_error = None;
         for index in order {
@@ -2085,6 +2140,16 @@ where
                 client
             };
             match log_lightwalletd_failure(attempt(client, index)).await {
+                Ok(()) => {
+                    // A completed stream is a better signal for this RPC than a response to a
+                    // different method. An older in-flight success must not undo a cooldown.
+                    let cooldown = endpoint.cooldown_until.lock().unwrap();
+                    let now = Instant::now();
+                    if cooldown.is_none_or(|until| until <= now) {
+                        *fallback.transparent_history_preferred.lock().unwrap() = Some((index, now + TRANSPARENT_HISTORY_PREFERENCE_TTL));
+                    }
+                    return Ok(());
+                }
                 Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => {
                     if status.code() == tonic::Code::DeadlineExceeded {
                         *endpoint.cooldown_until.lock().unwrap() = Some(Instant::now() + TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN);
@@ -3336,7 +3401,9 @@ where
             zcash_client_backend::sync::Error::Server(status) => status.into(),
             other => Error::Generic(format!("Failed to refresh UTXOs: {other:?}")),
         };
-        for account_id in account_ids {
+        let client = &*client;
+        let refresh_account = |account_id| async move {
+            let mut client = client.clone();
             let request = {
                 let db = self.sync_db_read("plan_utxo_query").await;
                 ensure_chain_revision(&*db, revision)?;
@@ -3350,14 +3417,21 @@ where
                     max_entries: 0,
                 }
             };
-            let mut outputs = std::pin::pin!(zcash_client_backend::sync::stream_utxos(client, request, account_id).await.map_err(rpc_error)?);
+            let mut outputs = std::pin::pin!(
+                zcash_client_backend::sync::stream_utxos(&mut client, request, account_id)
+                    .await
+                    .map_err(rpc_error)?
+            );
             while let Some(output) = outputs.try_next().await.map_err(rpc_error)? {
                 self.checked_history_write(revision, "store_utxo")
                     .await?
                     .put_received_transparent_utxo(&output)?;
             }
-        }
-        Ok(())
+            Ok(())
+        };
+        futures_util::stream::iter(account_ids.into_iter().map(Ok))
+            .try_for_each_concurrent(MAX_CONCURRENT_UTXO_ACCOUNTS, refresh_account)
+            .await
     }
 
     pub async fn get_wallet_summary(&self) -> Result<Option<WalletSummary<AccountId>>, Error> {

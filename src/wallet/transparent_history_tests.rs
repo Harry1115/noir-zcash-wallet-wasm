@@ -276,6 +276,54 @@ async fn sync_setup_requests_and_stores_subtree_roots_at_the_same_index() {
 }
 
 #[tokio::test]
+async fn concurrent_utxo_refresh_rejects_replies_from_before_a_rewind() {
+    let (wallet, tx, _) = fixture();
+    let revision = {
+        let mut db = wallet.db.write().await;
+        let ufvk = UnifiedSpendingKey::from_seed(&wallet.network, &[43; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        db.import_account_ufvk(
+            "second synthetic account",
+            &ufvk,
+            &AccountBirthday::from_parts(ChainState::empty(BIRTHDAY - 1, BlockHash([0; 32])), None),
+            AccountPurpose::ViewOnly,
+            None,
+        )
+        .unwrap();
+        db.chain_state_revision()
+    };
+    let rpc = HistoryRpc::default();
+    let first = rpc.pending_reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream");
+    let second = rpc.pending_reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream");
+    let mut client = super::CompactTxStreamerClient::new(rpc.clone());
+    let mut refresh = Box::pin(wallet.refresh_transparent_utxos_for_all_accounts(&mut client, &revision));
+    assert!(poll!(refresh.as_mut()).is_pending());
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let after_rewind = {
+        let mut db = wallet.db.try_write().expect("waiting UTXO streams release the wallet database lock");
+        rewind_and_restore_tip(&mut db);
+        bytes(&db)
+    };
+    let tx_out = &tx.transparent_bundle().unwrap().vout[0];
+    second
+        .send(Ok(service::GetAddressUtxosReply {
+            txid: tx.txid().as_ref().to_vec(),
+            index: 0,
+            script: tx_out.script_pubkey().0.0.clone(),
+            value_zat: i64::from_le_bytes(tx_out.value().to_i64_le_bytes()),
+            height: u64::from(TIP),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    drop(first);
+    drop(second);
+    assert!(matches!(refresh.await, Err(crate::Error::HistoryQueryStale)));
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), after_rewind);
+}
+
+#[tokio::test]
 async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
     let (mut wallet, _, _) = fixture();
     let main = HistoryRpc::default();
@@ -421,6 +469,9 @@ async fn transparent_history_fallback_shares_network_check_and_skips_a_timed_out
     let (left, right) = first.await;
     left.unwrap();
     right.unwrap();
+    // Expiring the primary's cooldown should not erase the healthy history route.
+    let routes = wallet.lightwalletd_fallback.as_ref().unwrap();
+    *routes.transparent_history[0].cooldown_until.lock().unwrap() = None;
     history(3).await.unwrap();
     assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP));
     assert_eq!(fallback.2.load(std::sync::atomic::Ordering::Relaxed), 4);
@@ -443,7 +494,10 @@ async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     let initial_addresses = pending_addresses(&*wallet.db.read().await);
-    assert!(initial_addresses.len() > 2, "the fixture needs work beyond the two concurrent requests");
+    assert!(
+        initial_addresses.len() > 4,
+        "the fixture needs work beyond the default four concurrent requests"
+    );
     let mut processing = Box::pin(wallet.process_pending_transaction_requests());
     assert!(poll!(&mut processing).is_pending());
     assert!(wallet.db.try_read().is_ok(), "stream waiting must not block wallet reads");
@@ -476,21 +530,19 @@ async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
 async fn history_item_from_before_rewind_cannot_restore_orphaned_transaction() {
     let (mut wallet, tx, raw) = fixture();
     let rpc = HistoryRpc::default();
-    let sender = rpc.pending("/GetTaddressTxids");
-    let other = rpc.pending("/GetTaddressTxids");
+    let streams: Vec<_> = (0..4).map(|_| rpc.pending("/GetTaddressTxids")).collect();
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
     let mut processing = Box::pin(wallet.process_pending_transaction_requests());
     assert!(poll!(&mut processing).is_pending());
-    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 4);
     let after_rewind = {
         let mut db = wallet.db.try_write().expect("history RPC must release the database lock");
         rewind_and_restore_tip(&mut db);
         bytes(&db)
     };
-    sender.send(Ok(raw.clone())).await.unwrap();
-    other.send(Ok(raw)).await.unwrap();
-    drop(sender);
-    drop(other);
+    for stream in streams {
+        stream.send(Ok(raw.clone())).await.unwrap();
+    }
     assert!(
         matches!(processing.await, Err(crate::Error::HistoryQueryStale)),
         "an old-chain reply must require a fresh sync"
@@ -1399,6 +1451,11 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
             })
             .expect("the fixture has unread address history")
     };
+    assert_eq!(
+        Some(pending_address),
+        tx.transparent_bundle().unwrap().vout[0].recipient_address(),
+        "spentness checks for known funds should start ahead of discovery-only requests"
+    );
     // A build that would spend transparent inputs is refused rather than producing a transaction
     // the network would reject.
     {
