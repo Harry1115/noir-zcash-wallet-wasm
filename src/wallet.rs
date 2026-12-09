@@ -1129,8 +1129,9 @@ struct LightwalletdTimeouts {
 const TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(30);
 const TRANSPARENT_HISTORY_NETWORK_CHECK_TTL: Duration = Duration::from_secs(300);
 const TRANSPARENT_HISTORY_PREFERENCE_TTL: Duration = Duration::from_secs(300);
-pub(crate) const DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY: usize = 4;
-pub(crate) const MAX_TRANSPARENT_HISTORY_CONCURRENCY: usize = 4;
+pub(crate) const DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY: usize = 6;
+pub(crate) const MAX_TRANSPARENT_HISTORY_CONCURRENCY: usize = 6;
+const RECURRING_CHANGE_DISCOVERY_INTERVAL: u32 = 20;
 const MAX_CONCURRENT_UTXO_ACCOUNTS: usize = 4;
 
 #[derive(Default)]
@@ -1992,35 +1993,49 @@ where
             let mut scheduled_addresses = BTreeSet::new();
             let mut due = Vec::new();
             let mut demand = BTreeMap::new();
+            let mut deferred_change_addresses = 0;
             for request in address_requests.into_iter().filter(|request| transaction_request_is_due(request.request_at())) {
                 let tip = chain_tip.ok_or_else(|| Error::Generic("Unable to process transparent transaction request without chain height".to_owned()))?;
                 let start = request.block_range_start();
                 let end = request.block_range_end().unwrap_or(tip + 1).min(tip + 1);
                 if start < end && scheduled_addresses.insert(request.address()) {
-                    let kind = history_kinds.get(&request.address()).copied();
+                    let blocks = u32::from(end) - u32::from(start);
+                    let kind = match history_kinds.get(&request.address()).copied() {
+                        Some(TransparentHistoryRequestKind::RecurringChangeDiscovery) if blocks < RECURRING_CHANGE_DISCOVERY_INTERVAL => {
+                            deferred_change_addresses += 1;
+                            continue;
+                        }
+                        Some(TransparentHistoryRequestKind::RecurringChangeDiscovery) => Some(TransparentHistoryRequestKind::ChangeDiscovery),
+                        kind => kind,
+                    };
                     let (addresses, from, through, address_blocks) = demand.entry(kind).or_insert((0, start, end, 0u64));
                     *addresses += 1;
                     *from = (*from).min(start);
                     *through = (*through).max(end);
-                    *address_blocks += u64::from(u32::from(end) - u32::from(start));
+                    *address_blocks += u64::from(blocks);
                     due.push((kind, request, start..end));
                 }
             }
 
-            if due.is_empty() {
+            if due.is_empty() && deferred_change_addresses == 0 {
                 return Ok(true);
             }
             tracing::info!(
                 target: "zcash_sync_timing",
                 due_addresses = due.len(),
+                deferred_change_addresses,
+                change_discovery_interval_blocks = RECURRING_CHANGE_DISCOVERY_INTERVAL,
                 concurrency = self.transparent_history_concurrency,
                 planning_ms = planning_started.elapsed().as_millis() as u64,
                 remaining_budget = remaining_address_requests,
                 "[SYNC TRANSPARENT HISTORY PLAN]"
             );
+            if due.is_empty() {
+                return Ok(true);
+            }
             for (kind, (addresses, from, end, address_blocks)) in demand {
                 let kind = match kind {
-                    Some(TransparentHistoryRequestKind::ChangeDiscovery) => "change_discovery",
+                    Some(TransparentHistoryRequestKind::ChangeDiscovery | TransparentHistoryRequestKind::RecurringChangeDiscovery) => "change_discovery",
                     Some(TransparentHistoryRequestKind::SpendCheck) => "spend_check",
                     Some(TransparentHistoryRequestKind::ChangeAndSpend) => "change_and_spend",
                     None => "other",

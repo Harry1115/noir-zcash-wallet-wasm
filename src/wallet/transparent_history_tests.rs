@@ -197,6 +197,20 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
     (wallet, tx, raw)
 }
 
+fn import_second_account(db: &mut MemoryWalletDb<Network>, network: &Network) {
+    let ufvk = UnifiedSpendingKey::from_seed(network, &[43; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    db.import_account_ufvk(
+        "second synthetic account",
+        &ufvk,
+        &AccountBirthday::from_parts(ChainState::empty(BIRTHDAY - 1, BlockHash([0; 32])), None),
+        AccountPurpose::ViewOnly,
+        None,
+    )
+    .unwrap();
+}
+
 fn first_history_start(db: &MemoryWalletDb<Network>) -> Option<BlockHeight> {
     db.transaction_data_requests()
         .unwrap()
@@ -280,17 +294,7 @@ async fn concurrent_utxo_refresh_rejects_replies_from_before_a_rewind() {
     let (wallet, tx, _) = fixture();
     let revision = {
         let mut db = wallet.db.write().await;
-        let ufvk = UnifiedSpendingKey::from_seed(&wallet.network, &[43; 32], zip32::AccountId::ZERO)
-            .unwrap()
-            .to_unified_full_viewing_key();
-        db.import_account_ufvk(
-            "second synthetic account",
-            &ufvk,
-            &AccountBirthday::from_parts(ChainState::empty(BIRTHDAY - 1, BlockHash([0; 32])), None),
-            AccountPurpose::ViewOnly,
-            None,
-        )
-        .unwrap();
+        import_second_account(&mut db, &wallet.network);
         db.chain_state_revision()
     };
     let rpc = HistoryRpc::default();
@@ -480,6 +484,7 @@ async fn transparent_history_fallback_shares_network_check_and_skips_a_timed_out
 #[tokio::test]
 async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
     let (mut wallet, tx, raw) = fixture();
+    wallet.set_transparent_history_concurrency(4).unwrap();
     let rpc = HistoryRpc::default();
     let sender = rpc.pending("/GetTaddressTxids");
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
@@ -494,10 +499,7 @@ async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
             .collect::<std::collections::BTreeSet<_>>()
     };
     let initial_addresses = pending_addresses(&*wallet.db.read().await);
-    assert!(
-        initial_addresses.len() > 4,
-        "the fixture needs work beyond the default four concurrent requests"
-    );
+    assert!(initial_addresses.len() > 4, "the fixture needs work beyond the four configured slots");
     let mut processing = Box::pin(wallet.process_pending_transaction_requests());
     assert!(poll!(&mut processing).is_pending());
     assert!(wallet.db.try_read().is_ok(), "stream waiting must not block wallet reads");
@@ -529,12 +531,16 @@ async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
 #[tokio::test]
 async fn history_item_from_before_rewind_cannot_restore_orphaned_transaction() {
     let (mut wallet, tx, raw) = fixture();
+    {
+        let mut db = wallet.db.write().await;
+        import_second_account(&mut db, &wallet.network);
+    }
     let rpc = HistoryRpc::default();
-    let streams: Vec<_> = (0..4).map(|_| rpc.pending("/GetTaddressTxids")).collect();
+    let streams: Vec<_> = (0..6).map(|_| rpc.pending("/GetTaddressTxids")).collect();
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
     let mut processing = Box::pin(wallet.process_pending_transaction_requests());
     assert!(poll!(&mut processing).is_pending());
-    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 4);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 6);
     let after_rewind = {
         let mut db = wallet.db.try_write().expect("history RPC must release the database lock");
         rewind_and_restore_tip(&mut db);
@@ -621,9 +627,34 @@ async fn history_query_remains_valid_during_forward_sync_and_address_allocation(
     }
     drop(sender);
     processing.await.unwrap();
+    {
+        let mut db = wallet.db.write().await;
+        assert_eq!(db.chain_height().unwrap(), Some(TIP + 1));
+        assert_eq!(first_history_start(&db), Some(TIP + 1));
+        db.update_chain_tip(TIP + super::RECURRING_CHANGE_DISCOVERY_INTERVAL).unwrap();
+    }
+    wallet.process_pending_transaction_requests().await.unwrap();
+    assert_eq!(first_history_start(&*wallet.db.read().await), None);
+}
+
+#[tokio::test]
+async fn known_funds_trigger_a_spend_check_before_the_discovery_interval() {
+    let (mut wallet, tx, raw) = fixture();
+    wallet.process_pending_transaction_requests().await.unwrap();
+    wallet.db.write().await.update_chain_tip(TIP + 1).unwrap();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+
+    let rpc = HistoryRpc::default();
+    rpc.reply("/GetTransaction", vec![raw]);
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    wallet.process_pending_transaction_requests().await.unwrap();
+
+    // Transaction enhancement, the spend check, and first discovery of the new gap address.
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 3);
+    let funded = tx.transparent_bundle().unwrap().vout[0].recipient_address().unwrap();
     let db = wallet.db.read().await;
-    assert_eq!(db.chain_height().unwrap(), Some(TIP + 1));
-    assert_eq!(first_history_start(&db), None);
+    assert!(wallet.ensure_transparent_addresses_checked(&*db, &[funded]).is_ok());
+    assert_eq!(first_history_start(&db), Some(TIP + 1));
 }
 
 async fn stale_transaction_reply_is_rejected(query: TransactionQuery, not_found: bool) {

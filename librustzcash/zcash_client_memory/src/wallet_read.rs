@@ -58,6 +58,8 @@ use crate::{Account, AccountId, MemoryWalletBlock, MemoryWalletDb, Nullifier, er
 pub enum TransparentHistoryRequestKind {
     /// Discover previously used change addresses.
     ChangeDiscovery,
+    /// Discover new activity on a change address whose history has already been checked.
+    RecurringChangeDiscovery,
     /// Check whether a known transparent output was spent.
     SpendCheck,
     /// One request covers change discovery and spend checks.
@@ -138,10 +140,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                         .checked_height
                         .map_or(account.birthday().height(), |height| height + 1);
                     if start <= chain_tip_height {
-                        address_starts.insert(
-                            candidate.address,
-                            (start, TransparentHistoryRequestKind::ChangeDiscovery),
-                        );
+                        let kind = if start > account.birthday().height() {
+                            TransparentHistoryRequestKind::RecurringChangeDiscovery
+                        } else {
+                            TransparentHistoryRequestKind::ChangeDiscovery
+                        };
+                        address_starts.insert(candidate.address, (start, kind));
                     }
                 }
             }
@@ -151,6 +155,14 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     .contains_key(outpoint)
                 {
                     continue;
+                }
+
+                // Keep discovery current for addresses with known unspent outputs, including when
+                // their spend-check cursor already covers the current tip.
+                if let Some((_, kind @ TransparentHistoryRequestKind::RecurringChangeDiscovery)) =
+                    address_starts.get_mut(&output.address)
+                {
+                    *kind = TransparentHistoryRequestKind::ChangeDiscovery;
                 }
 
                 let Some(tx_entry) = self.tx_table.get(&output.transaction_id) else {
@@ -191,7 +203,14 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     .or_insert((block_range_start, TransparentHistoryRequestKind::SpendCheck));
             }
 
-            for (address, (block_range_start, kind)) in address_starts {
+            for (address, (block_range_start, mut kind)) in address_starts {
+                if kind == TransparentHistoryRequestKind::RecurringChangeDiscovery
+                    && self.transaction_data_request_queue.iter().any(|request| {
+                        matches!(request, TransactionDataRequest::TransactionsInvolvingAddress(queued) if queued.address() == address)
+                    })
+                {
+                    kind = TransparentHistoryRequestKind::ChangeDiscovery;
+                }
                 record_history_kind(address, kind);
                 let request = TransactionDataRequest::transactions_involving_address(
                     address,

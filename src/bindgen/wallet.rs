@@ -157,7 +157,7 @@ export interface ZeroIndexerOptions {
 export interface LightwalletdOptions {
     /** Ordered fallback gRPC-Web endpoints for the wallet's network. */
     fallbackUrls?: string[];
-    /** Concurrent transparent address history requests. Defaults to 4 and accepts 1 through 4. */
+    /** Concurrent transparent address history requests. Defaults to 6 and accepts 1 through 6. */
     transparentHistoryConcurrency?: number;
     /** Timeout for unary requests and for the first message of a stream, in milliseconds. Defaults to 10000. */
     requestTimeoutMs?: number;
