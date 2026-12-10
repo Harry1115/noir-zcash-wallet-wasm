@@ -172,6 +172,7 @@ fn restored_cap_conflict_is_not_hidden_by_matching_shards() {
     let roots = [root(100, sapling), root(101, sapling)];
     let mut wallet = MemoryWalletDb::new(Network::TestNetwork, 100);
     wallet.put_sapling_subtree_roots(0, &roots).unwrap();
+    wallet.put_sapling_subtree_roots(0, &roots[..1]).unwrap();
 
     let mut inconsistent = ShardTree::<
         MemoryShardStore<sapling::Node, BlockHeight>,
@@ -189,6 +190,10 @@ fn restored_cap_conflict_is_not_hidden_by_matching_shards() {
         .store_mut()
         .put_cap(inconsistent.store().get_cap().unwrap())
         .unwrap();
+    assert!(matches!(
+        wallet.put_sapling_subtree_roots(0, &roots[..1]),
+        Err(ShardTreeError::Insert(InsertionError::Conflict(_)))
+    ));
 
     let mut bytes = vec![];
     wallet.encode(&mut bytes).unwrap();

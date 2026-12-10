@@ -826,6 +826,49 @@ async fn undecodable_transaction_data_defers_only_its_own_request() {
 }
 
 #[tokio::test]
+async fn transaction_request_downloads_are_bounded_and_apply_in_order() {
+    let (mut wallet, fixture_tx, _) = fixture();
+    wallet.set_transparent_history_mode(TransparentHistoryMode::Background);
+    let window = super::TRANSACTION_REQUEST_CONCURRENCY;
+    let mut requests = Vec::new();
+    for i in 0..=window {
+        let mut bundle = fixture_tx.transparent_bundle().unwrap().clone();
+        bundle.vin[0] = TxIn::from_parts(OutPoint::new([i as u8 + 20; 32], 0), Script::default(), u32::MAX);
+        let tx = TransactionData::from_parts(TxVersion::V5, BranchId::Nu6, 0, TIP + 20, Some(bundle), None, None, None)
+            .freeze()
+            .unwrap();
+        queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+        let mut data = Vec::new();
+        tx.write(&mut data).unwrap();
+        requests.push((tx.txid(), service::RawTransaction { data, height: u64::from(TIP) }));
+    }
+    requests.sort_by_key(|(txid, _)| *txid);
+
+    let rpc = HistoryRpc::default();
+    let mut replies = requests
+        .into_iter()
+        .map(|(txid, raw)| (txid, raw, rpc.pending("/GetTransaction")))
+        .collect::<VecDeque<_>>();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let mut run = Box::pin(wallet.process_pending_transaction_requests());
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), window);
+
+    let (_, second_response, second) = replies.remove(1).unwrap();
+    second.send(Ok(second_response)).await.unwrap();
+    drop(second);
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(wallet.sync_diagnostics().await.unwrap().deferred_enhancements.len(), window + 1);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), window);
+    for (_, response, sender) in replies {
+        sender.send(Ok(response)).await.unwrap();
+    }
+    run.await.unwrap();
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), window + 1);
+    assert!(wallet.sync_diagnostics().await.unwrap().deferred_enhancements.is_empty());
+}
+
+#[tokio::test]
 async fn history_stream_error_does_not_mark_partial_history_complete() {
     let (mut wallet, tx, raw) = fixture();
     let rpc = HistoryRpc::default();

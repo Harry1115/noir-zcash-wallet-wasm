@@ -202,16 +202,24 @@ impl ScanTiming {
         })
     }
 
-    fn log(&self, range: &Range<BlockHeight>, queued: Instant, put_blocks_started: Instant) {
+    fn log(
+        &self,
+        range: &Range<BlockHeight>,
+        queued: Instant,
+        matched: Instant,
+        put_blocks_started: Instant,
+    ) {
         let finished = Instant::now();
+        let put_blocks = finished.duration_since(put_blocks_started);
         tracing::info!(
             target: SYNC_TIMING_TARGET,
             from_height = u32::from(range.start),
             end_height_exclusive = u32::from(range.end),
-            scan_ms = finished.duration_since(self.started).as_millis() as u64,
+            scan_ms = (matched.duration_since(self.started) + put_blocks).as_millis() as u64,
             queue_ms = queued.duration_since(self.started).as_millis() as u64,
-            match_ms = put_blocks_started.duration_since(queued).as_millis() as u64,
-            put_blocks_ms = finished.duration_since(put_blocks_started).as_millis() as u64,
+            match_ms = matched.duration_since(queued).as_millis() as u64,
+            pre_apply_gap_ms = put_blocks_started.duration_since(matched).as_millis() as u64,
+            put_blocks_ms = put_blocks.as_millis() as u64,
             // Worker time sums parallel work. Wait time is already included in match_ms.
             decrypt_worker_ms = self.trial_decryption.worker_us.load(Ordering::Relaxed) as f64 / 1_000.0,
             decrypt_wait_ms = self.trial_decryption.wait_us.load(Ordering::Relaxed) as f64 / 1_000.0,
@@ -774,6 +782,7 @@ pub struct ScannedBatch<AccountId> {
     summary: ScanSummary,
     timing: Option<ScanTiming>,
     queued: Option<Instant>,
+    matched: Option<Instant>,
 }
 
 impl<AccountId: Copy + Eq + std::hash::Hash> ScannedBatch<AccountId> {
@@ -790,8 +799,15 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScannedBatch<AccountId> {
     ) -> Result<ScanSummary, <DbT as WalletRead>::Error> {
         let put_blocks_started = self.timing.as_ref().map(|_| Instant::now());
         db.put_blocks(from_state, self.blocks)?;
-        if let (Some(timing), Some(queued), Some(put_blocks_started)) = (self.timing, self.queued, put_blocks_started) {
-            timing.log(&self.summary.scanned_range, queued, put_blocks_started);
+        if let (Some(timing), Some(queued), Some(matched), Some(put_blocks_started)) =
+            (self.timing, self.queued, self.matched, put_blocks_started)
+        {
+            timing.log(
+                &self.summary.scanned_range,
+                queued,
+                matched,
+                put_blocks_started,
+            );
         }
         Ok(self.summary)
     }
@@ -884,7 +900,14 @@ where
         },
     )?;
 
-    Ok(ScannedBatch { blocks: scanned_blocks, summary: scan_summary, timing, queued })
+    let matched = timing.as_ref().map(|_| Instant::now());
+    Ok(ScannedBatch {
+        blocks: scanned_blocks,
+        summary: scan_summary,
+        timing,
+        queued,
+        matched,
+    })
 }
 
 #[cfg(feature = "test-dependencies")]
