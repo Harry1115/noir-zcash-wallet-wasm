@@ -675,6 +675,10 @@ struct SyncBatchTiming {
     fetch: Duration,
     frontier: Duration,
     verify: Duration,
+    commit_lock: Duration,
+    commit_verify: Duration,
+    wallet_clone: Duration,
+    root_plan: Duration,
     apply_roots: Duration,
     journal: Duration,
     scan: Duration,
@@ -686,7 +690,17 @@ impl SyncBatchTiming {
         [
             self.subtree_roots.as_secs_f64() * 1_000.0,
             self.setup.as_secs_f64() * 1_000.0,
-            (self.fetch + self.frontier + self.verify + self.apply_roots + self.journal).as_secs_f64() * 1_000.0,
+            (self.fetch
+                + self.frontier
+                + self.verify
+                + self.commit_lock
+                + self.commit_verify
+                + self.wallet_clone
+                + self.root_plan
+                + self.apply_roots
+                + self.journal)
+                .as_secs_f64()
+                * 1_000.0,
             self.scan.as_secs_f64() * 1_000.0,
         ]
     }
@@ -704,6 +718,10 @@ impl SyncBatchTiming {
             fetch_ms = self.fetch.as_millis() as u64,
             frontier_ms = self.frontier.as_millis() as u64,
             verify_ms = self.verify.as_millis() as u64,
+            commit_lock_ms = self.commit_lock.as_millis() as u64,
+            commit_verify_ms = self.commit_verify.as_millis() as u64,
+            wallet_clone_ms = self.wallet_clone.as_millis() as u64,
+            root_plan_ms = self.root_plan.as_millis() as u64,
             apply_roots_ms = self.apply_roots.as_millis() as u64,
             journal_ms = self.journal.as_millis() as u64,
             scan_ms = self.scan.as_millis() as u64,
@@ -1180,6 +1198,7 @@ struct LightwalletdTimeouts {
 }
 
 const TRANSPARENT_HISTORY_ENDPOINT_COOLDOWN: Duration = Duration::from_secs(30);
+const TRANSACTION_REQUEST_CONCURRENCY: usize = 4;
 const TRANSPARENT_HISTORY_RETRY_DELAY_MS: u32 = 1_000;
 const TRANSPARENT_HISTORY_NETWORK_CHECK_TTL: Duration = Duration::from_secs(300);
 const TRANSPARENT_HISTORY_PREFERENCE_TTL: Duration = Duration::from_secs(300);
@@ -1729,7 +1748,7 @@ where
             let verify_started = Instant::now();
             let state = tree.to_chain_state()?;
 
-            let (roots, inputs) = {
+            let (roots, inputs, initial_root_plan) = {
                 let db = self.sync_db_read("verify_historical_batch").await;
                 ensure_chain_revision(&*db, &revision)?;
                 if db.get_block_hash(state.block_height())?.is_some_and(|hash| hash != state.block_hash()) {
@@ -1740,10 +1759,10 @@ where
                         return Err(Error::Sync("Historical compact block differs from the stored blockchain".into()));
                     }
                 }
-                (
-                    source.roots(&*db, tip).map_err(historical_data_error)?,
-                    ScanInputs::read(&*db, start, optimized)?,
-                )
+                let started = Instant::now();
+                let roots = source.roots(&*db, tip).map_err(historical_data_error)?;
+                let root_plan = started.elapsed();
+                (roots, ScanInputs::read(&*db, start, optimized)?, root_plan)
             };
             let journal_started = Instant::now();
             let journal_data = journal.then(|| encode_sync_journal(&range, &tree, &blocks, Some(&roots))).transpose()?;
@@ -1758,10 +1777,18 @@ where
             }
             let scan_finished = Instant::now();
 
-            let mut db = self.checked_sync_range_write(&revision, &suggested, &inputs, "commit_historical_batch").await?;
-            if db.chain_height()? != Some(tip) || roots != source.roots(&*db, tip).map_err(historical_data_error)? {
+            let mut db = self.checked_history_write(&revision, "commit_historical_batch").await?;
+            let commit_lock_acquired = Instant::now();
+            self.ensure_sync_range_current(&*db, &suggested, &inputs)?;
+            if db.chain_height()? != Some(tip) {
                 return Err(Error::HistoryQueryStale);
             }
+            let root_plan_started = Instant::now();
+            if roots != source.roots(&*db, tip).map_err(historical_data_error)? {
+                return Err(Error::HistoryQueryStale);
+            }
+            let clone_started = Instant::now();
+            let root_plan = initial_root_plan + clone_started.duration_since(root_plan_started);
             // Stage the commit from the current wallet so writes during the download are preserved.
             let Some(mut staged) = db.stage_historical_batch() else {
                 return Ok(None);
@@ -1782,7 +1809,11 @@ where
                 subtree_roots: fetch_started.duration_since(roots_started),
                 fetch: downloaded.duration_since(fetch_started).saturating_sub(initial_frontier),
                 frontier,
-                verify: journal_started.duration_since(verify_started),
+                verify: journal_started.duration_since(verify_started).saturating_sub(initial_root_plan),
+                commit_lock: commit_lock_acquired.duration_since(scan_finished),
+                commit_verify: root_plan_started.duration_since(commit_lock_acquired),
+                wallet_clone: apply_roots_started.duration_since(clone_started),
+                root_plan,
                 apply_roots: apply_roots_finished.duration_since(apply_roots_started),
                 journal: scan_started.duration_since(journal_started),
                 scan: scan_finished.duration_since(scan_started) + scanned_at.duration_since(apply_roots_finished),
@@ -1909,22 +1940,21 @@ where
         }
     }
 
-    /// Fetches the raw data for one transaction request and applies it to the wallet.
+    /// Applies the response to one transaction request.
     ///
     /// A failure is classified before it reaches the caller: only [`RequestFailure::Stale`]
     /// invalidates the batch the request came from, because every other failure is about this
     /// transaction's own data and leaves its request queued for a later attempt.
-    async fn process_transaction_request(&self, requested_txid: TxId, needs_enhancement: bool, revision: &W::Revision) -> Result<RequestOutcome, RequestFailure>
+    async fn apply_transaction_request(
+        &self,
+        requested_txid: TxId,
+        needs_enhancement: bool,
+        revision: &W::Revision,
+        response: Result<service::RawTransaction, tonic::Status>,
+    ) -> Result<RequestOutcome, RequestFailure>
     where
         W: WalletChainRevision,
     {
-        let prefer_zero_indexer = if needs_enhancement {
-            false
-        } else {
-            let db = self.sync_db_read("inspect_transaction_request").await;
-            matches!(db.get_transaction(requested_txid), Ok(Some(tx)) if requires_zero_indexer(&tx))
-        };
-        let response = self.fetch_transaction_for_request(requested_txid, prefer_zero_indexer).await;
         let mut db = self
             .checked_history_write(revision, "apply_transaction_request")
             .await
@@ -2018,7 +2048,13 @@ where
     ///
     /// A single failed round-trip is not evidence that the transaction cannot be enhanced, and
     /// deferring the request for it would cost a whole sync cycle.
-    async fn fetch_transaction_for_request(&self, requested_txid: TxId, prefer_zero_indexer: bool) -> Result<service::RawTransaction, tonic::Status> {
+    async fn fetch_transaction_for_request(&self, requested_txid: TxId, needs_enhancement: bool) -> Result<service::RawTransaction, tonic::Status> {
+        let prefer_zero_indexer = if needs_enhancement {
+            false
+        } else {
+            let db = self.sync_db_read("inspect_transaction_request").await;
+            matches!(db.get_transaction(requested_txid), Ok(Some(tx)) if requires_zero_indexer(&tx))
+        };
         let filter = || service::TxFilter {
             block: None,
             index: 0,
@@ -2063,12 +2099,22 @@ where
         // invalidates the batch, since then no reply can be trusted.
         let transaction_started = Instant::now();
         let cycle = self.begin_request_cycle();
-        for (requested_txid, needs_enhancement) in transaction_requests {
-            if self.request_backoff_hit(requested_txid, cycle) {
-                tracing::debug!("Leaving transaction request {requested_txid} for a later sync");
-                continue;
-            }
-            match self.process_transaction_request(requested_txid, needs_enhancement, &revision).await {
+        let responses = futures_util::stream::iter(transaction_requests)
+            .filter(|(txid, _)| {
+                let backed_off = self.request_backoff_hit(*txid, cycle);
+                if backed_off {
+                    tracing::debug!("Leaving transaction request {txid} for a later sync");
+                }
+                std::future::ready(!backed_off)
+            })
+            .map(|(txid, needs_enhancement)| async move {
+                let response = self.fetch_transaction_for_request(txid, needs_enhancement).await;
+                (txid, needs_enhancement, response)
+            })
+            .buffered(TRANSACTION_REQUEST_CONCURRENCY);
+        futures_util::pin_mut!(responses);
+        while let Some((requested_txid, needs_enhancement, response)) = responses.next().await {
+            match self.apply_transaction_request(requested_txid, needs_enhancement, &revision, response).await {
                 Ok(_) => {
                     if needs_enhancement {
                         self.clear_enhancement_failure(requested_txid);
@@ -2762,7 +2808,8 @@ where
             let db = self.sync_db_read("read_enhancement_revision").await;
             db.chain_state_revision()
         };
-        match self.process_transaction_request(txid, true, &revision).await {
+        let response = self.fetch_transaction_for_request(txid, true).await;
+        match self.apply_transaction_request(txid, true, &revision, response).await {
             // A caller asking by hand is told when the transaction could not be found, rather than
             // being told the call succeeded with nothing to show for it.
             Ok(RequestOutcome::NotFound) => {
@@ -2834,10 +2881,15 @@ where
         W: WalletChainRevision,
     {
         let db = self.checked_history_write(revision, operation).await?;
-        if Self::next_sync_range(&*db)?.as_ref() != Some(pending_range) || !inputs.is_current(&*db, &self.network)? {
+        self.ensure_sync_range_current(&*db, pending_range, inputs)?;
+        Ok(db)
+    }
+
+    fn ensure_sync_range_current(&self, db: &W, pending_range: &ScanRange, inputs: &ScanInputs<AccountId>) -> Result<(), Error> {
+        if Self::next_sync_range(db)?.as_ref() != Some(pending_range) || !inputs.is_current(db, &self.network)? {
             return Err(Error::HistoryQueryStale);
         }
-        Ok(db)
+        Ok(())
     }
 
     async fn scan_sync_range(

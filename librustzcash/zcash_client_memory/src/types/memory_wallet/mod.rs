@@ -8,6 +8,7 @@ use std::{
     ops::{Range, RangeInclusive},
     sync::Arc,
 };
+use crate::wallet_commitment_trees::ValidatedSubtreeRoots;
 
 use ::transparent::bundle::OutPoint;
 #[cfg(feature = "transparent-inputs")]
@@ -110,6 +111,7 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     >,
     /// Stores the block height corresponding to the last note commitment in a shard
     pub(crate) sapling_tree_shard_end_heights: BTreeMap<Address, BlockHeight>,
+    pub(crate) sapling_validated_subtree_roots: Option<Arc<ValidatedSubtreeRoots<sapling::Node>>>,
     /// Orchard commitment tree
     #[cfg(feature = "orchard")]
     pub(crate) orchard_tree: ShardTree<
@@ -120,6 +122,8 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     #[cfg(feature = "orchard")]
     /// Stores the block height corresponding to the last note commitment in a shard
     pub(crate) orchard_tree_shard_end_heights: BTreeMap<Address, BlockHeight>,
+    #[cfg(feature = "orchard")]
+    pub(crate) orchard_validated_subtree_roots: Option<Arc<ValidatedSubtreeRoots<orchard::tree::MerkleHashOrchard>>>,
     /// Ironwood commitment tree.
     #[cfg(feature = "orchard")]
     pub(crate) ironwood_tree: ShardTree<
@@ -130,6 +134,8 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     /// Stores the block height corresponding to the last Ironwood note commitment in a shard.
     #[cfg(feature = "orchard")]
     pub(crate) ironwood_tree_shard_end_heights: BTreeMap<Address, BlockHeight>,
+    #[cfg(feature = "orchard")]
+    pub(crate) ironwood_validated_subtree_roots: Option<Arc<ValidatedSubtreeRoots<orchard::tree::MerkleHashOrchard>>>,
 
     /// Transparent outputs received by the wallet
     pub(crate) transparent_received_outputs: TransparentReceivedOutputs,
@@ -160,14 +166,19 @@ impl<P: consensus::Parameters> Clone for MemoryWalletDb<P> {
             tx_locator: self.tx_locator.clone(),
             sapling_tree: clone_tree(&self.sapling_tree),
             sapling_tree_shard_end_heights: self.sapling_tree_shard_end_heights.clone(),
+            sapling_validated_subtree_roots: self.sapling_validated_subtree_roots.clone(),
             #[cfg(feature = "orchard")]
             orchard_tree: clone_tree(&self.orchard_tree),
             #[cfg(feature = "orchard")]
             orchard_tree_shard_end_heights: self.orchard_tree_shard_end_heights.clone(),
             #[cfg(feature = "orchard")]
+            orchard_validated_subtree_roots: self.orchard_validated_subtree_roots.clone(),
+            #[cfg(feature = "orchard")]
             ironwood_tree: clone_tree(&self.ironwood_tree),
             #[cfg(feature = "orchard")]
             ironwood_tree_shard_end_heights: self.ironwood_tree_shard_end_heights.clone(),
+            #[cfg(feature = "orchard")]
+            ironwood_validated_subtree_roots: self.ironwood_validated_subtree_roots.clone(),
             transparent_received_outputs: self.transparent_received_outputs.clone(),
             transparent_received_output_spends: self.transparent_received_output_spends.clone(),
             transparent_spend_map: self.transparent_spend_map.clone(),
@@ -317,14 +328,19 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             blocks: BTreeMap::new(),
             sapling_tree: ShardTree::new(MemoryShardStore::empty(), max_checkpoints),
             sapling_tree_shard_end_heights: BTreeMap::new(),
+            sapling_validated_subtree_roots: None,
             #[cfg(feature = "orchard")]
             orchard_tree: ShardTree::new(MemoryShardStore::empty(), max_checkpoints),
             #[cfg(feature = "orchard")]
             orchard_tree_shard_end_heights: BTreeMap::new(),
             #[cfg(feature = "orchard")]
+            orchard_validated_subtree_roots: None,
+            #[cfg(feature = "orchard")]
             ironwood_tree: ShardTree::new(MemoryShardStore::empty(), max_checkpoints),
             #[cfg(feature = "orchard")]
             ironwood_tree_shard_end_heights: BTreeMap::new(),
+            #[cfg(feature = "orchard")]
+            ironwood_validated_subtree_roots: None,
             tx_table: TransactionTable::new(),
             received_notes: ReceivedNoteTable::new(),
             sent_notes: SentNoteTable::new(),
