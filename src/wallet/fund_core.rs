@@ -106,7 +106,7 @@ pub(super) fn transfer_estimate_from_proposal<FeeRuleT, NoteRef>(
 
 pub(super) fn create_and_store_transfer<W, FeeRuleT>(
     db: &mut W,
-    network: &Network,
+    params: &impl Parameters,
     usk: UnifiedSpendingKey,
     proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, <W as InputSource>::NoteRef>,
     target_expiry_height: Option<BlockHeight>,
@@ -123,7 +123,7 @@ where
     let spending_keys = SpendingKeys::from_unified_spending_key(usk);
     let result = create_proposed_transactions::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <FeeRuleT as FeeRule>::Error, _>(
         db,
-        network,
+        params,
         &WalletClock,
         &mut UnwrapErr(SysRng),
         prover,
@@ -449,10 +449,17 @@ where
         FeeRuleT::Error: Debug,
     {
         let expiry = transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
+        let consensus = self.nu8_consensus().await?;
         let txids = {
             let mut db = self.db.write().await;
             self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
-            create_and_store_transfer(&mut *db, &self.network, usk, &proposal, expiry)?
+            let target = BlockHeight::from(proposal.min_target_height());
+            let current_target = db.chain_height()?.map_or(target, |tip| target.max(tip + 1));
+            let params = consensus.parameters(self.network, current_target)?;
+            if params.is_nu_active(NetworkUpgrade::Nu8, current_target) && !params.is_nu_active(NetworkUpgrade::Nu8, target) {
+                return Err(Error::Generic("The transaction proposal predates NU8 activation. Retry the transfer.".into()));
+            }
+            create_and_store_transfer(&mut *db, &params, usk, &proposal, expiry)?
         };
         self.submit_stored_transfer_transactions(&txids).await
     }
@@ -500,6 +507,7 @@ where
         let memo = memo.as_deref().map(MemoBytes::from_bytes).transpose()?;
         let payment = Payment::new(to_address, Some(Zatoshis::from_u64(value)?), memo, None, None, vec![]).map_err(|e| Error::Zip321(e.with_index(0)))?;
         let request = TransactionRequest::new(vec![payment])?;
+        let consensus = self.nu8_consensus().await?;
         let mut db = self.db.write().await;
         let proposal = propose_transfer::<_, _, _, _, <W as WalletCommitmentTrees>::Error>(
             &mut *db,
@@ -522,9 +530,10 @@ where
             }
         })?;
         self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
+        let params = consensus.parameters(self.network, proposal.min_target_height().into())?;
         let pczt = create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <StandardFeeRule as FeeRule>::Error, _>(
             &mut *db,
-            &self.network,
+            &params,
             &WalletClock,
             &mut UnwrapErr(SysRng),
             account_id,
@@ -616,6 +625,7 @@ where
         let payment =
             Payment::new(to_address.clone(), Some(Zatoshis::from_u64(value)?), memo.clone(), None, None, vec![]).map_err(|e| Error::Zip321(e.with_index(0)))?;
         let request = TransactionRequest::new(vec![payment])?;
+        let consensus = self.nu8_consensus().await?;
         let mut db = self.db.write().await;
         let confirmations_policy = self.transfer_confirmations_policy(&*db, expiry_delta_blocks)?;
         let propose = if expiry_delta_blocks.is_some() {
@@ -682,11 +692,12 @@ where
             OvkPolicy::Sender
         };
         self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
+        let params = consensus.parameters(self.network, proposal.min_target_height().into())?;
         let pczt = match expiry_delta_blocks {
             Some(expiry_delta_blocks) => {
                 create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
                     &mut *db,
-                    &self.network,
+                    &params,
                     &WalletClock,
                     &mut UnwrapErr(SysRng),
                     account_id,
@@ -698,7 +709,7 @@ where
             }
             None => create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
                 &mut *db,
-                &self.network,
+                &params,
                 &WalletClock,
                 &mut UnwrapErr(SysRng),
                 account_id,
@@ -808,6 +819,7 @@ where
             .map_err(|e| Error::Generic(format!("Invalid migration address: {e:?}")))?;
         let memo = memo.as_deref().map(MemoBytes::from_bytes).transpose()?;
         let fee_rule = dynamic_zip317_fee_rule(marginal_fee_zats)?;
+        let consensus = self.nu8_consensus().await?;
         let mut db = self.db.write().await;
 
         let destination_account = db
@@ -847,9 +859,10 @@ where
         .with_proposed_version(Some(TxVersion::V6));
 
         self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
+        let params = consensus.parameters(self.network, proposal.min_target_height().into())?;
         create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
             &mut *db,
-            &self.network,
+            &params,
             &WalletClock,
             &mut UnwrapErr(SysRng),
             account_id,
@@ -874,6 +887,7 @@ where
         );
 
         let input_selector = GreedyInputSelector::new();
+        let consensus = self.nu8_consensus().await?;
         let mut db = self.db.write().await;
 
         // Get all transparent receivers for this account to use as shielding sources
@@ -910,10 +924,11 @@ where
         .map_err(|e| Error::Generic(format!("Error when shielding: {e:?}")))?;
 
         self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
+        let params = consensus.parameters(self.network, proposal.min_target_height().into())?;
 
         let pczt = create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <StandardFeeRule as FeeRule>::Error, _>(
             &mut *db,
-            &self.network,
+            &params,
             &WalletClock,
             &mut UnwrapErr(SysRng),
             account_id,
@@ -960,6 +975,7 @@ where
         );
 
         let input_selector = GreedyInputSelector::new();
+        let consensus = self.nu8_consensus().await?;
         let mut db = self.db.write().await;
 
         // Get all transparent receivers for this account to use as shielding sources
@@ -1000,11 +1016,12 @@ where
         .map_err(|e| Error::Generic(format!("Error when shielding: {e:?}")))?;
 
         self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
+        let params = consensus.parameters(self.network, proposal.min_target_height().into())?;
         let pczt = match expiry_delta_blocks {
             Some(expiry_delta_blocks) => {
                 create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
                     &mut *db,
-                    &self.network,
+                    &params,
                     &WalletClock,
                     &mut UnwrapErr(SysRng),
                     account_id,
@@ -1016,7 +1033,7 @@ where
             }
             None => create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
                 &mut *db,
-                &self.network,
+                &params,
                 &WalletClock,
                 &mut UnwrapErr(SysRng),
                 account_id,

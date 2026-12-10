@@ -159,7 +159,10 @@ export interface ZeroIndexerOptions {
 
 /** Runtime Lightwalletd settings. Supply them again when restoring wallet bytes. */
 export interface LightwalletdOptions {
-    /** Ordered fallback gRPC-Web endpoints for the wallet's network. */
+    /** Ordered fallback gRPC-Web endpoints for the wallet's network.
+     * Supply endpoints from at least two independent operators for NU8 discovery.
+     * Subdomains under the same provider domain count as one vote.
+     */
     fallbackUrls?: string[];
     /** Concurrent transparent address history requests. Defaults to 6 and accepts 1 through 6. */
     transparentHistoryConcurrency?: number;
@@ -287,7 +290,7 @@ impl WebWallet {
     fn parse_lightwalletd_options(
         primary_url: &str,
         value: JsValue,
-    ) -> Result<(Client, Vec<Client>, Duration, Duration, usize, TransparentHistoryMode), Error> {
+    ) -> Result<(Client, Vec<Client>, Duration, Duration, usize, TransparentHistoryMode, Vec<Vec<usize>>), Error> {
         let options: LightwalletdOptions = if value.is_null_or_undefined() {
             LightwalletdOptions::default()
         } else {
@@ -339,6 +342,7 @@ impl WebWallet {
             Client::new_with_options(url, FetchOptions::default().timeout(request_timeout))
                 .with_lightwalletd_stream_timeouts(request_timeout, stream_total_timeout)
         };
+        let nu8_rpc_groups = crate::wallet::group_lightwalletd_endpoints(&urls);
         let mut urls = urls.into_iter();
         let primary = make_client(urls.next().expect("primary URL"));
         Ok((
@@ -350,6 +354,7 @@ impl WebWallet {
                 .transparent_history_concurrency
                 .unwrap_or(crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY),
             options.transparent_history_mode,
+            nu8_rpc_groups,
         ))
     }
 
@@ -415,7 +420,7 @@ impl WebWallet {
             let options: ConfirmationsPolicyOptions = serde_wasm_bindgen::from_value(confirmations_policy)?;
             options.try_into()?
         };
-        let (client, fallback_clients, request_timeout, stream_idle_timeout, transparent_history_concurrency, transparent_history_mode) =
+        let (client, fallback_clients, request_timeout, stream_idle_timeout, transparent_history_concurrency, transparent_history_mode, nu8_rpc_groups) =
             Self::parse_lightwalletd_options(lightwalletd_url, lightwalletd_options)?;
         let compact_block_cdn = if compact_block_cdn.is_null_or_undefined() {
             None
@@ -441,7 +446,7 @@ impl WebWallet {
             compact_block_cdn,
             zero_indexer_send_timeout,
         )?;
-        inner.set_lightwalletd_options(fallback_clients, request_timeout, stream_idle_timeout);
+        inner.set_lightwalletd_options(fallback_clients, request_timeout, stream_idle_timeout, nu8_rpc_groups);
         inner.set_transparent_history_concurrency(transparent_history_concurrency)?;
         inner.set_transparent_history_mode(transparent_history_mode);
         Ok(Self {

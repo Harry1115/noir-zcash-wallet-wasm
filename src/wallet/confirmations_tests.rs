@@ -78,6 +78,60 @@ fn funded_db() -> (MemoryWalletDb<Network>, crate::bindgen::wallet::AccountId) {
     funded_db_at_confirmations(2)
 }
 
+#[tokio::test]
+async fn nu8_pczt_uses_the_branch_for_its_target_height() {
+    use super::transparent_history_tests::HistoryRpc;
+
+    let network = Network::TestNetwork;
+    let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
+    let recipient = zcash_client_backend::address::Address::Transparent(TransparentAddress::PublicKeyHash([42; 20])).to_zcash_address(&network);
+
+    for (target, branch) in [(activation - 1, BranchId::Nu7), (activation, BranchId::Nu8)] {
+        let tip = target - 1;
+        let (mut db, account_id) = funded_db();
+        db.update_chain_tip(tip).unwrap();
+        db.with_sapling_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+        db.with_orchard_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+        db.with_ironwood_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+
+        let primary = HistoryRpc::default();
+        let backup = HistoryRpc::default();
+        let wrong_network = HistoryRpc::default();
+        let info = service::LightdInfo {
+            chain_name: "test".into(),
+            block_height: u64::from(tip),
+            consensus_branch_id: format!("{:08x}", u32::from(BranchId::Nu7)),
+            upgrade_name: "NU8".into(),
+            upgrade_height: activation.into(),
+            ..Default::default()
+        };
+        primary.reply("/GetLightdInfo", vec![info.clone()]);
+        backup.reply("/GetLightdInfo", vec![info.clone()]);
+        wrong_network.reply(
+            "/GetLightdInfo",
+            vec![service::LightdInfo {
+                chain_name: "main".into(),
+                ..info
+            }],
+        );
+
+        let mut wallet = Wallet::new(db, primary, network).unwrap();
+        wallet.set_lightwalletd_options(
+            vec![backup, wrong_network],
+            Duration::from_secs(1),
+            DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+            vec![vec![0], vec![1], vec![2]],
+        );
+        mark_transparent_history_checked_for(&wallet).await;
+        let pczt = wallet
+            .pczt_create_transparent_dynamic_fee(account_id, recipient.clone(), 100_000, None, 5_000)
+            .await
+            .unwrap();
+        assert_eq!(*pczt.global().consensus_branch_id(), u32::from(branch));
+        assert_eq!(*pczt.global().tx_version(), zcash_protocol::constants::V6_TX_VERSION);
+    }
+}
+
 fn client() -> tonic_web_wasm_client::Client {
     tonic_web_wasm_client::Client::new("https://example.invalid".into())
 }

@@ -63,14 +63,14 @@ impl<M: Message + Send + 'static> Encoder for MessageEncoder<M> {
 type Replies = Arc<Mutex<VecDeque<(&'static str, Body)>>>;
 
 #[derive(Clone, Default)]
-struct HistoryRpc(Replies, Arc<Mutex<Vec<service::GetSubtreeRootsArg>>>, Arc<std::sync::atomic::AtomicUsize>);
+pub(super) struct HistoryRpc(Replies, Arc<Mutex<Vec<service::GetSubtreeRootsArg>>>, Arc<std::sync::atomic::AtomicUsize>);
 
 fn response_body<M: Message + Send + 'static>(stream: impl futures_util::Stream<Item = Result<M, tonic::Status>> + Send + 'static) -> Body {
     Body::new(EncodeBody::new_server(MessageEncoder(PhantomData), stream, None, Default::default(), None))
 }
 
 impl HistoryRpc {
-    fn reply<M: Message + Send + 'static>(&self, path: &'static str, messages: Vec<M>) {
+    pub(super) fn reply<M: Message + Send + 'static>(&self, path: &'static str, messages: Vec<M>) {
         let body = response_body(futures_util::stream::iter(messages.into_iter().map(Ok)));
         self.0.lock().unwrap().push_back((path, body));
     }
@@ -390,6 +390,7 @@ async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
         vec![wrong_network, backup],
         std::time::Duration::from_secs(1),
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+        vec![],
     );
     wallet.sync_session_setup().await.unwrap();
     {
@@ -426,6 +427,7 @@ async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
         vec![backup.clone()],
         std::time::Duration::from_secs(1),
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+        vec![],
     );
     let status = wallet.submit_to_lightwalletd(raw).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
@@ -454,6 +456,7 @@ async fn transparent_history_fallback_shares_network_check_and_skips_a_timed_out
         vec![fallback.clone()],
         std::time::Duration::from_secs(1),
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+        vec![],
     );
 
     let wallet_changed = std::sync::atomic::AtomicBool::new(false);

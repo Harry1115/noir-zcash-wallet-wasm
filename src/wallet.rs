@@ -125,6 +125,9 @@ const STANDARD_FEE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 struct WalletClock;
 
 mod fund_core;
+mod nu8;
+pub(crate) use nu8::group_lightwalletd_endpoints;
+use nu8::{Nu8Consensus, Nu8Report};
 
 use fund_core::*;
 
@@ -491,8 +494,7 @@ static ORCHARD_VERIFYING_KEY_POST_NU6_3: OnceLock<orchard::circuit::VerifyingKey
 
 fn orchard_circuit_version_for_branch(branch_id: BranchId) -> orchard::circuit::OrchardCircuitVersion {
     match branch_id {
-        BranchId::Nu6_3 => orchard::circuit::OrchardCircuitVersion::PostNu6_3,
-        BranchId::Nu7 => orchard::circuit::OrchardCircuitVersion::PostNu6_3,
+        BranchId::Nu6_3 | BranchId::Nu7 | BranchId::Nu8 => orchard::circuit::OrchardCircuitVersion::PostNu6_3,
         BranchId::Nu6_2 => orchard::circuit::OrchardCircuitVersion::FixedPostNu6_2,
         _ => orchard::circuit::OrchardCircuitVersion::InsecurePreNu6_2,
     }
@@ -1185,6 +1187,7 @@ struct TransparentHistoryEndpoint {
 
 struct LightwalletdFallback<T> {
     clients: Vec<CompactTxStreamerClient<T>>,
+    nu8_rpc_groups: Vec<Vec<usize>>,
     preferred: AtomicUsize,
     transparent_history: Vec<TransparentHistoryEndpoint>,
     transparent_history_preferred: std::sync::Mutex<Option<(usize, Instant)>>,
@@ -1368,12 +1371,13 @@ where
         self.zero_indexer_send_timeout = send_timeout;
     }
 
-    pub(crate) fn set_lightwalletd_options(&mut self, clients: Vec<T>, request: Duration, stream_idle: Duration) {
+    pub(crate) fn set_lightwalletd_options(&mut self, clients: Vec<T>, request: Duration, stream_idle: Duration, nu8_rpc_groups: Vec<Vec<usize>>) {
         self.lightwalletd_timeouts = Some(LightwalletdTimeouts { request, stream_idle });
         self.lightwalletd_fallback = (!clients.is_empty()).then(|| {
             Arc::new(LightwalletdFallback {
                 transparent_history: (0..=clients.len()).map(|_| TransparentHistoryEndpoint::default()).collect(),
                 clients: clients.into_iter().map(CompactTxStreamerClient::new).collect(),
+                nu8_rpc_groups,
                 preferred: AtomicUsize::new(0),
                 transparent_history_preferred: Default::default(),
             })
@@ -1467,7 +1471,7 @@ where
         Err(last_error.into())
     }
 
-    async fn check_lightwalletd_network(&self, mut client: CompactTxStreamerClient<T>) -> Result<(), Error> {
+    async fn lightwalletd_info(&self, mut client: CompactTxStreamerClient<T>) -> Result<service::LightdInfo, Error> {
         let expected = match self.network {
             Network::MainNetwork => "main",
             Network::TestNetwork => "test",
@@ -1480,9 +1484,51 @@ where
             if actual != expected {
                 return Err(tonic::Status::failed_precondition(format!("Expected Lightwalletd network {expected}, received {actual}")).into());
             }
-            Ok(())
+            Ok(response.into_inner())
         })
         .await
+    }
+
+    async fn check_lightwalletd_network(&self, client: CompactTxStreamerClient<T>) -> Result<(), Error> {
+        self.lightwalletd_info(client).await.map(|_| ())
+    }
+
+    async fn nu8_consensus(&self) -> Result<Nu8Consensus, Error> {
+        let nu7_height = self.network.activation_height(NetworkUpgrade::Nu7);
+        let tip = self.db.read().await.chain_height()?;
+        if tip.zip(nu7_height).is_none_or(|(tip, nu7)| tip < nu7) {
+            return Ok(Nu8Consensus::default());
+        }
+        let report = |client| async move {
+            self.lightwalletd_info(client)
+                .await
+                .ok()
+                .and_then(|info| Nu8Report::from_lightd_info(self.network, info))
+                .ok_or(())
+        };
+        let Some(fallback) = self.lightwalletd_fallback.as_ref().filter(|fallback| !fallback.nu8_rpc_groups.is_empty()) else {
+            return Ok(Nu8Consensus {
+                reports: report(self.client.clone()).await.ok().into_iter().collect(),
+                operator_count: 1,
+            });
+        };
+        let groups = &fallback.nu8_rpc_groups;
+        let reports = futures_util::future::join_all(groups.iter().map(|group| async {
+            let requests = group.iter().map(|&index| {
+                let client = if index == 0 {
+                    self.client.clone()
+                } else {
+                    fallback.clients[index - 1].clone()
+                };
+                Box::pin(report(client))
+            });
+            futures_util::future::select_ok(requests).await.ok().map(|(report, _)| report)
+        }))
+        .await;
+        Ok(Nu8Consensus {
+            reports: reports.into_iter().flatten().collect(),
+            operator_count: groups.len(),
+        })
     }
 
     async fn transparent_history_network_matches(&self, endpoint: &TransparentHistoryEndpoint, client: CompactTxStreamerClient<T>) -> bool {
