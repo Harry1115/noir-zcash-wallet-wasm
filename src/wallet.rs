@@ -124,6 +124,15 @@ const STANDARD_FEE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct WalletClock;
 
+fn map_put_blocks_error<E: Into<Error> + std::fmt::Display>(error: zcash_client_backend::data_api::PutBlocksError<E>) -> Error {
+    use zcash_client_backend::data_api::PutBlocksError;
+    match error {
+        PutBlocksError::Continuity(error) => Error::Scan(error),
+        PutBlocksError::Wallet(error) => error.into(),
+        error => Error::Generic(error.to_string()),
+    }
+}
+
 mod fund_core;
 mod nu8;
 pub(crate) use nu8::group_lightwalletd_endpoints;
@@ -1280,7 +1289,7 @@ impl<W, T> Wallet<W, T> {
         }
     }
 
-    fn query_confirmations_policy(&self) -> ConfirmationsPolicy {
+    pub(crate) fn query_confirmations_policy(&self) -> ConfirmationsPolicy {
         self.confirmations_policy
     }
 
@@ -1398,7 +1407,7 @@ where
         self.transparent_history_mode = mode;
     }
 
-    fn chain_data_timeout(&self) -> Duration {
+    pub(crate) fn chain_data_timeout(&self) -> Duration {
         self.lightwalletd_timeouts.map_or(self.zero_indexer_send_timeout, |timeouts| timeouts.request)
     }
 
@@ -1491,6 +1500,21 @@ where
 
     async fn check_lightwalletd_network(&self, client: CompactTxStreamerClient<T>) -> Result<(), Error> {
         self.lightwalletd_info(client).await.map(|_| ())
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    pub(crate) async fn bonsai_testnet_height(&self) -> Result<u32, Error> {
+        if !matches!(self.network, Network::TestNetwork) {
+            return Err(Error::Generic("Bonsai preview requires an NU8 test network".into()));
+        }
+        let info = self.lightwalletd_info(self.client.clone()).await?;
+        if info.pq_transparent_support
+            && let Some(Nu8Report::ActiveBy(height)) = Nu8Report::from_lightd_info(self.network, info)
+            && height < zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT
+        {
+            return Ok(height.into());
+        }
+        Err(Error::Generic("The configured test server does not advertise active Bonsai support".into()))
     }
 
     async fn nu8_consensus(&self) -> Result<Nu8Consensus, Error> {
@@ -1745,7 +1769,7 @@ where
             let apply_roots_started = Instant::now();
             roots.apply(&mut staged).map_err(historical_data_error)?;
             let apply_roots_finished = Instant::now();
-            scanned.apply(&mut staged, &state)?;
+            scanned.apply(&mut staged, &state).map_err(map_put_blocks_error)?;
             let scanned_at = Instant::now();
             frontier_update.reuse_scanned_subtrees(&mut staged);
             let predecessor = frontier_update.finish().map_err(historical_data_error)?;
@@ -2841,7 +2865,7 @@ where
             "commit_regular_batch"
         };
         let mut db = self.checked_sync_range_write(revision, pending_range, &inputs, operation).await?;
-        let result = scanned.and_then(|scanned: ScannedBatch<AccountId>| scanned.apply(&mut *db, chain_state).map_err(ChainError::Wallet));
+        let result = scanned.and_then(|scanned: ScannedBatch<AccountId>| scanned.apply(&mut *db, chain_state).map_err(ChainError::from));
         Self::handle_scan_result(&mut *db, result)
     }
 
@@ -3460,10 +3484,10 @@ where
                 .stage_historical_batch()
                 .ok_or_else(|| Error::Sync("Wallet cannot restore historical journals".into()))?;
             roots.apply(&mut staged).map_err(historical_data_error)?;
-            scanned.apply(&mut staged, &chain_state)?;
+            scanned.apply(&mut staged, &chain_state).map_err(map_put_blocks_error)?;
             *db = staged;
         } else {
-            let result = scanned.and_then(|scanned| scanned.apply(&mut *db, &chain_state).map_err(ChainError::Wallet));
+            let result = scanned.and_then(|scanned| scanned.apply(&mut *db, &chain_state).map_err(ChainError::from));
             if Self::handle_scan_result(&mut *db, result)? {
                 return Ok(true);
             }
@@ -4036,22 +4060,23 @@ mod tests {
             zcash_protocol::consensus::BranchId::Nu5,
             0,
             zcash_protocol::consensus::BlockHeight::from_u32(0),
-            Some(transparent::bundle::Bundle {
-                vin: vec![transparent::bundle::TxIn::from_parts(
+            Some(transparent::bundle::Bundle::from_legacy_parts(
+                vec![transparent::bundle::TxIn::from_parts(
                     transparent::bundle::OutPoint::new([7; 32], 0),
                     transparent::address::Script::default(),
                     u32::MAX,
                 )],
-                vout: vec![transparent::bundle::TxOut::new(
+                vec![transparent::bundle::TxOut::new(
                     Zatoshis::const_from_u64(70_000),
                     transparent::address::Script::default(),
                 )],
-                authorization: transparent::bundle::Authorized,
-            }),
+                transparent::bundle::Authorized,
+            )),
             None,
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap();
         let mut transparent_bytes = vec![];
@@ -4077,6 +4102,7 @@ mod tests {
             None,
             vector.orchard_bundle().cloned(),
         )
+        .unwrap()
         .freeze()
         .unwrap();
         let mut db = super::MemoryWalletDb::new(network, 100);

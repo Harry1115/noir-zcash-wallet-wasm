@@ -354,6 +354,24 @@ where
         let payment =
             Payment::new(to_address.clone(), Some(Zatoshis::from_u64(value)?), memo.clone(), None, None, vec![]).map_err(|e| Error::Zip321(e.with_index(0)))?;
         let request = TransactionRequest::new(vec![payment])?;
+        #[cfg(feature = "bonsai-testnet")]
+        let bonsai_height = {
+            use zcash_keys::address::Address;
+            match to_address
+                .clone()
+                .convert_if_network::<Address>(self.network.network_type())
+                .map_err(|_| Error::InvalidAddress)?
+            {
+                Address::Unified(address) if address.has_pq_p2sh() && !address.has_orchard() && !address.has_sapling() => {
+                    Some(BlockHeight::from_u32(self.bonsai_testnet_height().await?))
+                }
+                _ => None,
+            }
+        };
+        #[cfg(not(feature = "bonsai-testnet"))]
+        let bonsai_height = None;
+        let params = nu8::SendParameters::new(self.network, bonsai_height);
+        let proposed_version = bonsai_height.map(|_| TxVersion::V7);
         let mut db = self.db.write().await;
 
         let confirmations_policy = self.transfer_confirmations_policy(&*db, expiry_delta_blocks)?;
@@ -364,7 +382,7 @@ where
         };
         match propose(
             &mut *db,
-            &self.network,
+            &params,
             account_id,
             &input_selector,
             &change_strategy,
@@ -372,11 +390,11 @@ where
             confirmations_policy,
             &spend_policy,
             None,
-            None,
+            proposed_version,
         ) {
             Ok(proposal) => Ok(proposal),
             Err(transfer_error) => {
-                if allow_send_max_fallback {
+                if allow_send_max_fallback && proposed_version.is_none() {
                     let max_proposal = propose_send_max_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
                         &mut *db,
                         &self.network,
@@ -449,13 +467,27 @@ where
         FeeRuleT::Error: Debug,
     {
         let expiry = transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
-        let consensus = self.nu8_consensus().await?;
+        #[cfg(feature = "bonsai-testnet")]
+        let bonsai_height = if proposal.proposed_version() == Some(TxVersion::V7) {
+            Some(BlockHeight::from_u32(self.bonsai_testnet_height().await?))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "bonsai-testnet"))]
+        let bonsai_height: Option<BlockHeight> = None;
+        let consensus = if bonsai_height.is_none() { Some(self.nu8_consensus().await?) } else { None };
         let txids = {
             let mut db = self.db.write().await;
             self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
             let target = BlockHeight::from(proposal.min_target_height());
             let current_target = db.chain_height()?.map_or(target, |tip| target.max(tip + 1));
-            let params = consensus.parameters(self.network, current_target)?;
+            let params = if let Some(consensus) = consensus {
+                consensus.parameters(self.network, current_target)?
+            } else {
+                // The proposal already checked activation at its target. A later positive
+                // capability response may report a newer tip.
+                nu8::SendParameters::new(self.network, bonsai_height.map(|height| height.min(target)))
+            };
             if params.is_nu_active(NetworkUpgrade::Nu8, current_target) && !params.is_nu_active(NetworkUpgrade::Nu8, target) {
                 return Err(Error::Generic("The transaction proposal predates NU8 activation. Retry the transfer.".into()));
             }

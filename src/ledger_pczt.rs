@@ -227,7 +227,7 @@ fn parse_global(pczt: &Pczt) -> Result<Global, String> {
     })
 }
 
-fn convert_transparent_input(input: &transparent::pczt::Input) -> Result<TransparentInput, String> {
+fn convert_transparent_input(input: &transparent::pczt::Input<zcash_protocol::value::Zatoshis>) -> Result<TransparentInput, String> {
     let derivation = single_derivation(input.bip32_derivation())?.ok_or_else(|| "Transparent input requires one derivation".to_string())?;
     let sighash_type = input.sighash_type().encode();
     if sighash_type != 1 {
@@ -244,7 +244,7 @@ fn convert_transparent_input(input: &transparent::pczt::Input) -> Result<Transpa
     })
 }
 
-fn convert_transparent_output(output: &transparent::pczt::Output) -> Result<TransparentOutput, String> {
+fn convert_transparent_output(output: &transparent::pczt::Output<zcash_protocol::value::Zatoshis>) -> Result<TransparentOutput, String> {
     Ok(TransparentOutput {
         value: output.value().into_u64(),
         script_pub_key: output.script_pubkey().to_bytes(),

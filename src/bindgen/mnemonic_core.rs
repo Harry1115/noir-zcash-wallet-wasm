@@ -36,13 +36,13 @@ where
         orchard,
         sapling,
         sapling_zs: address.sapling().map(|addr| addr.encode(params)),
-        transparent: address.transparent().map(|addr| addr.encode(params)),
+        transparent: address.transparent().and_then(|receiver| receiver.legacy()).map(|addr| addr.encode(params)),
         address_index,
     }
 }
 
 pub(crate) fn transparent_address_index(address: &zcash_keys::address::UnifiedAddress, diversifier_index: zip32::DiversifierIndex) -> Option<u32> {
-    address.transparent()?;
+    address.transparent()?.legacy()?;
 
     let (low_4_bytes, rest) = diversifier_index.as_bytes().split_at(4);
     if rest.iter().any(|byte| *byte != 0) {
@@ -50,7 +50,7 @@ pub(crate) fn transparent_address_index(address: &zcash_keys::address::UnifiedAd
     }
 
     let index = u32::from_le_bytes(low_4_bytes.try_into().ok()?);
-    transparent::keys::NonHardenedChildIndex::from_index(index).map(|_| index)
+    zcash_keys::keys::transparent::NonHardenedChildIndex::from_index(index).map(|_| index)
 }
 
 /// Generate a UnifiedSpendingKey from a mnemonic phrase.
@@ -135,7 +135,7 @@ pub fn mnemonic_to_seed_fingerprint(phrase: &str, passphrase: &str) -> Result<Se
 #[wasm_bindgen]
 pub fn mnemonic_to_transparent_address(network: &str, phrase: &str, passphrase: &str, account_index: u32, address_index: u32) -> Result<JsValue, Error> {
     use std::str::FromStr;
-    use transparent::keys::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
+    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
     use zcash_client_backend::encoding::AddressCodec;
 
     let mnemonic: Mnemonic<English> = Mnemonic::from_phrase(phrase).map_err(|_| Error::InvalidSeedPhrase)?;
@@ -147,7 +147,7 @@ pub fn mnemonic_to_transparent_address(network: &str, phrase: &str, passphrase: 
     let net = crate::Network::from_str(network)?;
     let address_index = NonHardenedChildIndex::from_index(address_index).ok_or_else(|| Error::Generic("Invalid transparent child index".into()))?;
     let usk_inner: zcash_keys::keys::UnifiedSpendingKey = usk.into();
-    let transparent_key = usk_inner.transparent();
+    let transparent_key = usk_inner.transparent().ok_or_else(|| Error::Generic("Transparent spending key unavailable".into()))?;
 
     let address = transparent_key
         .to_account_pubkey()
@@ -300,7 +300,7 @@ pub fn parse_unified_address(network: &str, unified_address: &str) -> Result<JsV
                 let t_addr = TransparentAddress::PublicKeyHash(data);
                 transparent_addr = Some(t_addr.encode(&net));
             }
-            unified::Receiver::P2sh(_) | unified::Receiver::Unknown { .. } => {
+            unified::Receiver::P2sh(_) | unified::Receiver::PqP2sh(_) | unified::Receiver::Unknown { .. } => {
                 return Err(Error::InvalidAddress);
             }
         }

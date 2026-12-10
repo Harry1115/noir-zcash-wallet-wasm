@@ -85,6 +85,7 @@ pub struct Spend {
     /// The spend authorization signature.
     ///
     /// This is set by the Signer.
+    #[getset(get = "pub")]
     #[serde_as(as = "Option<[_; 64]>")]
     pub(crate) spend_auth_sig: Option<[u8; 64]>,
 
@@ -568,6 +569,8 @@ impl Bundle {
                     spend.rseed,
                     spend.rcv,
                     spend.proof_generation_key,
+                    // The PCZT format records a spent note's position only in its witness.
+                    None,
                     spend.witness,
                     spend.alpha,
                     spend
@@ -620,7 +623,9 @@ impl Bundle {
             spends,
             outputs,
             self.value_sum,
-            anchor,
+            // `anchor_requirement` has already resolved an absent anchor, so the bundle is
+            // never parsed with a deferred anchor.
+            Some(anchor),
             self.bsk.as_ref().map(|bsk| *bsk.expose_secret()),
         )?;
 

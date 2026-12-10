@@ -160,7 +160,9 @@ use std::{
 use incrementalmerkletree::frontier::Frontier;
 use subtle::ConditionallySelectable;
 #[cfg(feature = "transparent-inputs")]
-use transparent::{address::TransparentAddress, keys::TransparentKeyScope};
+use transparent::address::TransparentAddress;
+#[cfg(feature = "transparent-inputs")]
+use zcash_keys::keys::transparent::TransparentKeyScope;
 use zcash_keys::keys::UnifiedFullViewingKey;
 use web_time::Instant;
 use zcash_primitives::block::BlockHash;
@@ -650,14 +652,14 @@ impl ChainState {
 /// ## Errors
 ///
 /// - [`Error::BlockSource`] if the requested blocks cannot be read from `block_source`.
-/// - [`Error::Scan`] if a scanned block violates chain-continuity rules or contains note
-///   commitments that cannot be reconciled with the wallet's note commitment tree(s).
+/// - [`Error::Scan`] if a scanned block violates chain-continuity rules, or if the scanned note
+///   commitment data (or `from_state`) conflicts with the wallet's note commitment tree(s). The
+///   latter is reported by [`WalletWrite::put_blocks`] as
+///   [`PutBlocksError::Continuity`](crate::data_api::PutBlocksError::Continuity) and is a
+///   continuity error at the first block of the batch.
 /// - [`Error::Wallet`] if a wallet-database operation fails. This covers reading the tracked
 ///   viewing keys, block metadata, and nullifiers, as well as persisting the scanned blocks via
-///   [`WalletWrite::put_blocks`]. In particular, a failure to update the note commitment trees
-///   with the scanned data is reported here (for example, the `zcash_client_sqlite` backend
-///   surfaces such a failure as a `PutBlocksCommitmentTree` error identifying the affected
-///   shielded pool and block range).
+///   [`WalletWrite::put_blocks`].
 ///
 /// ## Panics
 ///
@@ -681,7 +683,7 @@ where
     let inputs = ScanInputs::read(data_db, from_height, false).map_err(Error::Wallet)?;
     scan_blocks_from_inputs(params, block_source, &inputs, from_state, limit)?
         .apply(data_db, from_state)
-        .map_err(Error::Wallet)
+        .map_err(Error::from)
 }
 
 /// Optimized variant of [`scan_cached_blocks`] that scans internal keys only for
@@ -707,7 +709,7 @@ where
     let inputs = ScanInputs::read(data_db, from_height, true).map_err(Error::Wallet)?;
     scan_blocks_from_inputs(params, block_source, &inputs, from_state, limit)?
         .apply(data_db, from_state)
-        .map_err(Error::Wallet)
+        .map_err(Error::from)
 }
 
 /// The wallet data needed to scan a batch without accessing the database.
@@ -787,7 +789,7 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScannedBatch<AccountId> {
         self,
         db: &mut DbT,
         from_state: &ChainState,
-    ) -> Result<ScanSummary, <DbT as WalletRead>::Error> {
+    ) -> Result<ScanSummary, crate::data_api::PutBlocksError<<DbT as WalletRead>::Error>> {
         let put_blocks_started = self.timing.as_ref().map(|_| Instant::now());
         db.put_blocks(from_state, self.blocks)?;
         if let (Some(timing), Some(queued), Some(put_blocks_started)) = (self.timing, self.queued, put_blocks_started) {

@@ -90,6 +90,12 @@ message Account {
   optional string key_source = 11; // key source metadata
   repeated InternalAddressRecord internal_addresses = 12; // map from internal child index to transparent change address
   repeated InternalAddressDiscoveryRecord internal_address_discovery = 13; // recovery lookahead and successful history-query cursors; not address reservations
+  repeated BonsaiReceiver bonsai_receivers = 14;
+}
+
+message BonsaiReceiver {
+  uint32 index = 1; // ZIP 333 index
+  string address = 2; // testnet receiver encoding
 }
 
 enum AccountKind {
@@ -215,4 +221,6 @@ enum ScanPriority {
   /// A previously scanned range that must be verified to check it is still in the
   /// main chain, has highest priority.
   Verify = 6;
+  /// Block ranges needed to establish a requested witness anchor.
+  Anchor = 7;
 }

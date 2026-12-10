@@ -144,7 +144,7 @@ optional = true
 package = "incrementalmerkletree"
 
 [dependencies.lrz-orchard]
-version = "0.16"
+version = "=0.17.0-pre.0"
 default-features = false
 features = [
     "circuit",
@@ -176,7 +176,7 @@ optional = true
 package = "zcash_note_encryption"
 
 [dependencies.lrz-zcash-primitives]
-version = "0.31.0-pre.0"
+version = "=0.32.0-pre.0"
 features = ["std"]
 optional = true
 default-features = false

@@ -28,6 +28,12 @@ pub(super) struct SendParameters {
     nu8_height: Option<BlockHeight>,
 }
 
+impl SendParameters {
+    pub(super) fn new(network: Network, nu8_height: Option<BlockHeight>) -> Self {
+        Self { network, nu8_height }
+    }
+}
+
 impl Parameters for SendParameters {
     fn network_type(&self) -> NetworkType {
         self.network.network_type()
@@ -81,7 +87,7 @@ pub(super) struct Nu8Consensus {
 
 impl Nu8Consensus {
     pub(super) fn parameters(&self, network: Network, target: BlockHeight) -> Result<SendParameters, Error> {
-        let mut params = SendParameters { network, nu8_height: None };
+        let mut params = SendParameters::new(network, None);
         let quorum = (self.operator_count / 2 + 1).max(2);
         let mut active_by = Vec::new();
         let mut scheduled = Vec::new();

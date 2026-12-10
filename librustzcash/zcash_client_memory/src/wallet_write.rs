@@ -204,305 +204,18 @@ use zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT;
 
 #[cfg(feature = "transparent-inputs")]
 use {
-    ::transparent::{address::TransparentAddress, bundle::TxOut, keys::TransparentKeyScope},
+    ::transparent::{address::TransparentAddress, bundle::TxOut},
+    zcash_keys::keys::transparent::TransparentKeyScope,
     zcash_client_backend::{
         data_api::TransactionsInvolvingAddress, wallet::TransparentAddressMetadata,
     },
 };
 
-impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
-    type UtxoRef = OutPoint;
-
-    fn create_account(
-        &mut self,
-        account_name: &str,
-        seed: &SecretVec<u8>,
-        birthday: &AccountBirthday,
-        key_source: Option<&str>,
-    ) -> Result<(AccountId, UnifiedSpendingKey), Error> {
-        if cfg!(not(test)) {
-            unimplemented!(
-                "Memwallet does not support adding accounts from seed phrases.
-    Instead derive the ufvk in the calling code and import it using `import_account_ufvk`"
-            )
-        } else {
-            let seed_fingerprint =
-                SeedFingerprint::from_seed(seed.expose_secret()).ok_or(Error::InvalidSeedLength)?;
-            let account_index = self
-                .max_zip32_account_index(&seed_fingerprint)?
-                .map(|a| a.next().ok_or(Error::AccountOutOfRange))
-                .transpose()?
-                .unwrap_or(zip32::AccountId::ZERO);
-
-            let usk =
-                UnifiedSpendingKey::from_seed(&self.params, seed.expose_secret(), account_index)?;
-            let ufvk = usk.to_unified_full_viewing_key();
-
-            let (id, _account) = self.add_account(
-                account_name,
-                AccountSource::Derived {
-                    derivation: Zip32Derivation::new(
-                        seed_fingerprint,
-                        account_index,
-                        #[cfg(feature = "zcashd-compat")]
-                        None,
-                    ),
-                    key_source: key_source.map(|s| s.to_string()),
-                },
-                ufvk,
-                birthday.clone(),
-            )?;
-
-            Ok((id, usk))
-        }
-    }
-
-    fn delete_account(&mut self, account: AccountId) -> Result<(), Error> {
-        self.accounts.accounts.remove(&account);
-        todo!("remove all transactions associated with the account")
-    }
-
-    fn set_account_name(&mut self, account: AccountId, name: &str) -> Result<(), Error> {
-        self.accounts
-            .get_mut(account)
-            .ok_or(Error::AccountUnknown(account))?
-            .set_name(name);
-        Ok(())
-    }
-
-    fn get_next_available_address(
-        &mut self,
-        account: AccountId,
-        request: UnifiedAddressRequest,
-    ) -> Result<Option<(UnifiedAddress, DiversifierIndex)>, Error> {
-        tracing::debug!("get_next_available_address");
-        self.accounts
-            .get_mut(account)
-            .map(|account| account.next_available_address(request))
-            .transpose()
-            .map(|a| a.flatten())
-    }
-
-    fn update_chain_tip(&mut self, tip_height: BlockHeight) -> Result<(), Error> {
-        tracing::debug!("update_chain_tip");
-        // If the caller provided a chain tip that is before Sapling activation, do nothing.
-        let sapling_activation = match self.params.activation_height(NetworkUpgrade::Sapling) {
-            Some(h) if h <= tip_height => h,
-            _ => return Ok(()),
-        };
-
-        let max_scanned = self.block_height_extrema().map(|range| *range.end());
-        let wallet_birthday = self.get_wallet_birthday()?;
-
-        // If the chain tip is below the prior max scanned height, then the caller has caught
-        // the chain in the middle of a reorg. Do nothing; the caller will continue using the
-        // old scan ranges and either:
-        // - encounter an error trying to fetch the blocks (and thus trigger the same handling
-        //   logic as if this happened with the old linear scanning code); or
-        // - encounter a discontinuity error in `scan_cached_blocks`, at which point they will
-        //   call `WalletDb::truncate_to_height` as part of their reorg handling which will
-        //   resolve the problem.
-        //
-        // We don't check the shard height, as normal usage would have the caller update the
-        // shard state prior to this call, so it is possible and expected to be in a situation
-        // where we should update the tip-related scan ranges but not the shard-related ones.
-        match max_scanned {
-            Some(h) if tip_height < h => return Ok(()),
-            _ => (),
-        };
-
-        // `ScanRange` uses an exclusive upper bound.
-        let chain_end = tip_height + 1;
-
-        let sapling_shard_tip = self.sapling_tip_shard_end_height();
-        // TODO: Handle orchard case as well. See zcash_client_sqlite scanning.rs update_chain_tip
-        let min_shard_tip = sapling_shard_tip;
-
-        // Create a scanning range for the fragment of the last shard leading up to new tip.
-        // We set a lower bound at the wallet birthday (if known), because account creation
-        // requires specifying a tree frontier that ensures we don't need tree information
-        // prior to the birthday.
-        let tip_shard_entry = min_shard_tip.filter(|h| h < &chain_end).map(|h| {
-            let min_to_scan = wallet_birthday.filter(|b| b > &h).unwrap_or(h);
-            ScanRange::from_parts(min_to_scan..chain_end, ScanPriority::ChainTip)
-        });
-
-        // Create scan ranges to either validate potentially invalid blocks at the wallet's
-        // view of the chain tip, or connect the prior tip to the new tip.
-        let tip_entry = max_scanned.map_or_else(
-            || {
-                // No blocks have been scanned, so we need to anchor the start of the new scan
-                // range to something else.
-                wallet_birthday.map_or_else(
-                    // We don't have a wallet birthday, which means we have no accounts yet.
-                    // We can therefore ignore all blocks up to the chain tip.
-                    || ScanRange::from_parts(sapling_activation..chain_end, ScanPriority::Ignored),
-                    // We have a wallet birthday, so mark all blocks between that and the
-                    // chain tip as `Historic` (performing wallet recovery).
-                    |wallet_birthday| {
-                        ScanRange::from_parts(wallet_birthday..chain_end, ScanPriority::Historic)
-                    },
-                )
-            },
-            |max_scanned| {
-                // The scan range starts at the block after the max scanned height. Since
-                // `scan_cached_blocks` retrieves the metadata for the block being connected to
-                // (if it exists), the connectivity of the scan range to the max scanned block
-                // will always be checked if relevant.
-                let min_unscanned = max_scanned + 1;
-
-                // If we don't have shard metadata, this means we're doing linear scanning, so
-                // create a scan range from the prior tip to the current tip with `Historic`
-                // priority.
-                if tip_shard_entry.is_none() {
-                    ScanRange::from_parts(min_unscanned..chain_end, ScanPriority::Historic)
-                } else {
-                    // Determine the height to which we expect new blocks retrieved from the
-                    // block source to be stable and not subject to being reorg'ed.
-                    let stable_height = tip_height.saturating_sub(PRUNING_DEPTH);
-
-                    // If the wallet's max scanned height is above the stable height,
-                    // prioritize the range between it and the new tip as `ChainTip`.
-                    if max_scanned > stable_height {
-                        // We are in the steady-state case, where a wallet is close to the
-                        // chain tip and just needs to catch up.
-                        //
-                        // This overlaps the `tip_shard_entry` range and so will be coalesced
-                        // with it.
-                        ScanRange::from_parts(min_unscanned..chain_end, ScanPriority::ChainTip)
-                    } else {
-                        // In this case, the max scanned height is considered stable relative
-                        // to the chain tip. However, it may be stable or unstable relative to
-                        // the prior chain tip, which we could determine by looking up the
-                        // prior chain tip height from the scan queue. For simplicity we merge
-                        // these two cases together, and proceed as though the max scanned
-                        // block is unstable relative to the prior chain tip.
-                        //
-                        // To confirm its stability, prioritize the `VERIFY_LOOKAHEAD` blocks
-                        // above the max scanned height as `Verify`:
-                        //
-                        // - We use `Verify` to ensure that a connectivity check is performed,
-                        //   along with any required rewinds, before any `ChainTip` ranges
-                        //   (from this or any prior `update_chain_tip` call) are scanned.
-                        //
-                        // - We prioritize `VERIFY_LOOKAHEAD` blocks because this is expected
-                        //   to be 12.5 minutes, within which it is reasonable for a user to
-                        //   have potentially received a transaction (if they opened their
-                        //   wallet to provide an address to someone else, or spent their own
-                        //   funds creating a change output), without necessarily having left
-                        //   their wallet open long enough for the transaction to be mined and
-                        //   the corresponding block to be scanned.
-                        //
-                        // - We limit the range to at most the stable region, to prevent any
-                        //   `Verify` ranges from being susceptible to reorgs, and potentially
-                        //   interfering with subsequent `Verify` ranges defined by future
-                        //   calls to `update_chain_tip`. Any gap between `stable_height` and
-                        //   `shard_start_height` will be filled by the scan range merging
-                        //   logic with a `Historic` range.
-                        //
-                        // If `max_scanned == stable_height` then this is a zero-length range.
-                        // In this case, any non-empty `(stable_height+1)..shard_start_height`
-                        // will be marked `Historic`, minimising the prioritised blocks at the
-                        // chain tip and allowing for other ranges (for example, `FoundNote`)
-                        // to take priority.
-                        ScanRange::from_parts(
-                            min_unscanned
-                                ..std::cmp::min(
-                                    stable_height + 1,
-                                    min_unscanned + VERIFY_LOOKAHEAD,
-                                ),
-                            ScanPriority::Verify,
-                        )
-                    }
-                }
-            },
-        );
-        if let Some(entry) = &tip_shard_entry {
-            tracing::debug!("{} will update latest shard", entry);
-        }
-        tracing::debug!("{} will connect prior scanned state to new tip", tip_entry);
-
-        let query_range = match tip_shard_entry.as_ref() {
-            Some(se) => Range {
-                start: std::cmp::min(se.block_range().start, tip_entry.block_range().start),
-                end: std::cmp::max(se.block_range().end, tip_entry.block_range().end),
-            },
-            None => tip_entry.block_range().clone(),
-        };
-
-        self.scan_queue.replace_queue_entries(
-            &query_range,
-            tip_shard_entry.into_iter().chain(Some(tip_entry)),
-            false,
-        )?;
-        Ok(())
-    }
-
-    fn prune_scan_queue_below(
-        &mut self,
-        height: BlockHeight,
-        retain_with_priority: Option<ScanPriority>,
-    ) -> Result<u64, Error> {
-        let is_retained = |priority| {
-            retain_with_priority
-                .is_some_and(|retain| priority <= ScanPriority::Scanned || priority >= retain)
-        };
-        let (existing, untouched): (Vec<_>, Vec<_>) = self
-            .scan_queue
-            .iter()
-            .copied()
-            .partition(|(start, _, _)| *start < height);
-        let fill_from = existing
-            .iter()
-            .find(|(_, _, priority)| is_retained(*priority))
-            .map(|(start, _, _)| *start);
-        let mut ranges: Vec<(BlockHeight, BlockHeight, ScanPriority)> = Vec::new();
-        for &(start, end, priority) in &existing {
-            let replacements = if is_retained(priority) {
-                vec![(start, end, priority)]
-            } else {
-                let mut replacements = Vec::new();
-                if fill_from.is_some_and(|floor| end.min(height) > floor) {
-                    replacements.push((start, end.min(height), ScanPriority::Ignored));
-                }
-                if height < end {
-                    replacements.push((height, end, priority));
-                }
-                replacements
-            };
-            for range in replacements {
-                match ranges.last_mut() {
-                    Some(previous) if previous.1 == range.0 && previous.2 == range.2 => {
-                        previous.1 = range.1;
-                    }
-                    _ => ranges.push(range),
-                }
-            }
-        }
-        let changed = existing
-            .iter()
-            .filter(|entry| !ranges.contains(entry))
-            .count() as u64;
-        ranges.extend(untouched);
-        self.scan_queue.0 = ranges;
-        Ok(changed)
-    }
-
-    fn queue_rescan(&mut self, range: Range<BlockHeight>) -> Result<(), Error> {
-        if !range.is_empty() {
-            self.scan_queue.replace_queue_entries(
-                &range,
-                Some(ScanRange::from_parts(range.clone(), ScanPriority::Historic)).into_iter(),
-                true,
-            )?;
-        }
-        Ok(())
-    }
-
+impl<P: consensus::Parameters> MemoryWalletDb<P> {
     /// Adds a sequence of blocks to the data store.
     ///
     /// Assumes blocks will be here in order.
-    fn put_blocks(
+    fn put_scanned_blocks(
         &mut self,
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<AccountId>>,
@@ -846,6 +559,305 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
 
         Ok(())
     }
+}
+
+impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
+    type UtxoRef = OutPoint;
+
+    fn create_account(
+        &mut self,
+        account_name: &str,
+        seed: &SecretVec<u8>,
+        birthday: &AccountBirthday,
+        key_source: Option<&str>,
+    ) -> Result<(AccountId, UnifiedSpendingKey), Error> {
+        if cfg!(not(test)) {
+            unimplemented!(
+                "Memwallet does not support adding accounts from seed phrases.
+    Instead derive the ufvk in the calling code and import it using `import_account_ufvk`"
+            )
+        } else {
+            let seed_fingerprint =
+                SeedFingerprint::from_seed(seed.expose_secret()).ok_or(Error::InvalidSeedLength)?;
+            let account_index = self
+                .max_zip32_account_index(&seed_fingerprint)?
+                .map(|a| a.next().ok_or(Error::AccountOutOfRange))
+                .transpose()?
+                .unwrap_or(zip32::AccountId::ZERO);
+
+            let usk =
+                UnifiedSpendingKey::from_seed(&self.params, seed.expose_secret(), account_index)?;
+            let ufvk = usk.to_unified_full_viewing_key();
+
+            let (id, _account) = self.add_account(
+                account_name,
+                AccountSource::Derived {
+                    derivation: Zip32Derivation::new(
+                        seed_fingerprint,
+                        account_index,
+                        #[cfg(feature = "zcashd-compat")]
+                        None,
+                    ),
+                    key_source: key_source.map(|s| s.to_string()),
+                },
+                ufvk,
+                birthday.clone(),
+            )?;
+
+            Ok((id, usk))
+        }
+    }
+
+    fn delete_account(&mut self, account: AccountId) -> Result<(), Error> {
+        self.accounts.accounts.remove(&account);
+        todo!("remove all transactions associated with the account")
+    }
+
+    fn set_account_name(&mut self, account: AccountId, name: &str) -> Result<(), Error> {
+        self.accounts
+            .get_mut(account)
+            .ok_or(Error::AccountUnknown(account))?
+            .set_name(name);
+        Ok(())
+    }
+
+    fn get_next_available_address(
+        &mut self,
+        account: AccountId,
+        request: UnifiedAddressRequest,
+    ) -> Result<Option<(UnifiedAddress, DiversifierIndex)>, Error> {
+        tracing::debug!("get_next_available_address");
+        self.accounts
+            .get_mut(account)
+            .map(|account| account.next_available_address(request))
+            .transpose()
+            .map(|a| a.flatten())
+    }
+
+    fn update_chain_tip(&mut self, tip_height: BlockHeight) -> Result<(), Error> {
+        tracing::debug!("update_chain_tip");
+        // If the caller provided a chain tip that is before Sapling activation, do nothing.
+        let sapling_activation = match self.params.activation_height(NetworkUpgrade::Sapling) {
+            Some(h) if h <= tip_height => h,
+            _ => return Ok(()),
+        };
+
+        let max_scanned = self.block_height_extrema().map(|range| *range.end());
+        let wallet_birthday = self.get_wallet_birthday()?;
+
+        // If the chain tip is below the prior max scanned height, then the caller has caught
+        // the chain in the middle of a reorg. Do nothing; the caller will continue using the
+        // old scan ranges and either:
+        // - encounter an error trying to fetch the blocks (and thus trigger the same handling
+        //   logic as if this happened with the old linear scanning code); or
+        // - encounter a discontinuity error in `scan_cached_blocks`, at which point they will
+        //   call `WalletDb::truncate_to_height` as part of their reorg handling which will
+        //   resolve the problem.
+        //
+        // We don't check the shard height, as normal usage would have the caller update the
+        // shard state prior to this call, so it is possible and expected to be in a situation
+        // where we should update the tip-related scan ranges but not the shard-related ones.
+        match max_scanned {
+            Some(h) if tip_height < h => return Ok(()),
+            _ => (),
+        };
+
+        // `ScanRange` uses an exclusive upper bound.
+        let chain_end = tip_height + 1;
+
+        let sapling_shard_tip = self.sapling_tip_shard_end_height();
+        // TODO: Handle orchard case as well. See zcash_client_sqlite scanning.rs update_chain_tip
+        let min_shard_tip = sapling_shard_tip;
+
+        // Create a scanning range for the fragment of the last shard leading up to new tip.
+        // We set a lower bound at the wallet birthday (if known), because account creation
+        // requires specifying a tree frontier that ensures we don't need tree information
+        // prior to the birthday.
+        let tip_shard_entry = min_shard_tip.filter(|h| h < &chain_end).map(|h| {
+            let min_to_scan = wallet_birthday.filter(|b| b > &h).unwrap_or(h);
+            ScanRange::from_parts(min_to_scan..chain_end, ScanPriority::ChainTip)
+        });
+
+        // Create scan ranges to either validate potentially invalid blocks at the wallet's
+        // view of the chain tip, or connect the prior tip to the new tip.
+        let tip_entry = max_scanned.map_or_else(
+            || {
+                // No blocks have been scanned, so we need to anchor the start of the new scan
+                // range to something else.
+                wallet_birthday.map_or_else(
+                    // We don't have a wallet birthday, which means we have no accounts yet.
+                    // We can therefore ignore all blocks up to the chain tip.
+                    || ScanRange::from_parts(sapling_activation..chain_end, ScanPriority::Ignored),
+                    // We have a wallet birthday, so mark all blocks between that and the
+                    // chain tip as `Historic` (performing wallet recovery).
+                    |wallet_birthday| {
+                        ScanRange::from_parts(wallet_birthday..chain_end, ScanPriority::Historic)
+                    },
+                )
+            },
+            |max_scanned| {
+                // The scan range starts at the block after the max scanned height. Since
+                // `scan_cached_blocks` retrieves the metadata for the block being connected to
+                // (if it exists), the connectivity of the scan range to the max scanned block
+                // will always be checked if relevant.
+                let min_unscanned = max_scanned + 1;
+
+                // If we don't have shard metadata, this means we're doing linear scanning, so
+                // create a scan range from the prior tip to the current tip with `Historic`
+                // priority.
+                if tip_shard_entry.is_none() {
+                    ScanRange::from_parts(min_unscanned..chain_end, ScanPriority::Historic)
+                } else {
+                    // Determine the height to which we expect new blocks retrieved from the
+                    // block source to be stable and not subject to being reorg'ed.
+                    let stable_height = tip_height.saturating_sub(PRUNING_DEPTH);
+
+                    // If the wallet's max scanned height is above the stable height,
+                    // prioritize the range between it and the new tip as `ChainTip`.
+                    if max_scanned > stable_height {
+                        // We are in the steady-state case, where a wallet is close to the
+                        // chain tip and just needs to catch up.
+                        //
+                        // This overlaps the `tip_shard_entry` range and so will be coalesced
+                        // with it.
+                        ScanRange::from_parts(min_unscanned..chain_end, ScanPriority::ChainTip)
+                    } else {
+                        // In this case, the max scanned height is considered stable relative
+                        // to the chain tip. However, it may be stable or unstable relative to
+                        // the prior chain tip, which we could determine by looking up the
+                        // prior chain tip height from the scan queue. For simplicity we merge
+                        // these two cases together, and proceed as though the max scanned
+                        // block is unstable relative to the prior chain tip.
+                        //
+                        // To confirm its stability, prioritize the `VERIFY_LOOKAHEAD` blocks
+                        // above the max scanned height as `Verify`:
+                        //
+                        // - We use `Verify` to ensure that a connectivity check is performed,
+                        //   along with any required rewinds, before any `ChainTip` ranges
+                        //   (from this or any prior `update_chain_tip` call) are scanned.
+                        //
+                        // - We prioritize `VERIFY_LOOKAHEAD` blocks because this is expected
+                        //   to be 12.5 minutes, within which it is reasonable for a user to
+                        //   have potentially received a transaction (if they opened their
+                        //   wallet to provide an address to someone else, or spent their own
+                        //   funds creating a change output), without necessarily having left
+                        //   their wallet open long enough for the transaction to be mined and
+                        //   the corresponding block to be scanned.
+                        //
+                        // - We limit the range to at most the stable region, to prevent any
+                        //   `Verify` ranges from being susceptible to reorgs, and potentially
+                        //   interfering with subsequent `Verify` ranges defined by future
+                        //   calls to `update_chain_tip`. Any gap between `stable_height` and
+                        //   `shard_start_height` will be filled by the scan range merging
+                        //   logic with a `Historic` range.
+                        //
+                        // If `max_scanned == stable_height` then this is a zero-length range.
+                        // In this case, any non-empty `(stable_height+1)..shard_start_height`
+                        // will be marked `Historic`, minimising the prioritised blocks at the
+                        // chain tip and allowing for other ranges (for example, `FoundNote`)
+                        // to take priority.
+                        ScanRange::from_parts(
+                            min_unscanned
+                                ..std::cmp::min(
+                                    stable_height + 1,
+                                    min_unscanned + VERIFY_LOOKAHEAD,
+                                ),
+                            ScanPriority::Verify,
+                        )
+                    }
+                }
+            },
+        );
+        if let Some(entry) = &tip_shard_entry {
+            tracing::debug!("{} will update latest shard", entry);
+        }
+        tracing::debug!("{} will connect prior scanned state to new tip", tip_entry);
+
+        let query_range = match tip_shard_entry.as_ref() {
+            Some(se) => Range {
+                start: std::cmp::min(se.block_range().start, tip_entry.block_range().start),
+                end: std::cmp::max(se.block_range().end, tip_entry.block_range().end),
+            },
+            None => tip_entry.block_range().clone(),
+        };
+
+        self.scan_queue.replace_queue_entries(
+            &query_range,
+            tip_shard_entry.into_iter().chain(Some(tip_entry)),
+            false,
+        )?;
+        Ok(())
+    }
+
+    fn prune_scan_queue_below(
+        &mut self,
+        height: BlockHeight,
+        retain_with_priority: Option<ScanPriority>,
+    ) -> Result<u64, Error> {
+        let is_retained = |priority| {
+            retain_with_priority
+                .is_some_and(|retain| priority <= ScanPriority::Scanned || priority >= retain)
+        };
+        let (existing, untouched): (Vec<_>, Vec<_>) = self
+            .scan_queue
+            .iter()
+            .copied()
+            .partition(|(start, _, _)| *start < height);
+        let fill_from = existing
+            .iter()
+            .find(|(_, _, priority)| is_retained(*priority))
+            .map(|(start, _, _)| *start);
+        let mut ranges: Vec<(BlockHeight, BlockHeight, ScanPriority)> = Vec::new();
+        for &(start, end, priority) in &existing {
+            let replacements = if is_retained(priority) {
+                vec![(start, end, priority)]
+            } else {
+                let mut replacements = Vec::new();
+                if fill_from.is_some_and(|floor| end.min(height) > floor) {
+                    replacements.push((start, end.min(height), ScanPriority::Ignored));
+                }
+                if height < end {
+                    replacements.push((height, end, priority));
+                }
+                replacements
+            };
+            for range in replacements {
+                match ranges.last_mut() {
+                    Some(previous) if previous.1 == range.0 && previous.2 == range.2 => {
+                        previous.1 = range.1;
+                    }
+                    _ => ranges.push(range),
+                }
+            }
+        }
+        let changed = existing
+            .iter()
+            .filter(|entry| !ranges.contains(entry))
+            .count() as u64;
+        ranges.extend(untouched);
+        self.scan_queue.0 = ranges;
+        Ok(changed)
+    }
+
+    fn queue_rescan(&mut self, range: Range<BlockHeight>) -> Result<(), Error> {
+        if !range.is_empty() {
+            self.scan_queue.replace_queue_entries(
+                &range,
+                Some(ScanRange::from_parts(range.clone(), ScanPriority::Historic)).into_iter(),
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn put_blocks(
+        &mut self,
+        from_state: &ChainState,
+        blocks: Vec<ScannedBlock<AccountId>>,
+    ) -> Result<(), zcash_client_backend::data_api::PutBlocksError<Error>> {
+        self.put_scanned_blocks(from_state, blocks)
+            .map_err(zcash_client_backend::data_api::PutBlocksError::Wallet)
+    }
 
     /// Adds a transparent UTXO received by the wallet to the data store.
     fn put_received_transparent_utxo(
@@ -1104,7 +1116,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             .tx()
             .transparent_bundle()
             .iter()
-            .flat_map(|b| b.vin.iter())
+            .flat_map(|b| b.vin().iter())
         {
             self.mark_transparent_output_spent(&d_tx.tx().txid(), txin.prevout())?;
         }
@@ -1115,7 +1127,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 .tx()
                 .transparent_bundle()
                 .iter()
-                .flat_map(|b| b.vout.iter())
+                .flat_map(|b| b.vout().iter())
                 .enumerate()
             {
                 if let Some(address) = txout.recipient_address() {
@@ -1686,7 +1698,7 @@ Instead derive the ufvk in the calling code and import it using `import_account_
         use zcash_keys::keys::AddressGenerationError;
         // TODO: We need to implement first_unsafe_index to make sure we dont violate gap invarient
 
-        use transparent::keys::NonHardenedChildIndex;
+        use zcash_keys::keys::transparent::NonHardenedChildIndex;
         let first_unsafe = self.first_unsafe_index(account_id)?;
         if let Some(account) = self.accounts.get_mut(account_id) {
             let first_unreserved = account.first_unreserved_index()?;
@@ -2405,16 +2417,16 @@ mod tests {
             .expect("Sapling activation")
             + 100;
         let internal_ivk = {
-            use ::transparent::keys::IncomingViewingKey as _;
+            use zcash_keys::keys::transparent::IncomingViewingKey as _;
             ufvk.transparent()
                 .expect("the fixture account has a transparent key")
                 .derive_internal_ivk()
                 .expect("internal ivk")
         };
         let internal_address = {
-            use ::transparent::keys::IncomingViewingKey as _;
+            use zcash_keys::keys::transparent::IncomingViewingKey as _;
             internal_ivk
-                .derive_address(::transparent::keys::NonHardenedChildIndex::from_index(0).unwrap())
+                .derive_address(zcash_keys::keys::transparent::NonHardenedChildIndex::from_index(0).unwrap())
                 .expect("internal address")
         };
         let tx = TransactionData::from_parts(

@@ -11,7 +11,7 @@ use std::{
 
 use ::transparent::bundle::OutPoint;
 #[cfg(feature = "transparent-inputs")]
-use ::transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 use incrementalmerkletree::{Address, Level, Marking, Position, Retention};
 use scanning::ScanQueue;
 use shardtree::{
@@ -544,7 +544,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             self.transparent_received_outputs.detect_spending_accounts(
                 tx.transparent_bundle()
                     .iter()
-                    .flat_map(|bundle| bundle.vin.iter().map(|txin| txin.prevout())),
+                    .flat_map(|bundle| bundle.vin().iter().map(|txin| txin.prevout())),
             )?,
         );
 
@@ -1108,6 +1108,63 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         Ok(None)
     }
 
+    /// Returns a recent Ironwood anchor for an output-only transaction.
+    #[cfg(feature = "orchard")]
+    pub fn ironwood_output_anchor(&self, tip: BlockHeight) -> Result<Option<[u8; 32]>, Error> {
+        let Some(scanned) = self.block_max_scanned()? else {
+            return Ok(None);
+        };
+        let height = scanned.block_height();
+        if height > tip {
+            return Ok(None);
+        }
+        Ok(self.ironwood_tree.root_at_checkpoint_id(&height)?.map(|root| root.to_bytes()))
+    }
+
+    /// Returns the public Bonsai receivers provisioned for this account.
+    pub fn bonsai_receivers(&self, account: AccountId) -> Result<&BTreeMap<u32, String>, Error> {
+        Ok(&self.accounts.get(account).ok_or(Error::AccountUnknown(account))?.bonsai_receivers)
+    }
+
+    /// Stores public Bonsai receivers without changing an already-issued index.
+    pub fn put_bonsai_receivers(&mut self, account: AccountId, receivers: BTreeMap<u32, String>) -> Result<(), Error> {
+        let account = self.accounts.get_mut(account).ok_or(Error::AccountUnknown(account))?;
+        if receivers.iter().any(|(index, address)| account.bonsai_receivers.get(index).is_some_and(|stored| stored != address)) {
+            return Err(Error::CorruptedData("Bonsai receiver changed for an issued key index".into()));
+        }
+        account.bonsai_receivers.extend(receivers);
+        Ok(())
+    }
+
+    /// Checks the persisted transaction table before reusing a Bonsai input.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn ensure_pq_inputs_available(
+        &self,
+        inputs: &std::collections::HashSet<OutPoint>,
+        target: BlockHeight,
+    ) -> Result<(), Error> {
+        use zcash_primitives::transaction::{Transaction, TxVersion};
+        use zcash_protocol::consensus::BranchId;
+
+        for entry in self.tx_table.values().filter(|entry| entry.created_locally()) {
+            if entry.mined_height().is_none() && entry.expiry_height().is_some_and(|expiry| expiry < target) {
+                continue;
+            }
+            let Some(raw) = entry.raw() else { continue };
+            // Only v7 transactions can spend these inputs.
+            if TxVersion::read(raw).map_err(Error::Io)? != TxVersion::V7 {
+                continue;
+            }
+            let tx = Transaction::read(raw, BranchId::Nu8).map_err(Error::Io)?;
+            if tx.transparent_bundle().is_some_and(|bundle| {
+                bundle.pq_inputs().iter().any(|input| inputs.contains(input.prevout()))
+            }) {
+                return Err(Error::Other("Bonsai input is already spent by a wallet transaction".into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Get the unscanned ranges from the scan queue and their corresponding tree indices.
     /// This can be used to determine if a note is in an unscanned range and therefore not spendable
     pub(crate) fn unscanned_ranges(
@@ -1599,7 +1656,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
 
         if known_output {
             self.output_locks.remove(&OutputRef::new(
-                *outpoint.txid(),
+                TxId::from_bytes(*outpoint.hash()),
                 zcash_protocol::PoolType::Transparent,
                 outpoint.n(),
             ));
@@ -2061,7 +2118,7 @@ mod tests {
                 funding_txid,
                 account_id,
                 address,
-                ::transparent::keys::TransparentKeyScope::EXTERNAL,
+                zcash_keys::keys::transparent::TransparentKeyScope::EXTERNAL,
                 txout,
                 BlockHeight::from(999_999),
             ),

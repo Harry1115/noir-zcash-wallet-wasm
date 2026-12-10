@@ -221,6 +221,29 @@ export interface TransferEstimate {
 }
 "#;
 
+#[cfg(feature = "bonsai-testnet")]
+#[wasm_bindgen(typescript_custom_section)]
+const BONSAI_TYPES: &str = r#"
+export interface BonsaiUtxo {
+    txid: string;
+    outputIndex: number;
+    valueZats: string;
+    minedHeight: number;
+}
+
+export interface BonsaiDiscoveredReceiver {
+    index: number;
+    address: string;
+    utxos: BonsaiUtxo[];
+}
+
+export interface BonsaiDiscovery {
+    receivers: BonsaiDiscoveredReceiver[];
+    nextReceiverIndex: number | undefined;
+    height: number;
+}
+"#;
+
 #[wasm_bindgen]
 #[derive(Clone)]
 pub struct WebWallet {
@@ -232,6 +255,105 @@ pub struct WebWallet {
 }
 
 impl WebWallet {
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_testnet_client(&self) -> Result<(CompactTxStreamerClient<Client>, u32), Error> {
+        Ok((self.inner.client.clone(), self.inner.bonsai_testnet_height().await?))
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_account_seed(&self, account_id: u32, phrase: &str, passphrase: &str) -> Result<(secrecy::SecretVec<u8>, zip32::AccountId), Error> {
+        use secrecy::ExposeSecret;
+        use zcash_client_backend::data_api::Account;
+
+        let seed = crate::bindgen::bonsai::mnemonic_seed(phrase, passphrase)?;
+        let db = self.inner.db.read().await;
+        let account = db.get_account(account_id.into())?.ok_or(Error::AccountNotFound(account_id))?;
+        let derivation = account
+            .source()
+            .key_derivation()
+            .ok_or_else(|| Error::Generic("Bonsai requires a software spending account".into()))?;
+        let hd_index = derivation.account_index();
+        let key = zcash_keys::keys::UnifiedSpendingKey::from_seed(&self.inner.network, seed.expose_secret(), hd_index)?;
+        let ufvk = key.to_unified_full_viewing_key().encode(&self.inner.network);
+        if account.ufvk().is_none_or(|stored_key| stored_key.encode(&self.inner.network) != ufvk) {
+            return Err(Error::Generic("Seed does not match the wallet account".into()));
+        }
+        Ok((seed, hd_index))
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_fetch_utxos(
+        &self,
+        client: &mut CompactTxStreamerClient<Client>,
+        receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
+        height: u32,
+    ) -> Result<Vec<crate::bindgen::bonsai::read_utxos::BonsaiUtxo>, Error> {
+        use crate::bindgen::bonsai::read_utxos;
+        use zcash_client_backend::proto::service::GetAddressUtxosArg;
+
+        let response = tokio_with_wasm::alias::time::timeout(
+            self.inner.chain_data_timeout(),
+            client.get_address_utxos(GetAddressUtxosArg {
+                addresses: vec![receiver.address.clone()],
+                start_height: 0,
+                max_entries: 0,
+            }),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("Bonsai UTXO request timed out"))??;
+        read_utxos::validate_replies(receiver, height, response.into_inner().address_utxos)
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_received_before(
+        &self,
+        client: &mut CompactTxStreamerClient<Client>,
+        receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
+        start: u32,
+        end: u32,
+    ) -> Result<bool, Error> {
+        use crate::bindgen::bonsai::read_utxos;
+        use zcash_client_backend::proto::service::{BlockId, BlockRange, TransparentAddressBlockFilter};
+        use zcash_primitives::transaction::Transaction;
+
+        if start > end {
+            return Ok(false);
+        }
+        let block = |height: u32| BlockId {
+            height: height.into(),
+            hash: vec![],
+        };
+        let request = TransparentAddressBlockFilter {
+            address: receiver.address.clone(),
+            range: Some(BlockRange {
+                start: Some(block(start)),
+                end: Some(block(end)),
+                pool_types: vec![],
+            }),
+        };
+        let response = tokio_with_wasm::alias::time::timeout(self.inner.chain_data_timeout(), async {
+            let mut stream = client.get_taddress_transactions(request).await?.into_inner();
+            while let Some(raw) = stream.message().await? {
+                if !(u64::from(start)..=u64::from(end)).contains(&raw.height) {
+                    return Err(tonic::Status::data_loss("Bonsai transaction outside its requested range"));
+                }
+                // Only V7 transactions can contain Bonsai receivers.
+                let mut bytes = raw.data.as_slice();
+                let tx = Transaction::read_and_validate_v7(&mut bytes).map_err(|_| tonic::Status::data_loss("Invalid Bonsai history transaction"))?;
+                if !bytes.is_empty() {
+                    return Err(tonic::Status::data_loss("Trailing bytes in Bonsai history transaction"));
+                }
+                if read_utxos::received_payment(&tx, receiver) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("Bonsai history request timed out"))??;
+        Ok(response)
+    }
+
     #[cfg(target_arch = "wasm32")]
     async fn has_applied_sync_journal(&self, entry: &[u8]) -> Result<bool, Error> {
         use zcash_protocol::consensus::BlockHeight;
@@ -547,7 +669,7 @@ impl WebWallet {
     ///
     /// * `txid` - The transaction id in canonical (byte-reversed) hexadecimal.
     pub async fn enhance_transaction(&self, txid: String) -> Result<(), Error> {
-        let txid = TxId::from_hex(&txid).ok_or_else(|| Error::InvalidTransactionId(txid.clone()))?;
+        let txid = TxId::from_hex(&txid).map_err(|_| Error::InvalidTransactionId(txid.clone()))?;
         self.inner.enhance_transaction(txid).await
     }
 
@@ -966,6 +1088,205 @@ impl WebWallet {
                 }
             }
         }
+    }
+
+    /// Derive a Bonsai receiver for a software account on an activated NU8 test network.
+    #[cfg(feature = "bonsai-testnet")]
+    pub async fn bonsai_receive_address(&self, account_id: u32, phrase: &str, passphrase: &str, receiver_index: u32) -> Result<String, Error> {
+        use crate::bindgen::bonsai;
+
+        let (_, height) = self.bonsai_testnet_client().await?;
+        let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
+        bonsai::receive_address(&seed, hd_index, receiver_index, height)
+    }
+
+    /// Read confirmed Bonsai UTXOs for the supplied receiver from the configured test network.
+    #[cfg(feature = "bonsai-testnet")]
+    #[wasm_bindgen(unchecked_return_type = "BonsaiUtxo[]")]
+    pub async fn bonsai_get_utxos(&self, address: &str) -> Result<JsValue, Error> {
+        use crate::bindgen::bonsai::read_utxos;
+
+        let receiver = read_utxos::parse_receiver(address)?;
+        let (mut client, height) = self.bonsai_testnet_client().await?;
+        let utxos = self.bonsai_fetch_utxos(&mut client, &receiver, height).await?;
+        Ok(serde_wasm_bindgen::to_value(&utxos)?)
+    }
+
+    /// Recover the ZIP 333 receiver sequence, including indices whose payments were fully spent.
+    /// Each call queries the configured indexer and returns at most `limit` receivers.
+    #[cfg(feature = "bonsai-testnet")]
+    #[wasm_bindgen(unchecked_return_type = "BonsaiDiscovery")]
+    pub async fn bonsai_discover_account(&self, account_id: u32, phrase: &str, passphrase: &str, start_index: u32, limit: u32) -> Result<JsValue, Error> {
+        use crate::bindgen::bonsai::{self, read_utxos};
+        use std::collections::BTreeMap;
+        use zcash_client_backend::proto::service::BlockId;
+
+        if !(1..=16).contains(&limit) {
+            return Err(Error::Generic("Bonsai discovery limit must be between 1 and 16".into()));
+        }
+        let (mut client, height) = self.bonsai_testnet_client().await?;
+        let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
+        let account = AccountId::from(account_id);
+        let (birthday, stored) = {
+            let db = self.inner.db.read().await;
+            (u32::from(db.get_account_birthday(account)?), db.bonsai_receivers(account)?.clone())
+        };
+        if start_index > 0 && !stored.contains_key(&(start_index - 1)) {
+            return Err(Error::Generic("Resume Bonsai discovery from a previously checked receiver".into()));
+        }
+        let fetch_block = |mut client: CompactTxStreamerClient<Client>| async move {
+            let block = tokio_with_wasm::alias::time::timeout(
+                self.inner.chain_data_timeout(),
+                client.get_block(BlockId {
+                    height: height.into(),
+                    hash: vec![],
+                }),
+            )
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("Bonsai chain checkpoint request timed out"))??
+            .into_inner();
+            if block.height != u64::from(height) || block.hash.len() != 32 {
+                return Err(Error::Generic("Invalid Bonsai chain checkpoint".into()));
+            }
+            Ok(block.hash)
+        };
+        let checkpoint = fetch_block(client.clone()).await?;
+        let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
+        let settled_height = (height + 1).saturating_sub(min_confirmations);
+        let mut provisioned = BTreeMap::new();
+        let mut receivers = Vec::new();
+        let mut next_receiver_index = None;
+        for index in start_index..start_index.saturating_add(limit) {
+            let address = match stored.get(&index) {
+                Some(address) => address.clone(),
+                None => bonsai::receive_address(&seed, hd_index, index, height)?,
+            };
+            let receiver = read_utxos::parse_receiver(&address)?;
+            let utxos = self.bonsai_fetch_utxos(&mut client, &receiver, height).await?;
+            let was_paid = utxos.iter().any(|coin| coin.mined_height <= settled_height)
+                || self.bonsai_received_before(&mut client, &receiver, birthday, settled_height).await?;
+            provisioned.insert(index, address.clone());
+            receivers.push(read_utxos::DiscoveredReceiver { index, address, utxos });
+            next_receiver_index = was_paid.then(|| index + 1);
+            if !was_paid {
+                break;
+            }
+        }
+        if fetch_block(client).await? != checkpoint {
+            return Err(tonic::Status::aborted("Bonsai chain changed during account discovery").into());
+        }
+        self.inner.db.write().await.put_bonsai_receivers(account, provisioned)?;
+        Ok(serde_wasm_bindgen::to_value(&read_utxos::Discovery {
+            receivers,
+            next_receiver_index,
+            height,
+        })?)
+    }
+
+    /// Spend the confirmed funds of one Bonsai receiver to an activated testnet address.
+    #[cfg(feature = "bonsai-testnet")]
+    #[wasm_bindgen(unchecked_return_type = "TransferResult")]
+    pub async fn bonsai_send_all(&self, account_id: u32, phrase: &str, passphrase: &str, receiver_index: u32, recipient: &str) -> Result<JsValue, Error> {
+        self.bonsai_transfer(account_id, phrase, passphrase, receiver_index, recipient, None).await
+    }
+
+    /// Pay from one Bonsai receiver, returning change to that receiver.
+    /// An omitted amount spends its full confirmed balance after fees.
+    #[cfg(feature = "bonsai-testnet")]
+    #[wasm_bindgen(unchecked_return_type = "TransferResult")]
+    pub async fn bonsai_transfer(
+        &self,
+        account_id: u32,
+        phrase: &str,
+        passphrase: &str,
+        receiver_index: u32,
+        recipient: &str,
+        value_zats: Option<u64>,
+    ) -> Result<JsValue, Error> {
+        use crate::bindgen::bonsai::{self, read_utxos, spend};
+        use zcash_client_backend::{
+            data_api::{SentTransaction, SentTransactionOutput},
+            proto::service::TxFilter,
+            wallet::Recipient,
+        };
+        use zcash_primitives::transaction::Transaction;
+        use zcash_protocol::{
+            consensus::{BlockHeight, BranchId},
+            value::Zatoshis,
+        };
+
+        let amount = value_zats.map(Zatoshis::from_u64).transpose()?;
+        let destination = spend::Destination::parse(recipient)?;
+        let recipient_address = ZcashAddress::try_from_encoded(recipient)?;
+        let (mut client, height) = self.bonsai_testnet_client().await?;
+        let target = height + 1;
+        let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
+        let address = bonsai::receive_address(&seed, hd_index, receiver_index, height)?;
+        let receiver = read_utxos::parse_receiver(&address)?;
+        let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
+        let coins: Vec<_> = self
+            .bonsai_fetch_utxos(&mut client, &receiver, height)
+            .await?
+            .into_iter()
+            .filter(|coin| target - coin.mined_height >= min_confirmations)
+            .collect();
+        let inputs = coins.iter().map(|coin| coin.outpoint.clone()).collect();
+        let anchor = {
+            let db = self.inner.db.read().await;
+            db.ensure_pq_inputs_available(&inputs, target.into())?;
+            if matches!(destination, spend::Destination::Ironwood(_)) {
+                let anchor = db
+                    .ironwood_output_anchor(BlockHeight::from_u32(height))?
+                    .and_then(|bytes| zakura_bonsai_orchard::Anchor::from_bytes(bytes).into())
+                    .ok_or_else(|| Error::Generic("Sync the Ironwood commitment tree before sending".into()))?;
+                Some(anchor)
+            } else {
+                None
+            }
+        };
+        for coin in &coins {
+            let raw = tokio_with_wasm::alias::time::timeout(
+                self.inner.chain_data_timeout(),
+                client.get_transaction(TxFilter {
+                    hash: coin.outpoint.hash().to_vec(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("Bonsai funding transaction request timed out"))??
+            .into_inner();
+            let mut bytes = raw.data.as_slice();
+            let tx = Transaction::read(&mut bytes, BranchId::Nu8)?;
+            if !bytes.is_empty() {
+                return Err(Error::FailedToCreateTransaction);
+            }
+            read_utxos::verify_prevout(coin, &receiver, &tx, raw.height, target)?;
+        }
+        let payment = spend::build_payment(&seed, hd_index, receiver_index, &receiver, &coins, height, destination, anchor, amount)?;
+        let outputs = [SentTransactionOutput::from_parts(
+            payment.output_index,
+            Recipient::External {
+                recipient_address,
+                output_pool: payment.output_pool,
+            },
+            payment.value,
+            None,
+        )];
+        {
+            let mut db = self.inner.db.write().await;
+            db.ensure_pq_inputs_available(&inputs, target.into())?;
+            db.store_transactions_to_be_sent(&[SentTransaction::new(
+                &payment.tx,
+                time::OffsetDateTime::now_utc(),
+                target.into(),
+                account_id.into(),
+                &outputs,
+                payment.fee,
+                &[],
+            )])?;
+        }
+        let result = self.inner.send_authorized_transactions(&NonEmpty::new(payment.tx.txid())).await?;
+        Ok(serde_wasm_bindgen::to_value(&result)?)
     }
 
     /// List the user-facing shielded receiving addresses generated for an account.

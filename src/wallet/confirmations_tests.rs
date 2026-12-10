@@ -1,6 +1,6 @@
 use super::*;
 use transparent::bundle::{OutPoint, TxOut};
-use transparent::keys::TransparentKeyScope;
+use zcash_keys::keys::transparent::TransparentKeyScope;
 use zcash_client_backend::data_api::chain::ChainState;
 use zcash_client_backend::wallet::WalletTransparentOutput;
 use zcash_keys::keys::UnifiedAddressRequest;
@@ -53,6 +53,8 @@ pub(super) fn funded_db_at_confirmations(confirmations: u32) -> (MemoryWalletDb<
         .unwrap()
         .unwrap()
         .transparent()
+        .unwrap()
+        .legacy()
         .unwrap();
     let mined = height + 100;
     db.update_chain_tip(mined + confirmations - 1).unwrap();

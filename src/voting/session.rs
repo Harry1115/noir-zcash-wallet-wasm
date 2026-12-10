@@ -344,7 +344,7 @@ impl VotingSessionInner {
             return Err(conflict(()));
         }
         let alpha = Option::<pallas::Scalar>::from(pallas::Scalar::from_repr(request.alpha)).ok_or_else(|| conflict(()))?;
-        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+        let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard().ok_or_else(|| conflict(()))?);
         let signing_key = ask.randomize(&alpha);
         let expected: [u8; 32] = (&orchard::primitives::redpallas::VerificationKey::from(&signing_key)).into();
         if expected != rk {
@@ -1728,7 +1728,7 @@ mod tests {
                             (account.orchard_fvk_bytes.to_vec(), 1, account.seed_fingerprint),
                             (account.orchard_fvk_bytes.to_vec(), 0, wrong_fingerprint.to_bytes()),
                             (
-                                orchard::keys::FullViewingKey::from(other.orchard()).to_bytes().to_vec(),
+                                orchard::keys::FullViewingKey::from(other.orchard().unwrap()).to_bytes().to_vec(),
                                 0,
                                 account.seed_fingerprint,
                             ),

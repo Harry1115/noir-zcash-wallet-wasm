@@ -16,6 +16,10 @@ multicore = ["zcash_proofs/multicore", "zcash_primitives/multicore", "zcash_clie
 wasm-parallel = ["wasm-bindgen-rayon", "multicore"]
 voting = ["dep:zcash_voting", "dep:futures-channel", "dep:base64", "dep:rand_core"]
 voting-test-fixtures = ["voting", "zcash_voting/test-fixtures"]
+bonsai-testnet = [
+    "dep:zakura-pq-keys", "dep:zakura-bonsai-protocol", "dep:zakura-bonsai-transparent",
+    "dep:zakura-bonsai-primitives", "dep:zakura-bonsai-proofs", "dep:zakura-bonsai-orchard",
+]
 
 [dependencies.zcash_voting]
 path = "./zcash_voting/zcash_voting"
@@ -57,8 +61,8 @@ zip321 = { path = "./librustzcash/components/zip321" }
 
 zip32 = { version = "0.3" }
 
-sapling = { package = "sapling-crypto", version = "0.9", default-features = false }
-orchard = { version = "0.16", default-features = false, features = ["circuit"] }
+sapling = { package = "sapling-crypto", version = "=0.10.0-pre.0", default-features = false }
+orchard = { version = "=0.17.0-pre.0", default-features = false, features = ["circuit"] }
 incrementalmerkletree = { version = "0.9", default-features = false, features = ["legacy-api"] }
 
 getrandom = { version = "0.2", features = ["js"] }
@@ -75,7 +79,7 @@ hex = "0.4"
 bs58 = "0.5"
 sha2 = "0.10"
 ff = "0.14"
-zcash_script = { version = "0.6", default-features = false }
+zcash_script = { version = "=0.7.0-pre.0", default-features = false }
 
 tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 tracing = "0.1.40"
@@ -93,6 +97,12 @@ tonic = { version = "0.14", default-features = false, features = [
 prost = "0.14"
 futures-util = "0.3"
 async-trait = "0.1"
+zakura-pq-keys = { git = "https://github.com/zakura-core/wallet-libraries.git", rev = "fcfa779fc76788932586cfc5e6d4b44ba12c0760", optional = true }
+zakura-bonsai-protocol = { package = "zakura-protocol", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2", default-features = false, optional = true }
+zakura-bonsai-transparent = { package = "zakura-transparent", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2", default-features = false, optional = true }
+zakura-bonsai-primitives = { package = "zakura-primitives", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2", default-features = false, features = ["std", "circuits", "wallet", "transparent-inputs", "multicore", "non-standard-fees"], optional = true }
+zakura-bonsai-proofs = { package = "zakura-proofs", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2", default-features = false, features = ["backend-halo2", "bundled-prover"], optional = true }
+zakura-bonsai-orchard = { package = "zakura-orchard", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2", default-features = false, features = ["backend-halo2", "circuit"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
@@ -117,6 +127,7 @@ panic = 'abort'
 strip = true
 
 [patch.crates-io]
+zcash_address = { path = "./librustzcash/components/zcash_address" }
 shardtree = { path = "./crates/shardtree" }
 voting-crypto-deps = { path = "./zcash_voting/browser-deps/voting-crypto-deps" }
 pczt = { path = "./librustzcash/pczt" }

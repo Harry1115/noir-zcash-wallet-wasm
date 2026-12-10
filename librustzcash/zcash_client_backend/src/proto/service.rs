@@ -89,7 +89,7 @@ pub struct SendResponse {
 /// Chainspec is a placeholder to allow specification of a particular chain fork.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ChainSpec {}
-/// Empty is for gRPCs that take no arguments, currently only GetLightdInfo.
+/// Empty is for gRPCs that take no arguments, such as GetLightdInfo and GetStandardFee.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Empty {}
 /// LightdInfo returns various information about this lightwalletd instance
@@ -144,6 +144,9 @@ pub struct LightdInfo {
     /// version of <https://github.com/zcash/lightwallet-protocol> served by this server
     #[prost(string, tag = "18")]
     pub lightwallet_protocol_version: ::prost::alloc::string::String,
+    /// whether transparent address RPCs support PQ receivers
+    #[prost(bool, tag = "19")]
+    pub pq_transparent_support: bool,
 }
 /// TransparentAddressBlockFilter restricts the results of the GRPC methods that
 /// use it to the transactions that involve the given address and were mined in
@@ -284,6 +287,15 @@ pub struct GetAddressUtxosArg {
     pub max_entries: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PqOutputData {
+    #[prost(uint32, tag = "1")]
+    pub format: u32,
+    #[prost(uint32, tag = "2")]
+    pub scheme: u32,
+    #[prost(bytes = "vec", tag = "3")]
+    pub commitment: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetAddressUtxosReply {
     #[prost(string, tag = "6")]
     pub address: ::prost::alloc::string::String,
@@ -297,6 +309,8 @@ pub struct GetAddressUtxosReply {
     pub value_zat: i64,
     #[prost(uint64, tag = "5")]
     pub height: u64,
+    #[prost(message, optional, tag = "7")]
+    pub pq: ::core::option::Option<PqOutputData>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetAddressUtxosReplyList {

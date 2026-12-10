@@ -65,11 +65,10 @@ impl<I> SingleOutputChangeStrategy<I> {
     }
 
     /// Sets the [`TransparentChangePolicy`] to be used by this change strategy, determining
-    /// whether change may be returned to the transparent pool when the flows of the transaction
-    /// under construction are fully transparent.
+    /// whether change may be returned to the transparent pool. Each variant of
+    /// [`TransparentChangePolicy`] states the transactions to which it applies.
     ///
-    /// The default is [`TransparentChangePolicy::ShieldChange`]. This policy has no effect on
-    /// transactions that involve any shielded flows.
+    /// The default is [`TransparentChangePolicy::ShieldChange`].
     #[cfg(feature = "transparent-inputs")]
     pub fn with_transparent_change_policy(
         mut self,
@@ -90,8 +89,9 @@ impl<I: InputSource> ChangeStrategy for SingleOutputChangeStrategy<I> {
         &self.fee_rule
     }
 
-    fn fetch_wallet_meta(
+    fn fetch_wallet_meta<P: consensus::Parameters>(
         &self,
+        _params: &P,
         meta_source: &Self::MetaSource,
         account: <Self::MetaSource as InputSource>::AccountId,
         _target_height: TargetHeight,
@@ -153,6 +153,9 @@ impl<I: InputSource> ChangeStrategy for SingleOutputChangeStrategy<I> {
 
 #[cfg(test)]
 mod tests {
+    // Fixtures are pre-Revision-2 (no NU7 activation), where the fee is the 5000-zatoshi constant.
+    #![allow(deprecated)]
+
     use crate::data_api::anchor_retention::{AnchorRetentionInterval, PoolMigrationParams};
     use crate::fees::tests::all_change_receivers;
     use ::transparent::bundle::TxOut;
@@ -201,7 +204,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[TestSaplingInput {
@@ -249,7 +252,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[

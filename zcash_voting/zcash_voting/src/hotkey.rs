@@ -88,6 +88,11 @@ pub(crate) fn spending_key_from_hotkey_seed(
         }
     })?;
 
+    #[cfg(feature = "lrz")]
+    return usk.orchard().cloned().ok_or_else(|| VotingError::Internal {
+        message: "Seed derivation did not produce an Orchard key".into(),
+    });
+    #[cfg(not(feature = "lrz"))]
     Ok(usk.orchard().to_owned())
 }
 

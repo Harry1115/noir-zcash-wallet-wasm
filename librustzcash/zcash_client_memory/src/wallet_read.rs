@@ -28,7 +28,7 @@ use zcash_client_backend::{
 use zcash_keys::{address::UnifiedAddress, keys::UnifiedIncomingViewingKey};
 use zcash_primitives::{
     block::BlockHash,
-    transaction::{Transaction, TransactionData, TxId, fees::zip317},
+    transaction::{Transaction, TxVersion, TxId, fees::zip317},
 };
 use zcash_protocol::{
     PoolType,
@@ -44,9 +44,9 @@ use {
     transparent::{
         address::TransparentAddress,
         bundle::OutPoint,
-        keys::{NonHardenedChildIndex, TransparentKeyScope},
     },
     zcash_client_backend::wallet::{Exposure, TransparentAddressMetadata},
+    zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope},
     zip32::Scope,
 };
 
@@ -170,7 +170,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 };
                 // Ephemeral recovery waits for the originating transaction to expire.
                 // Ordinary mined outputs can already have been spent before that point.
-                if output.key_scope == transparent::keys::TransparentKeyScope::EPHEMERAL
+                if output.key_scope == zcash_keys::keys::transparent::TransparentKeyScope::EPHEMERAL
                     && tx_entry
                         .expiry_height()
                         .is_some_and(|expiry_height| expiry_height > chain_tip_height)
@@ -766,37 +766,13 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                     )?);
                 }
 
-                let tx_data = Transaction::read(raw, BranchId::Sprout)
-                    .map_err(Self::Error::from)?
-                    .into_data();
-
-                let expiry_height = tx_data.expiry_height();
-                if expiry_height > BlockHeight::from(0) {
-                    let branch_id = BranchId::for_height(&self.params, expiry_height);
-                    if tx_data.version() == zcash_primitives::transaction::TxVersion::V6 {
-                        Ok(TransactionData::from_parts_v6(
-                            branch_id,
-                            tx_data.lock_time(),
-                            expiry_height,
-                            tx_data.transparent_bundle().cloned(),
-                            tx_data.sapling_bundle().cloned(),
-                            tx_data.orchard_bundle().cloned(),
-                            tx_data.ironwood_bundle().cloned(),
-                        )
-                        .freeze()?)
-                    } else {
-                        Ok(TransactionData::from_parts(
-                            tx_data.version(),
-                            branch_id,
-                            tx_data.lock_time(),
-                            expiry_height,
-                            tx_data.transparent_bundle().cloned(),
-                            tx_data.sprout_bundle().cloned(),
-                            tx_data.sapling_bundle().cloned(),
-                            tx_data.orchard_bundle().cloned(),
-                        )
-                        .freeze()?)
-                    }
+                let tx = Transaction::read(raw, BranchId::Sprout)?;
+                if matches!(tx.version(), TxVersion::V5 | TxVersion::V6 | TxVersion::V7) {
+                    return Ok(tx);
+                }
+                let height = tx.expiry_height();
+                if height > zcash_protocol::consensus::H0 {
+                    Ok(Transaction::read(raw, BranchId::for_height(&self.params, height))?)
                 } else {
                     Err(Self::Error::CorruptedData(
                         "Consensus branch ID not known, cannot parse this transaction until it is mined"
@@ -939,7 +915,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             for address in account
                 .addresses()
                 .values()
-                .filter_map(|ua| ua.transparent())
+                .filter_map(|ua| ua.transparent().and_then(|receiver| receiver.legacy()))
             {
                 receivers
                     .entry(*address)
@@ -1004,7 +980,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             .addresses()
             .iter()
             .filter_map(|(diversifier_index, ua)| {
-                ua.transparent().map(|ta| {
+                ua.transparent().and_then(|receiver| receiver.legacy()).map(|ta| {
                     let metadata = TransparentAddressMetadata::derived(
                         Scope::External.into(),
                         NonHardenedChildIndex::from_index((*diversifier_index).try_into().unwrap())
@@ -1042,7 +1018,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
         if let Some((diversifier_index, _)) = account
             .addresses()
             .iter()
-            .find(|(_, ua)| ua.transparent() == Some(address))
+            .find(|(_, ua)| ua.transparent().and_then(|receiver| receiver.legacy()) == Some(address))
         {
             return Ok(Some(TransparentAddressMetadata::derived(
                 Scope::External.into(),
@@ -1120,7 +1096,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 if self
                     .active_output_lock(
                         &zcash_client_backend::wallet::OutputRef::new(
-                            *outpoint.txid(),
+                            TxId::from_bytes(*outpoint.hash()),
                             PoolType::Transparent,
                             outpoint.n(),
                         ),
@@ -1214,10 +1190,10 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             };
             let matches_p2pkh = match requirements.p2pkh() {
                 ReceiverRequirement::Require => {
-                    matches!(ua.transparent(), Some(TransparentAddress::PublicKeyHash(_)))
+                    matches!(ua.transparent().and_then(|receiver| receiver.legacy()), Some(TransparentAddress::PublicKeyHash(_)))
                 }
                 ReceiverRequirement::Allow => true,
-                ReceiverRequirement::Omit => ua.transparent().is_none(),
+                ReceiverRequirement::Omit => ua.transparent().and_then(|receiver| receiver.legacy()).is_none(),
             };
 
             (matches_orchard && matches_sapling && matches_p2pkh).then_some(ua.clone())

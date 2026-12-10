@@ -7,7 +7,8 @@ use {
         proposal::{Step, StepOutput, StepOutputIndex},
     },
     std::convert::Infallible,
-    transparent::{address::TransparentAddress, bundle::OutPoint, keys::TransparentKeyScope},
+    transparent::{address::TransparentAddress, bundle::OutPoint},
+    zcash_keys::keys::transparent::TransparentKeyScope,
     zcash_primitives::transaction::fees::{
         transparent as transparent_fees, transparent::InputSize, zip317::P2PKH_STANDARD_INPUT_SIZE,
     },
@@ -23,12 +24,12 @@ use std::{
     fmt::{self, Debug, Display},
 };
 
-use transparent::bundle::TxOut;
+use transparent::{address::Script, bundle::{TxOut, pq}};
 use zcash_address::{ConversionError, ZcashAddress};
-use zcash_keys::address::{Address, UnifiedAddress};
+use zcash_keys::address::{Address, TransparentReceiver, UnifiedAddress};
 use zcash_primitives::transaction::{
     TxVersion,
-    fees::{FeeRule, zip317::P2PKH_STANDARD_OUTPUT_SIZE},
+    fees::{FeeRule, transparent::OutputView, zip317::P2PKH_STANDARD_OUTPUT_SIZE},
 };
 use zcash_protocol::{
     PoolType, ShieldedPool,
@@ -51,6 +52,35 @@ use crate::{
 pub use crate::data_api::locking::{LockFilter, LockedInputPolicy};
 
 use super::ConfirmationsPolicy;
+
+#[derive(Debug)]
+enum TransparentPayment {
+    Legacy(TxOut<Zatoshis>),
+    Pq { value: Zatoshis, script: Script },
+}
+
+impl OutputView for TransparentPayment {
+    fn value(&self) -> Zatoshis {
+        match self {
+            Self::Legacy(output) => output.value(),
+            Self::Pq { value, .. } => *value,
+        }
+    }
+
+    fn script_pubkey(&self) -> &Script {
+        match self {
+            Self::Legacy(output) => output.script_pubkey(),
+            Self::Pq { script, .. } => script,
+        }
+    }
+
+    fn serialized_size(&self) -> usize {
+        match self {
+            Self::Legacy(output) => output.serialized_size(),
+            Self::Pq { .. } => pq::OUTPUT_BYTES,
+        }
+    }
+}
 
 #[cfg(feature = "orchard")]
 use crate::{data_api::wallet::ironwood_active_at, fees::orchard as orchard_fees};
@@ -75,8 +105,10 @@ pub enum InputSelectorError<DbErrT, SelectorErrT, ChangeErrT, N> {
         available: Zatoshis,
         required: Zatoshis,
     },
-    /// The data source does not have enough information to choose an expiry height
-    /// for the transaction.
+    /// The data source has no target height or no anchor height for the transaction:
+    /// [`WalletRead::get_target_and_anchor_heights`] returned `None`.
+    ///
+    /// [`WalletRead::get_target_and_anchor_heights`]: crate::data_api::WalletRead::get_target_and_anchor_heights
     SyncRequired,
 }
 
@@ -980,7 +1012,7 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             match recipient_address {
                 Address::Transparent(addr) => {
                     payment_pools.insert(*idx, PoolType::TRANSPARENT);
-                    transparent_outputs.push(TxOut::new(payment_amount, addr.script().into()));
+                    transparent_outputs.push(TransparentPayment::Legacy(TxOut::new(payment_amount, addr.script().into())));
                 }
                 #[cfg(feature = "transparent-inputs")]
                 Address::Tex(data) => {
@@ -1048,10 +1080,24 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
                         continue;
                     }
 
-                    if let Some(addr) = addr.transparent() {
+                    if let Some(receiver) = addr.transparent() {
+                        let output = match receiver {
+                            TransparentReceiver::Legacy(taddr) => {
+                                Some(TransparentPayment::Legacy(TxOut::new(payment_amount, taddr.script().into())))
+                            }
+                            TransparentReceiver::PqP2sh(receiver)
+                                if proposed_version == Some(TxVersion::V7)
+                                    && receiver.scheme() == zcash_address::unified::PqScheme::BONSAI =>
+                            {
+                                Some(TransparentPayment::Pq { value: payment_amount, script: Script::default() })
+                            }
+                            _ => None,
+                        };
+                        if let Some(output) = output {
                         payment_pools.insert(*idx, PoolType::TRANSPARENT);
-                        transparent_outputs.push(TxOut::new(payment_amount, addr.script().into()));
+                        transparent_outputs.push(output);
                         continue;
+                        }
                     }
 
                     return Err(InputSelectorError::Selection(
@@ -1241,7 +1287,13 @@ impl<DbT: InputSource> InputSelector for GreedyInputSelector<DbT> {
             let selected_input_ids = selected_input_ids.cloned().collect::<Vec<_>>();
 
             let wallet_meta = change_strategy
-                .fetch_wallet_meta(wallet_db, account, target_height, &selected_input_ids)
+                .fetch_wallet_meta(
+                    params,
+                    wallet_db,
+                    account,
+                    target_height,
+                    &selected_input_ids,
+                )
                 .map_err(InputSelectorError::DataSource)?;
 
             #[cfg(not(feature = "transparent-inputs"))]
@@ -2470,7 +2522,7 @@ impl<DbT: InputSource> ShieldingSelector for GreedyInputSelector<DbT> {
         )?;
 
         let wallet_meta = change_strategy
-            .fetch_wallet_meta(wallet_db, to_account, target_height, &[])
+            .fetch_wallet_meta(params, wallet_db, to_account, target_height, &[])
             .map_err(InputSelectorError::DataSource)?;
 
         let balance = compute_shielding_balance_with_dust_retry::<DbT, ChangeT, ParamsT>(
@@ -2929,7 +2981,7 @@ where
         anchor_height,
         zip318,
         transparent_inputs,
-        &[] as &[TxOut],
+        &[] as &[TxOut<Zatoshis>],
         &sapling::EmptyBundleView,
         #[cfg(feature = "orchard")]
         &empty_orchard_view,
@@ -3197,6 +3249,9 @@ mod greedy_selection_tests {
 
     /// The scenario in which the change strategy names a selected Sapling note as dust.
     mod dust_exclusion {
+        // The fixture is pre-Revision-2 (no NU7 activation), where the fee is the 5000-zatoshi constant.
+        #![allow(deprecated)]
+
         use zcash_primitives::transaction::fees::zip317::MARGINAL_FEE;
         use zcash_protocol::value::COIN;
 
@@ -3332,8 +3387,9 @@ mod greedy_selection_tests {
                 &self.fee_rule
             }
 
-            fn fetch_wallet_meta(
+            fn fetch_wallet_meta<P: consensus::Parameters>(
                 &self,
+                _params: &P,
                 _meta_source: &Self::MetaSource,
                 _account: <Self::MetaSource as MetaSource>::AccountId,
                 _target_height: TargetHeight,
@@ -3389,8 +3445,9 @@ mod greedy_selection_tests {
                 &self.fee_rule
             }
 
-            fn fetch_wallet_meta(
+            fn fetch_wallet_meta<P: consensus::Parameters>(
                 &self,
+                _params: &P,
                 _meta_source: &Self::MetaSource,
                 _account: <Self::MetaSource as MetaSource>::AccountId,
                 _target_height: TargetHeight,

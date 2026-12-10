@@ -19,7 +19,6 @@ use tonic::{
 use transparent::{
     address::Script,
     bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
-    keys::{IncomingViewingKey, NonHardenedChildIndex},
 };
 use zcash_client_backend::{
     data_api::{
@@ -33,7 +32,7 @@ use zcash_client_backend::{
     },
 };
 use zcash_client_memory::MemoryWalletDb;
-use zcash_keys::keys::UnifiedSpendingKey;
+use zcash_keys::keys::{UnifiedSpendingKey, transparent::{IncomingViewingKey, NonHardenedChildIndex}};
 use zcash_primitives::{
     block::BlockHash,
     transaction::{Transaction, TransactionData, TxVersion},
@@ -164,15 +163,16 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         BranchId::Nu6,
         0,
         TIP + 20,
-        Some(Bundle {
-            vin: vec![TxIn::from_parts(OutPoint::new([7; 32], 0), Script::default(), u32::MAX)],
-            vout: vec![TxOut::new(Zatoshis::const_from_u64(70_000), internal.script().into())],
-            authorization: Authorized,
-        }),
+        Some(Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(OutPoint::new([7; 32], 0), Script::default(), u32::MAX)],
+            vec![TxOut::new(Zatoshis::const_from_u64(70_000), internal.script().into())],
+            Authorized,
+        )),
         None,
         None,
         None,
     )
+    .unwrap()
     .freeze()
     .unwrap();
     let mut data = Vec::new();
@@ -312,7 +312,7 @@ async fn concurrent_utxo_refresh_rejects_replies_from_before_a_rewind() {
         rewind_and_restore_tip(&mut db);
         bytes(&db)
     };
-    let tx_out = &tx.transparent_bundle().unwrap().vout[0];
+    let tx_out = &tx.transparent_bundle().unwrap().vout()[0];
     second
         .send(Ok(service::GetAddressUtxosReply {
             txid: tx.txid().as_ref().to_vec(),
@@ -664,7 +664,7 @@ async fn known_funds_trigger_a_spend_check_before_the_discovery_interval() {
 
     // Transaction enhancement, the spend check, and first discovery of the new gap address.
     assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 3);
-    let funded = tx.transparent_bundle().unwrap().vout[0].recipient_address().unwrap();
+    let funded = tx.transparent_bundle().unwrap().vout()[0].recipient_address().unwrap();
     let db = wallet.db.read().await;
     assert!(wallet.ensure_transparent_addresses_checked(&*db, &[funded]).is_ok());
     assert_eq!(first_history_start(&db), Some(TIP + 1));
@@ -688,10 +688,10 @@ async fn stale_transaction_reply_is_rejected(query: TransactionQuery, not_found:
                 let account_id = db.get_account_ids().unwrap()[0];
                 let output = zcash_client_backend::wallet::WalletTransparentOutput::from_parts(
                     OutPoint::new(tx.txid().into(), 0),
-                    tx.transparent_bundle().unwrap().vout[0].clone(),
+                    tx.transparent_bundle().unwrap().vout()[0].clone(),
                     Some(TIP),
                     Some(account_id),
-                    Some(transparent::keys::TransparentKeyScope::INTERNAL),
+                    Some(zcash_keys::keys::transparent::TransparentKeyScope::INTERNAL),
                     None,
                 )
                 .unwrap();
@@ -758,10 +758,10 @@ async fn undecodable_transaction_data_defers_only_its_own_request() {
         let account_id = db.get_account_ids().unwrap()[0];
         let output = zcash_client_backend::wallet::WalletTransparentOutput::from_parts(
             OutPoint::new(tx.txid().into(), 0),
-            tx.transparent_bundle().unwrap().vout[0].clone(),
+            tx.transparent_bundle().unwrap().vout()[0].clone(),
             Some(TIP),
             Some(account_id),
-            Some(transparent::keys::TransparentKeyScope::INTERNAL),
+            Some(zcash_keys::keys::transparent::TransparentKeyScope::INTERNAL),
             None,
         )
         .unwrap();
@@ -1631,7 +1631,7 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
     };
     assert_eq!(
         Some(pending_address),
-        tx.transparent_bundle().unwrap().vout[0].recipient_address(),
+        tx.transparent_bundle().unwrap().vout()[0].recipient_address(),
         "spentness checks for known funds should start ahead of discovery-only requests"
     );
     // A build that would spend transparent inputs is refused rather than producing a transaction
@@ -2006,10 +2006,10 @@ async fn queue_enhancement_for_fixture(wallet: &mut Wallet<MemoryWalletDb<Networ
     let account_id = db.get_account_ids().unwrap()[0];
     let output = zcash_client_backend::wallet::WalletTransparentOutput::from_parts(
         OutPoint::new(tx.txid().into(), 0),
-        tx.transparent_bundle().unwrap().vout[0].clone(),
+        tx.transparent_bundle().unwrap().vout()[0].clone(),
         mined_height,
         Some(account_id),
-        Some(transparent::keys::TransparentKeyScope::INTERNAL),
+        Some(zcash_keys::keys::transparent::TransparentKeyScope::INTERNAL),
         None,
     )
     .unwrap();

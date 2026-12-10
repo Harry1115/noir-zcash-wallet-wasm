@@ -1,3 +1,5 @@
+#[cfg(feature = "bonsai-testnet")]
+pub mod bonsai;
 pub mod encryption;
 pub mod keys;
 pub mod mnemonic;

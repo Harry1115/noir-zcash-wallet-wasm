@@ -274,7 +274,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
             .filter(|(outpoint, _)| {
                 self.lock_allows(
                     &OutputRef::new(
-                        *outpoint.txid(),
+                        TxId::from_bytes(*outpoint.hash()),
                         zcash_protocol::PoolType::Transparent,
                         outpoint.n(),
                     ),
@@ -332,7 +332,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
             .filter(|(outpoint, _)| {
                 self.lock_allows(
                     &OutputRef::new(
-                        *outpoint.txid(),
+                        TxId::from_bytes(*outpoint.hash()),
                         zcash_protocol::PoolType::Transparent,
                         outpoint.n(),
                     ),
@@ -366,7 +366,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
         eligible.sort_by(|a, b| {
             self.lock_order(
                 &OutputRef::new(
-                    *a.outpoint().txid(),
+                    TxId::from_bytes(*a.outpoint().hash()),
                     zcash_protocol::PoolType::Transparent,
                     a.outpoint().n(),
                 ),
@@ -375,7 +375,7 @@ impl<P: consensus::Parameters> InputSource for MemoryWalletDb<P> {
             )
             .cmp(&self.lock_order(
                 &OutputRef::new(
-                    *b.outpoint().txid(),
+                    TxId::from_bytes(*b.outpoint().hash()),
                     zcash_protocol::PoolType::Transparent,
                     b.outpoint().n(),
                 ),
@@ -518,11 +518,11 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             .and_then(|tx| {
                 tx.transparent_bundle().map(|bundle| {
                     bundle
-                        .vin
+                        .vin()
                         .iter()
                         .filter_map(|input| {
                             self.tx_table
-                                .get_transaction(input.prevout().txid())
+                                .get_transaction(&TxId::from_bytes(*input.prevout().hash()))
                                 .and_then(|entry| entry.mined_height())
                         })
                         .max()

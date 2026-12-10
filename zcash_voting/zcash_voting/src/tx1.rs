@@ -111,6 +111,9 @@ pub fn tx1_sighash(
         nonempty::NonEmpty::new(action),
         Flags::from_byte(7, version).ok_or_else(invalid)?,
         ZatBalance::from_i64(1).map_err(|_| invalid())?,
+        #[cfg(feature = "lrz")]
+        Some(Anchor::empty_tree()),
+        #[cfg(not(feature = "lrz"))]
         Anchor::empty_tree(),
         EffectsOnly,
         version,
@@ -126,6 +129,9 @@ pub fn tx1_sighash(
         Some(bundle),
     );
     // With no transparent bundle, the shielded signature digest is the V6 txid digest.
+    #[cfg(feature = "lrz")]
+    let txid = to_txid(TxVersion::V6, branch, &tx.digest(TxIdDigester, &()).map_err(|_| invalid())?);
+    #[cfg(not(feature = "lrz"))]
     let txid = to_txid(TxVersion::V6, branch, &tx.digest(TxIdDigester));
     #[cfg(feature = "lrz")]
     let txid = txid.ok_or_else(invalid)?;

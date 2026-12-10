@@ -9,11 +9,13 @@ pub use ::lrz_zcash_protocol as zcash_protocol;
 #[cfg(feature = "zakura")]
 pub use ::zcash_protocol;
 pub use voting_crypto_deps::{halo2_gadgets, halo2_proofs, pasta_curves};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "zakura"))]
 pub use zakura_wallet_lib::{
     client_backend as zcash_client_backend, client_sqlite as zcash_client_sqlite,
     keys as zcash_keys, orchard, pczt, primitives as zcash_primitives,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "lrz"))]
+pub use zcash_client_sqlite;
 
 /// Builds a non-expiring unified address containing only the supplied Orchard receiver.
 pub(crate) fn orchard_unified_address(
@@ -64,5 +66,5 @@ pub(crate) fn encode_full_viewing_key<P: zcash_protocol::consensus::Parameters>(
 
 #[cfg(feature = "test-fixtures")]
 pub use rand10;
-#[cfg(target_arch = "wasm32")]
+#[cfg(feature = "lrz")]
 pub use {orchard, pczt, zcash_client_backend, zcash_keys, zcash_primitives};

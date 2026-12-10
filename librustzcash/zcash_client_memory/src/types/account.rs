@@ -6,7 +6,7 @@ use std::{
 use subtle::ConditionallySelectable;
 use transparent::address::TransparentAddress;
 #[cfg(feature = "transparent-inputs")]
-use transparent::keys::{
+use zcash_keys::keys::transparent::{
     AccountPubKey, EphemeralIvk, IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope,
 };
 use zcash_address::ZcashAddress;
@@ -144,7 +144,7 @@ impl Accounts {
                 account
                     .addresses()
                     .iter()
-                    .any(|(_, unified_address)| unified_address.transparent() == Some(address))
+                    .any(|(_, unified_address)| unified_address.transparent().and_then(|receiver| receiver.legacy()) == Some(address))
             })
             .map(|(id, _)| *id)
         {
@@ -271,6 +271,7 @@ pub struct Account {
     pub(crate) ephemeral_addresses: BTreeMap<u32, EphemeralAddress>, // NonHardenedChildIndex (< 1 << 31)
     pub(crate) internal_addresses: BTreeMap<u32, InternalAddress>,
     pub(crate) internal_address_discovery: BTreeMap<u32, InternalAddressDiscovery>,
+    pub(crate) bonsai_receivers: BTreeMap<u32, String>,
     _notes: BTreeSet<NoteId>,
 }
 
@@ -290,6 +291,7 @@ impl PartialEq for Account {
             && self.ephemeral_addresses == other.ephemeral_addresses
             && self.internal_addresses == other.internal_addresses
             && self.internal_address_discovery == other.internal_address_discovery
+            && self.bonsai_receivers == other.bonsai_receivers
             && self._notes == other._notes
     }
 }
@@ -315,6 +317,7 @@ impl Account {
             ephemeral_addresses: BTreeMap::new(),
             internal_addresses: BTreeMap::new(),
             internal_address_discovery: BTreeMap::new(),
+            bonsai_receivers: BTreeMap::new(),
             addresses: BTreeMap::new(),
             _notes: BTreeSet::new(),
         };
@@ -435,7 +438,7 @@ impl Account {
         if self
             .addresses()
             .iter()
-            .any(|(_, unified_address)| unified_address.transparent() == Some(address))
+            .any(|(_, unified_address)| unified_address.transparent().and_then(|receiver| receiver.legacy()) == Some(address))
         {
             return Ok(Some(TransparentKeyScope::EXTERNAL));
         }
@@ -952,6 +955,9 @@ mod serialization {
                     .collect(),
                 #[cfg(not(feature = "transparent-inputs"))]
                 internal_address_discovery: Default::default(),
+                bonsai_receivers: acc.bonsai_receivers.into_iter()
+                    .map(|(index, address)| proto::BonsaiReceiver { index, address })
+                    .collect(),
             }
         }
     }
@@ -1108,6 +1114,9 @@ mod serialization {
                     .collect::<Result<_, Error>>()?,
                 #[cfg(not(feature = "transparent-inputs"))]
                 internal_address_discovery: Default::default(),
+                bonsai_receivers: acc.bonsai_receivers.into_iter()
+                    .map(|receiver| (receiver.index, receiver.address))
+                    .collect(),
                 _notes: Default::default(),
             };
             // Older snapshots have no discovery records. Restore the initial

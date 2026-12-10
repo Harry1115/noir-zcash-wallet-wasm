@@ -142,14 +142,17 @@ migration_modules!(
     orchard_ironwood_broadcast_binding,
     orchard_ironwood_migration_anchor_interval,
     orchard_ironwood_migration_history,
+    orchard_ironwood_migration_planned_state,
     orchard_ironwood_migration_txid_blob,
     orchard_ironwood_migration_tables,
+    orchard_ironwood_migration_transfer_change,
     orchard_ironwood_migration_unsatisfiability,
     orchard_note_version,
     orchard_received_notes,
     orchard_shardtree,
     received_notes_nullable_nf,
     receiving_key_scopes,
+    repair_funding_attribution,
     restore_ua_transparent_receivers,
     sapling_memo_consistency,
     sent_notes_to_internal,
@@ -161,6 +164,7 @@ migration_modules!(
     support_zcashd_wallet_import,
     transparent_gap_limit_handling,
     transparent_spend_locator_map,
+    transparent_tx_address_observations,
     tree_retained_checkpoints,
     tx_observation_height,
     tx_retrieval_queue,
@@ -186,8 +190,10 @@ migration_modules!(
     v_tx_outputs_transparent_addresses,
     v_tx_outputs_use_legacy_false,
     wallet_summaries,
+    witness_settled_height,
     witness_stabilized_notes,
     zip318_classification,
+    zip48_account_descriptors,
 );
 
 use std::{rc::Rc, sync::Mutex};
@@ -277,40 +283,52 @@ pub(super) fn all_migrations<
     //       \                      /               /                 |               \
     //        \                    /               /                  |                \
     //         \                  /               /                   |                 \
-    //      witness_stabilized_notes    v_tx_outputs_key_scopes  standalone_p2sh      add_transparent_value_index
-    //               /                     /        |             /            \
-    //  tree_retained_checkpoints   ivk_item_cache  |            /      orchard_note_version
-    //                                              |           /                \
-    //                             .----------------'          /                  \
-    //                             |                          /                    \
-    //                             |  add_transparent_receiver_address_index        \
-    //                             |               |                                 \
-    //                             |      standalone_address               ironwood_received_notes -----------------------------------------.
-    //                             |               |                         /        |        \                  \                         |
-    //                             |      restore_ua_transparent_receivers  /         |         \                  \                        |
-    //                             |                     ironwood_pool_code_views     |     note_locking  fix_bad_ironwood_change_flagging  |
-    //                             |                             |         \          |                |                                    |
-    //                             |                             |          \  v_address_uses_ironwood |                   orchard_ironwood_migration_tables
-    //                             |                             |           \                         |                                    |
-    //                             |                             |            \                 tx_status_observation_intent                |
-    //                             |                             |             \                                                            |
-    //                             `------ v_tx_outputs_transparent_addresses   \                                          orchard_ironwood_migration_anchor_interval
-    //                                                      |                    |                                                          |
-    //                                       v_tx_outputs_diversifier_index      |                                                          |
-    //                                                                           \                                                          |
-    //                                                                      v_transactions_pool_crossing                                    |
-    //                                                                                   |                           orchard_ironwood_migration_unsatisfiability
-    //                                                                         zip318_classification                                        |
-    //                                                                                   |                               orchard_ironwood_migration_history
-    //                                                                      v_transactions_zip318_kind                                      |
-    //                                                                          /                    \                   orchard_ironwood_broadcast_binding
-    //                                                                         /                      \                                     |
-    //                                                                        /                        \                orchard_ironwood_migration_txid_blob
-    //                                                                       /                          \                  /
-    //                                                                      /                          v_migration_transactions
-    //                                                                     /                            /
-    //                                                                 fix_v_transactions_multi_account_totals
+    //        witness_stabilized_notes    v_tx_outputs_key_scopes  standalone_p2sh      add_transparent_value_index
+    //               /            |          /        |             /            \
+    //  tree_retained_checkpoints |   ivk_item_cache  |            /      orchard_note_version
+    //                            |                   |           /                \
+    //                            |  .----------------'          /                  \
+    //                            |  |                          /                    \
+    //                            |  |  add_transparent_receiver_address_index        \
+    //                     .------'  |               |                                 \
+    //                    /          |      standalone_address               ironwood_received_notes -----------------------------------------.
+    //                   /           |               |                         / /        |        \                                          |
+    //                  /            |      restore_ua_transparent_receivers  / /         |         \                                         |
+    //                 /             |                                       / /          |          \                                        |
+    //                /              |         .----------------------------' /           |           \                                       |
+    //               /               |        /                              /            |            \                                      |
+    //               |               |   note_locking      ironwood_pool_code_views       |   fix_bad_ironwood_change_flagging                |
+    //               |               |   /    |                      |         \          |                                                   |
+    //               |  ------------.|.-'     |                      |          \  v_address_uses_ironwood                     orchard_ironwood_migration_tables
+    //               | /             |        |                      |           \                                                            |
+    //    witness_settled_height     |        |                      |            \                                                           |
+    //                               |        |                      |             |                                                          |
+    //                               |  tx_status_observation_intent |             |                                                          |
+    //                               |                               |             |                                                          |
+    //                               `------ v_tx_outputs_transparent_addresses    |                                         orchard_ironwood_migration_anchor_interval
+    //                                                        |                    |                                                          |
+    //                                         v_tx_outputs_diversifier_index      |                                                          |
+    //                                                                             \                                                          |
+    //                                                                        v_transactions_pool_crossing                                    |
+    //                                                                                     |                           orchard_ironwood_migration_unsatisfiability
+    //                                                                           zip318_classification                                        |
+    //                                                                                     |                               orchard_ironwood_migration_history
+    //                                                                        v_transactions_zip318_kind                                      |
+    //                                                                            /                    \                   orchard_ironwood_broadcast_binding
+    //                                                                           /                      \                                     |
+    //                                                                          /                        \                orchard_ironwood_migration_txid_blob
+    //                                                                         /                          \                  /                 \
+    //                                                                        /                          v_migration_transactions               \
+    //                                                                       /                            /                                     |
+    //                                                                   fix_v_transactions_multi_account_totals                                |
+    //                                                                                                    \                                     |
+    //                                                                                                     `--- orchard_ironwood_migration_transfer_change
+    //                                                                                                                               |
+    //                                                                                                           orchard_ironwood_migration_planned_state
     //
+    // `transparent_tx_address_observations` depends on every leaf of the graph above, and so it
+    // follows all of them. `repair_funding_attribution` depends on it in turn, and
+    // `zip48_account_descriptors` depends on `repair_funding_attribution`.
     let rng = Rc::new(Mutex::new(rng));
     vec![
         Box::new(initial_setup::Migration {}),
@@ -433,10 +451,33 @@ pub(super) fn all_migrations<
         Box::new(v_migration_transactions::Migration),
         Box::new(standalone_address::Migration),
         Box::new(fix_v_transactions_multi_account_totals::Migration),
+        Box::new(zip48_account_descriptors::Migration),
         Box::new(restore_ua_transparent_receivers::Migration {
             params: params.clone(),
         }),
+        Box::new(witness_settled_height::Migration {
+            _params: params.clone(),
+        }),
+        Box::new(orchard_ironwood_migration_transfer_change::Migration),
+        Box::new(orchard_ironwood_migration_planned_state::Migration),
+        Box::new(transparent_tx_address_observations::Migration {
+            _params: params.clone(),
+        }),
+        Box::new(repair_funding_attribution::Migration {
+            params: params.clone(),
+        }),
     ]
+}
+
+/// Constructs the attribution repair migration, for tests that drive it directly.
+#[cfg(test)]
+pub(crate) fn repair_funding_attribution_migration<P>(
+    params: P,
+) -> impl RusqliteMigration<Error = WalletMigrationError>
+where
+    P: consensus::Parameters,
+{
+    repair_funding_attribution::Migration { params }
 }
 
 /// All states of the migration DAG that have been exposed in a public crate release, in
@@ -791,7 +832,7 @@ pub(super) fn verify_network_compatibility<P: consensus::Parameters>(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     // Used only by the orchard-gated note-generation strategies below.
     #[cfg(feature = "orchard")]
@@ -804,7 +845,10 @@ pub(crate) mod tests {
     use zcash_protocol::consensus::{BlockHeight, Network, NetworkUpgrade, Parameters};
 
     #[cfg(feature = "transparent-inputs")]
-    use {::transparent::keys::NonHardenedChildIndex, zcash_keys::encoding::AddressCodec as _};
+    use zcash_keys::{
+        address::TransparentReceiver, encoding::AddressCodec as _,
+        keys::transparent::NonHardenedChildIndex,
+    };
 
     use crate::{
         WalletDb,
@@ -846,6 +890,60 @@ pub(crate) mod tests {
         let runtime_ids: HashSet<Uuid> = migrations.iter().map(|m| m.id()).collect();
         let listed_ids: HashSet<Uuid> = super::ALL_MIGRATION_IDS.iter().copied().collect();
         assert_eq!(runtime_ids, listed_ids);
+    }
+
+    /// A migration that runs the wallet's own code over stored data reads the schema as the whole
+    /// migration graph leaves it, so its place in the order of application must be fixed against
+    /// every other migration. Each other migration must therefore be one that it depends on,
+    /// directly or through other migrations, or one that depends on it in the same way.
+    ///
+    /// A migration that is neither may be applied on either side of it, and the wallet code then
+    /// runs against a schema that lacks that migration whenever it is applied afterwards. This
+    /// is the state in which a newly added leaf migration leaves the graph, until the leaf is
+    /// added to the dependencies of the migrations checked here.
+    #[test]
+    fn migrations_running_wallet_code_are_ordered_against_every_migration() {
+        let migrations =
+            super::all_migrations(&Network::TestNetwork, test_clock(), test_rng(), None);
+        let dependencies: HashMap<Uuid, HashSet<Uuid>> = migrations
+            .iter()
+            .map(|m| (m.id(), m.dependencies()))
+            .collect();
+
+        // The migrations that `id` depends on, directly or through other migrations. Each step
+        // moves from a set of migrations to the union of their dependencies, and the dependency
+        // graph is acyclic, so the steps end at an empty set.
+        let transitive_dependencies = |id: Uuid| -> HashSet<Uuid> {
+            std::iter::successors(Some(dependencies[&id].clone()), |reached| {
+                let next: HashSet<Uuid> = reached
+                    .iter()
+                    .flat_map(|dependency| dependencies[dependency].iter().copied())
+                    .collect();
+                (!next.is_empty()).then_some(next)
+            })
+            .flatten()
+            .collect()
+        };
+
+        for id in [
+            super::transparent_tx_address_observations::MIGRATION_ID,
+            super::repair_funding_attribution::MIGRATION_ID,
+        ] {
+            let applied_before = transitive_dependencies(id);
+            let unordered: Vec<Uuid> = dependencies
+                .keys()
+                .copied()
+                .filter(|other| {
+                    *other != id
+                        && !applied_before.contains(other)
+                        && !transitive_dependencies(*other).contains(&id)
+                })
+                .collect();
+            assert!(
+                unordered.is_empty(),
+                "migration {id} neither depends on nor is depended on by {unordered:?}",
+            );
+        }
     }
 
     /// A synthetic set of Orchard note payload values, for exercising migrations that touch the
@@ -1078,7 +1176,7 @@ pub(crate) mod tests {
         #[cfg(feature = "transparent-inputs")]
         let (transparent_child_index, cached_transparent_receiver_address) = match (
             NonHardenedChildIndex::try_from(d_idx).ok(),
-            address.transparent(),
+            address.transparent().and_then(TransparentReceiver::legacy),
         ) {
             (Some(idx), Some(receiver)) => (
                 Some(idx.index()),

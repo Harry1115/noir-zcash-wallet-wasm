@@ -1,7 +1,7 @@
 //! Functions for transparent input support in the wallet.
 use core::ops::Range;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     num::TryFromIntError,
     ops::DerefMut,
     rc::Rc,
@@ -17,20 +17,17 @@ use tracing::{debug, warn};
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::{OutPoint, TxOut},
-    keys::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope},
 };
 use zcash_address::unified::{Ivk, Uivk};
 use zcash_client_backend::{
     data_api::{
         Account, AccountBalance, Balance, CoinbaseFilter, OutputStatusFilter, TargetValue,
         TransactionDataRequest, TransactionStatusFilter, TransparentBalances,
+        scanning::ScanPriority,
         wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter},
     },
     fees::StandardFeeRule,
-    wallet::{
-        Exposure, GapMetadata, TransparentAddressMetadata, TransparentAddressSource,
-        WalletTransparentOutput,
-    },
+    wallet::{Exposure, GapMetadata, TransparentAddressMetadata, WalletTransparentOutput},
 };
 use zcash_keys::{
     address::Address,
@@ -38,30 +35,32 @@ use zcash_keys::{
     keys::{
         AddressGenerationError, UnifiedAddressRequest, UnifiedFullViewingKey,
         UnifiedIncomingViewingKey,
-        transparent::gap_limits::{GapLimits, generate_address_list},
+        transparent::{
+            IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope,
+            gap_limits::{GapLimits, ReconcileOutcome, generate_address_list},
+            zip48::P2shFullViewingKey,
+        },
     },
 };
 use zcash_primitives::transaction::fees::{
     FeeRule,
-    transparent::{InputSize, InputView},
+    transparent::{InputSize, InputView, p2sh_input_serialized_len},
     zip317,
 };
 use zcash_protocol::{
     TxId,
-    consensus::{self, BlockHeight, COINBASE_MATURITY_BLOCKS},
+    consensus::{self, BlockHeight, COINBASE_MATURITY_BLOCKS, NetworkUpgrade},
     value::{ZatBalance, Zatoshis},
 };
 use zcash_script::script;
 use zip32::Scope;
+
+#[cfg(not(feature = "spend-index"))]
+use zcash_protocol::consensus::{BranchId, default_tx_expiry_delta};
 #[cfg(feature = "transparent-key-import")]
 use {
     bip32::{PublicKey, PublicKeyBytes},
     zcash_script::script::Code,
-};
-#[cfg(not(feature = "spend-index"))]
-use {
-    zcash_primitives::transaction::builder::default_tx_expiry_delta,
-    zcash_protocol::consensus::BranchId,
 };
 
 use super::{
@@ -74,7 +73,7 @@ use super::{
 };
 use crate::{
     AccountRef, AccountUuid, AddressRef, TxRef, UtxoId,
-    error::SqliteClientError,
+    error::{SqliteClientError, Zip48AddressError},
     util::Clock,
     wallet::{
         common::tx_unexpired_condition,
@@ -83,17 +82,19 @@ use crate::{
             is_locked_at, output_eligible_condition, overridable_owners_rarray, push_lock_params,
         },
         mempool_height,
+        scanning::{mark_anchor_priority_window, priority_code, queue_rescan},
     },
 };
 #[cfg(feature = "transparent-inputs")]
 use {
     crate::wallet::locking::locked_tier_expr,
-    transparent::keys::ExternalIvk,
     zcash_address::unified::{Container as _, Encoding as _},
-    zcash_keys::keys::ReceiverRequirement::*,
+    zcash_keys::keys::{ReceiverRequirement::*, transparent::ExternalIvk},
 };
 
 pub(crate) mod ephemeral;
+#[cfg(feature = "transparent-inputs")]
+pub(crate) mod observations;
 
 pub(crate) fn detect_spending_accounts<'a>(
     conn: &Connection,
@@ -173,6 +174,106 @@ fn address_index_from_diversifier_index_be(
         .transpose()
 }
 
+/// The derivation of an account's transparent addresses, other than standalone ones, as
+/// determined by the transparent item of the account's viewing key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AddressDerivation {
+    /// [BIP 44] P2PKH addresses.
+    ///
+    /// [BIP 44]: https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki
+    Bip44,
+    /// [ZIP 48] P2SH multisig addresses, derived from a P2SH viewing key item.
+    ///
+    /// [ZIP 48]: https://zips.z.cash/zip-0048
+    Zip48,
+}
+
+impl AddressDerivation {
+    /// Returns the derivation of an account from whether its UIVK has a P2SH viewing key item,
+    /// as recorded by `accounts.p2sh_ivk_item_cache IS NOT NULL`.
+    fn from_p2sh_item_presence(has_p2sh_item: bool) -> Self {
+        if has_p2sh_item {
+            AddressDerivation::Zip48
+        } else {
+            AddressDerivation::Bip44
+        }
+    }
+
+    /// Returns the derivation of the given account.
+    fn of_account(conn: &Connection, account_id: AccountRef) -> Result<Self, SqliteClientError> {
+        conn.query_row(
+            "SELECT p2sh_ivk_item_cache IS NOT NULL FROM accounts WHERE id = :account_id",
+            named_params![":account_id": account_id.0],
+            |row| row.get(0).map(Self::from_p2sh_item_presence),
+        )
+        .optional()?
+        .ok_or(SqliteClientError::AccountUnknown)
+    }
+
+    /// Returns an error if this derivation defines no addresses in `key_scope`.
+    fn check_scope(self, key_scope: TransparentKeyScope) -> Result<(), AddressGenerationError> {
+        self.zip32_scope(key_scope).map(|_| ())
+    }
+
+    /// Returns the ZIP 32 scope corresponding to `key_scope` for a ZIP 48 derivation, or `None`
+    /// for a BIP 44 derivation, which is not restricted to ZIP 32 scopes.
+    fn zip32_scope(
+        self,
+        key_scope: TransparentKeyScope,
+    ) -> Result<Option<Scope>, AddressGenerationError> {
+        match (self, key_scope) {
+            (AddressDerivation::Bip44, _) => Ok(None),
+            (AddressDerivation::Zip48, TransparentKeyScope::EXTERNAL) => Ok(Some(Scope::External)),
+            (AddressDerivation::Zip48, TransparentKeyScope::INTERNAL) => Ok(Some(Scope::Internal)),
+            (AddressDerivation::Zip48, _) => Err(
+                AddressGenerationError::UnsupportedTransparentKeyScope(key_scope),
+            ),
+        }
+    }
+
+    /// Returns the metadata of the stored address derived at `address_index` in `key_scope`.
+    ///
+    /// Returns [`SqliteClientError::UnsupportedStoredAddressScope`] if this derivation defines
+    /// no addresses in `key_scope`.
+    fn metadata(
+        self,
+        key_scope: TransparentKeyScope,
+        address_index: NonHardenedChildIndex,
+        exposure: Exposure,
+        next_check_time: Option<SystemTime>,
+    ) -> Result<TransparentAddressMetadata, SqliteClientError> {
+        let scope = self
+            .zip32_scope(key_scope)
+            .map_err(|_| SqliteClientError::UnsupportedStoredAddressScope(key_scope))?;
+        Ok(match scope {
+            None => TransparentAddressMetadata::derived(
+                key_scope,
+                address_index,
+                exposure,
+                next_check_time,
+            ),
+            Some(scope) => {
+                TransparentAddressMetadata::zip48(scope, address_index, exposure, next_check_time)
+            }
+        })
+    }
+}
+
+/// Returns whether the wallet derives and stores the transparent addresses of `account_uivk`
+/// for the account `account_id`.
+///
+/// The wallet stores each transparent address once. When two accounts carry the same P2SH
+/// viewing key item, only the account that holds the item's cache entry, the one added first,
+/// derives its addresses.
+fn derives_addresses(
+    conn: &Connection,
+    account_id: AccountRef,
+    account_uivk: &UnifiedIncomingViewingKey,
+) -> Result<bool, SqliteClientError> {
+    Ok(account_uivk.p2sh().is_none()
+        || AddressDerivation::of_account(conn, account_id)? == AddressDerivation::Zip48)
+}
+
 pub(crate) fn get_transparent_receivers<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
     params: &P,
@@ -221,9 +322,11 @@ pub(crate) fn get_transparent_receivers<P: consensus::Parameters>(
             imported_transparent_receiver_pubkey,
             exposed_at_height,
             transparent_receiver_next_check_time,
-            imported_transparent_receiver_script
+            imported_transparent_receiver_script,
+            accounts.p2sh_ivk_item_cache IS NOT NULL AS has_p2sh_item
          FROM addresses
-         WHERE account_id = :account_id
+         JOIN accounts ON accounts.id = addresses.account_id
+         WHERE addresses.account_id = :account_id
          AND cached_transparent_receiver_address IS NOT NULL
          AND key_scope IN rarray(:scopes_ptr)
          AND (
@@ -302,6 +405,8 @@ pub(crate) fn get_transparent_receivers<P: consensus::Parameters>(
             .map(decode_epoch_seconds)
             .transpose()?;
 
+        let derivation = AddressDerivation::from_p2sh_item_presence(row.get("has_p2sh_item")?);
+
         #[cfg(feature = "transparent-key-import")]
         let imported_transparent_receiver_script_bytes: Option<Vec<u8>> =
             row.get("imported_transparent_receiver_script")?;
@@ -345,12 +450,7 @@ pub(crate) fn get_transparent_receivers<P: consensus::Parameters>(
                                 )
                             })?;
 
-                        Ok(TransparentAddressMetadata::derived(
-                            scope,
-                            address_index,
-                            exposure,
-                            next_check_time,
-                        ))
+                        derivation.metadata(scope, address_index, exposure, next_check_time)
                     }
                 }
             };
@@ -554,6 +654,9 @@ pub(crate) fn select_addrs_to_reserve<P: consensus::Parameters>(
     ),
     SqliteClientError,
 > {
+    let derivation = AddressDerivation::of_account(conn, account_id)?;
+    derivation.check_scope(key_scope)?;
+
     let gap_start = find_gap_start(conn, account_id, key_scope, gap_limit)?.ok_or(
         SqliteClientError::AddressGeneration(AddressGenerationError::DiversifierSpaceExhausted),
     )?;
@@ -598,12 +701,7 @@ pub(crate) fn select_addrs_to_reserve<P: consensus::Parameters>(
                         Ok::<_, SqliteClientError>((
                             address_id,
                             a,
-                            TransparentAddressMetadata::derived(
-                                key_scope,
-                                i,
-                                Exposure::Unknown,
-                                None,
-                            ),
+                            derivation.metadata(key_scope, i, Exposure::Unknown, None)?,
                         ))
                     })
                     .transpose()
@@ -613,6 +711,215 @@ pub(crate) fn select_addrs_to_reserve<P: consensus::Parameters>(
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok((gap_start, addresses_to_reserve))
+}
+
+/// The internal-scope addresses of an account that [`recognize_internal_addresses`] finds.
+#[cfg(feature = "zip-48")]
+pub(crate) struct RecognizedInternalAddresses {
+    /// For each address in order, its address index if it was recognized.
+    indices: Vec<Option<NonHardenedChildIndex>>,
+    /// The derived addresses that the wallet does not track, up to the last one recognized.
+    untracked: Vec<(Address, TransparentAddress, NonHardenedChildIndex)>,
+}
+
+#[cfg(feature = "zip-48")]
+impl RecognizedInternalAddresses {
+    /// Returns, for each address in order, its address index if it was recognized.
+    pub(crate) fn into_indices(self) -> Vec<Option<NonHardenedChildIndex>> {
+        self.indices
+    }
+}
+
+/// Recognizes each of `addresses` as an internal-scope address of the given account, without
+/// writing to the wallet.
+///
+/// An address is recognized if the wallet tracks it, or if the account derives it within the
+/// internal gap limit of `gap_limits` after the last internal address that the wallet tracks.
+/// An address further away is not recognized. Returns, for each address in order, its address
+/// index if it was recognized, and the untracked addresses up to the last one recognized.
+///
+/// # Errors
+///
+/// * [`SqliteClientError::MultipleChangeAddresses`], if more than one of `addresses` is
+///   recognized.
+/// * [`SqliteClientError::AccountUnknown`], if there is no account with the given id.
+#[cfg(feature = "zip-48")]
+pub(crate) fn recognize_internal_addresses<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    gap_limits: &GapLimits,
+    account_id: AccountRef,
+    addresses: &[TransparentAddress],
+) -> Result<RecognizedInternalAddresses, SqliteClientError> {
+    let key_scope = TransparentKeyScope::INTERNAL;
+    let encoded_scope = KeyScope::try_from(key_scope)?.encode();
+
+    let encoded_addresses = addresses
+        .iter()
+        .map(|address| address.encode(params))
+        .collect::<Vec<_>>();
+    let mut stmt_tracked = conn.prepare_cached(
+        "SELECT cached_transparent_receiver_address, transparent_child_index
+         FROM addresses
+         WHERE account_id = :account_id
+         AND key_scope = :key_scope
+         AND cached_transparent_receiver_address IN rarray(:addresses)",
+    )?;
+    let addresses_ptr = Rc::new(
+        encoded_addresses
+            .iter()
+            .cloned()
+            .map(Value::Text)
+            .collect::<Vec<_>>(),
+    );
+    let tracked = stmt_tracked
+        .query_and_then(
+            named_params![
+                ":account_id": account_id.0,
+                ":key_scope": encoded_scope,
+                ":addresses": &addresses_ptr,
+            ],
+            |row| {
+                Ok::<_, SqliteClientError>((
+                    row.get::<_, String>(0)?,
+                    decode_transparent_child_index(row.get(1)?)?,
+                ))
+            },
+        )?
+        .collect::<Result<HashMap<_, _>, _>>()?;
+    let mut indices = encoded_addresses
+        .iter()
+        .map(|address| tracked.get(address).copied())
+        .collect::<Vec<_>>();
+
+    // The untracked addresses are looked up among the internal addresses that the account
+    // derives within the gap limit after the ones that the wallet tracks.
+    let mut untracked = vec![];
+    if indices.contains(&None) {
+        let account = get_account_internal(conn, params, account_id)?
+            .ok_or(SqliteClientError::AccountUnknown)?;
+        if derives_addresses(conn, account_id, &account.uivk())? {
+            let last_tracked = conn
+                .query_row(
+                    "SELECT MAX(transparent_child_index)
+                     FROM addresses
+                     WHERE account_id = :account_id AND key_scope = :key_scope",
+                    named_params![":account_id": account_id.0, ":key_scope": encoded_scope],
+                    |row| row.get::<_, Option<i64>>(0),
+                )?
+                .map(decode_transparent_child_index)
+                .transpose()?;
+            let next_index = match last_tracked {
+                None => NonHardenedChildIndex::ZERO,
+                Some(index) => index.next().ok_or(SqliteClientError::AddressGeneration(
+                    AddressGenerationError::DiversifierSpaceExhausted,
+                ))?,
+            };
+            let derived = generate_address_list(
+                &account.uivk(),
+                account.ufvk(),
+                key_scope,
+                UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
+                next_index..next_index.saturating_add(gap_limits.internal()),
+                false,
+            )?;
+            // The untracked addresses up to the last one recognized are to be tracked.
+            let mut store_through = None;
+            for (address, index) in addresses.iter().zip(indices.iter_mut()) {
+                if index.is_none()
+                    && let Some((position, (_, _, derived_index))) = derived
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (_, a, _))| a == address)
+                {
+                    *index = Some(*derived_index);
+                    store_through = store_through.max(Some(position));
+                }
+            }
+            if let Some(position) = store_through {
+                untracked = derived.into_iter().take(position + 1).collect();
+            }
+        }
+    }
+
+    if indices.iter().flatten().count() > 1 {
+        return Err(SqliteClientError::MultipleChangeAddresses);
+    }
+
+    Ok(RecognizedInternalAddresses { indices, untracked })
+}
+
+/// Recognizes each of `addresses` as an internal-scope address of the given account, and marks
+/// the recognized address as exposed at the current chain tip height.
+///
+/// An address is recognized if the wallet tracks it, or if the account derives it within the
+/// internal gap limit of `gap_limits` after the last internal address that the wallet tracks.
+/// In the second case the wallet starts to track it and the addresses before it, and checks
+/// them against the observed transaction involvement as [`generate_gap_addresses`] does. An
+/// address further away is not recognized. Returns, for each address in order, its address
+/// index if it was recognized.
+///
+/// # Errors
+///
+/// * [`SqliteClientError::MultipleChangeAddresses`], before any write, if more than one of
+///   `addresses` is recognized.
+/// * [`SqliteClientError::ChainHeightUnknown`], if the chain tip height is not known.
+/// * [`SqliteClientError::AccountUnknown`], if there is no account with the given id.
+#[cfg(feature = "zip-48")]
+pub(crate) fn expose_internal_addresses<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction,
+    params: &P,
+    gap_limits: &GapLimits,
+    account_id: AccountRef,
+    addresses: &[TransparentAddress],
+) -> Result<Vec<Option<NonHardenedChildIndex>>, SqliteClientError> {
+    let key_scope = TransparentKeyScope::INTERNAL;
+    let encoded_scope = KeyScope::try_from(key_scope)?.encode();
+    let chain_tip = chain_tip_height(conn)?.ok_or(SqliteClientError::ChainHeightUnknown)?;
+    let RecognizedInternalAddresses { indices, untracked } =
+        recognize_internal_addresses(conn, params, gap_limits, account_id, addresses)?;
+
+    if !untracked.is_empty() {
+        store_address_range(conn, params, account_id, key_scope, untracked.clone())?;
+        // An address newly tracked here may have been used in a transaction that the wallet
+        // observed before; if so, the gap of the account moves and is filled again.
+        if let ReconcileOutcome::AddressesUsed(_) =
+            observations::reconcile_address_range(conn, params, gap_limits, &untracked)?
+        {
+            generate_gap_addresses(
+                conn,
+                params,
+                gap_limits,
+                account_id,
+                key_scope,
+                UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
+                false,
+            )?;
+        }
+    }
+
+    let exposed_ptr = Rc::new(
+        indices
+            .iter()
+            .flatten()
+            .map(|index| Value::Integer(i64::from(index.index())))
+            .collect::<Vec<_>>(),
+    );
+    conn.execute(
+        "UPDATE addresses
+         SET exposed_at_height = MIN(IFNULL(exposed_at_height, :height), :height)
+         WHERE account_id = :account_id
+         AND key_scope = :key_scope
+         AND transparent_child_index IN rarray(:indices)",
+        named_params![
+            ":height": u32::from(chain_tip),
+            ":account_id": account_id.0,
+            ":key_scope": encoded_scope,
+            ":indices": &exposed_ptr,
+        ],
+    )?;
+
+    Ok(indices)
 }
 
 /// Returns a vector with the next `n` previously unreserved transparent addresses for the given
@@ -671,31 +978,23 @@ pub(crate) fn reserve_next_n_addresses<P: consensus::Parameters>(
         },
     )?;
 
-    // When `transparent-key-import` is disabled, `TransparentAddressSource` has only the
-    // `Derived` variant, so the `if let` below is irrefutable; silence that conditional
-    // lint rather than restructuring the match.
-    #[cfg_attr(
-        not(feature = "transparent-key-import"),
-        allow(irrefutable_let_patterns)
-    )]
     Ok(addresses_to_reserve
         .into_iter()
         .map(|(id, addr, meta)| {
-            if let TransparentAddressSource::Derived { address_index, .. } = meta.source() {
-                (
-                    id,
-                    addr,
-                    meta.with_exposure_at(
-                        current_chain_tip,
-                        GapMetadata::InGap {
-                            gap_position: address_index.index().saturating_sub(gap_start.index()),
-                            gap_limit,
-                        },
-                    ),
-                )
-            } else {
-                unreachable!("gap addresses are always produced by derivation");
-            }
+            let address_index = meta
+                .address_index()
+                .expect("gap addresses are always produced by derivation");
+            (
+                id,
+                addr,
+                meta.with_exposure_at(
+                    current_chain_tip,
+                    GapMetadata::InGap {
+                        gap_position: address_index.index().saturating_sub(gap_start.index()),
+                        gap_limit,
+                    },
+                ),
+            )
         })
         .collect())
 }
@@ -749,6 +1048,9 @@ pub(crate) fn generate_address_range_internal<P: consensus::Parameters>(
     range_to_store: Range<NonHardenedChildIndex>,
     require_key: bool,
 ) -> Result<(), SqliteClientError> {
+    if !derives_addresses(conn, account_id, account_uivk)? {
+        return Ok(());
+    }
     let address_list = generate_address_list(
         account_uivk,
         account_ufvk,
@@ -915,8 +1217,16 @@ pub(crate) fn store_address_range<P: consensus::Parameters>(
 /// pool: i.e., a recevier for each data item in the account's UFVK or UIVK where the transparent
 /// child index is valid.
 ///
+/// Each window of addresses is checked against previously observed transaction involvement, and a
+/// window in which that check finds an address used moves the gap, so a further window is derived
+/// and checked in turn. This mirrors [`generate_gap_addresses`], which imposes the same obligation
+/// on every storage backend; the gap start is read afresh each round and must strictly increase
+/// for the next round to run, so the number of rounds is bounded by the finite non-hardened child
+/// index space.
+///
 /// [`WalletWrite::get_next_available_address`]: zcash_client_backend::data_api::WalletWrite::get_next_available_address
 /// [`WalletWrite::get_address_for_index`]: zcash_client_backend::data_api::WalletWrite::get_address_for_index
+/// [`generate_gap_addresses`]: zcash_keys::keys::transparent::gap_limits::generate_gap_addresses
 pub(crate) fn generate_gap_addresses<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
@@ -930,30 +1240,94 @@ pub(crate) fn generate_gap_addresses<P: consensus::Parameters>(
         AddressGenerationError::UnsupportedTransparentKeyScope(key_scope),
     )?;
 
-    if let Some(gap_start) = find_gap_start(conn, account_id, key_scope, gap_limit)? {
-        generate_address_range(
-            conn,
-            params,
-            account_id,
+    let account =
+        get_account_internal(conn, params, account_id)?.ok_or(SqliteClientError::AccountUnknown)?;
+    if !derives_addresses(conn, account_id, &account.uivk())? {
+        return Ok(());
+    }
+
+    let mut highest_used: Option<NonHardenedChildIndex> = None;
+    while let Some(gap_start) = find_gap_start(conn, account_id, key_scope, gap_limit)? {
+        // Reconciliation reported an address used at or beyond this gap start, so the stored
+        // addresses disagree with it. Deriving a window that overlaps the previous one could
+        // repeat forever, so stop here; that window has already been stored and checked.
+        if highest_used.is_some_and(|used| gap_start <= used) {
+            break;
+        }
+
+        let address_list = generate_address_list(
+            &account.uivk(),
+            account.ufvk(),
             key_scope,
             request,
             gap_start..gap_start.saturating_add(gap_limit),
             require_key,
         )?;
+        store_address_range(conn, params, account_id, key_scope, address_list.clone())?;
+
+        match observations::reconcile_address_range(conn, params, gap_limits, &address_list)? {
+            ReconcileOutcome::Unchanged => break,
+            ReconcileOutcome::AddressesUsed(highest) => highest_used = Some(highest),
+        }
     }
 
     Ok(())
 }
 
-/// Finds the wallet addresses that are involved with the given transaction, and regenerates the gap
-/// limit worth of addresses as appropriate for each key scope.
-pub(crate) fn update_gap_limits<P: consensus::Parameters>(
+/// Checks the involvement index against the wallet's address book over the given scope, and
+/// extends each account's transparent address gap if that check found an address used.
+///
+/// This is the entry point for account creation, standalone receiver import, explicit address
+/// generation, shielded address discovery, and the index's backfill. [`generate_gap_addresses`]
+/// reconciles the windows it derives itself and reaches a fixpoint, so extending every account's
+/// gap here lets a discovery cascade as far as it should.
+pub(crate) fn reconcile_and_extend_gaps<P: consensus::Parameters>(
     conn: &rusqlite::Transaction,
     params: &P,
     gap_limits: &GapLimits,
+    scope: observations::ReconcileScope<'_>,
+) -> Result<(), SqliteClientError> {
+    if observations::reconcile_observations(conn, params, gap_limits, scope)?.is_empty() {
+        return Ok(());
+    }
+
+    let mut stmt = conn.prepare("SELECT id FROM accounts")?;
+    let account_ids = stmt
+        .query_map([], |row| row.get::<_, i64>(0).map(AccountRef))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for account_id in account_ids {
+        for key_scope in [
+            TransparentKeyScope::EXTERNAL,
+            TransparentKeyScope::INTERNAL,
+            TransparentKeyScope::EPHEMERAL,
+        ] {
+            generate_gap_addresses(
+                conn,
+                params,
+                gap_limits,
+                account_id,
+                key_scope,
+                UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require),
+                false,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Records that each wallet address involved with the given transaction was exposed no later than
+/// `observation_height`, returning the account and key scope of each.
+///
+/// The exposure height is lowered, never raised, so that a transaction re-mined at a lower height
+/// by a reorg moves it back.
+fn mark_addresses_involved(
+    conn: &rusqlite::Transaction,
     txid: TxId,
     observation_height: BlockHeight,
-) -> Result<(), SqliteClientError> {
+) -> Result<Vec<(AccountRef, KeyScope)>, SqliteClientError> {
     let mut scopes_query = conn.prepare_cached(
         "SELECT tro.address_id, a.account_id, a.key_scope
          FROM transparent_received_outputs tro
@@ -969,14 +1343,13 @@ pub(crate) fn update_gap_limits<P: consensus::Parameters>(
          WHERE t.txid = :txid",
     )?;
 
+    let mut involved = vec![];
     let mut rows = scopes_query.query(named_params! {":txid": txid.as_ref() })?;
     while let Some(row) = rows.next()? {
         let addr_id: i64 = row.get("address_id")?;
         let account_id = AccountRef(row.get("account_id")?);
         let key_scope = KeyScope::decode(row.get("key_scope")?)?;
 
-        // Update the exposure height for the address, in case the transaction was mined at a lower
-        // height than the existing exposure height due to a reorg.
         conn.execute(
             "UPDATE addresses
              SET exposed_at_height = MIN(
@@ -990,6 +1363,22 @@ pub(crate) fn update_gap_limits<P: consensus::Parameters>(
             ],
         )?;
 
+        involved.push((account_id, key_scope));
+    }
+
+    Ok(involved)
+}
+
+/// Finds the wallet addresses that are involved with the given transaction, and regenerates the gap
+/// limit worth of addresses as appropriate for each key scope.
+pub(crate) fn update_gap_limits<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction,
+    params: &P,
+    gap_limits: &GapLimits,
+    txid: TxId,
+    observation_height: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    for (account_id, key_scope) in mark_addresses_involved(conn, txid, observation_height)? {
         if let Some(t_key_scope) = <Option<TransparentKeyScope>>::from(key_scope) {
             generate_gap_addresses(
                 conn,
@@ -1096,82 +1485,6 @@ pub(crate) fn utxo_query_height(
     }
 }
 
-/// Returns the wallet accounts that contributed inputs to the transaction with the
-/// given internal id, paired with the total value each account contributed. Results
-/// are ordered by total contributed value descending; ties are broken in favor of
-/// the account whose oldest contributed input has the lowest mined height (with
-/// unmined inputs sorting last), then by `accounts.id`.
-///
-/// The inner `UNION ALL` must carry one branch per pool in which the wallet can record a
-/// received output: transparent, Sapling, Orchard, and Ironwood. A missing branch does not
-/// produce an error, it silently under-counts the accounts that funded the transaction, so
-/// a pool added to the schema without a branch here changes which account this reports.
-///
-/// The pools are enumerated here rather than read from the cross-pool `v_received_outputs`
-/// view because that view has to be materialized in full to be joined by output id, which
-/// scans every received-note table. This query is run once per candidate output, so it is
-/// written to be satisfied from the spend tables' `transaction_id` indexes instead.
-fn list_funding_accounts(
-    conn: &rusqlite::Connection,
-    creating_tx_id: i64,
-) -> Result<Vec<(AccountUuid, Zatoshis)>, SqliteClientError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT a.uuid, contribs.total_value
-         FROM accounts a
-         JOIN (
-             SELECT account_id,
-                    SUM(value) AS total_value,
-                    MIN(IFNULL(mined_height, 0x7FFFFFFF)) AS oldest_mined
-             FROM (
-                 SELECT tro.account_id, tro.value_zat AS value, t.mined_height AS mined_height
-                 FROM transparent_received_outputs tro
-                 JOIN transparent_received_output_spends tros
-                   ON tros.transparent_received_output_id = tro.id
-                 JOIN transactions t ON t.id_tx = tro.transaction_id
-                 WHERE tros.transaction_id = :creating_tx_id
-                 UNION ALL
-                 SELECT srn.account_id, srn.value, t.mined_height
-                 FROM sapling_received_notes srn
-                 JOIN sapling_received_note_spends srns
-                   ON srns.sapling_received_note_id = srn.id
-                 JOIN transactions t ON t.id_tx = srn.transaction_id
-                 WHERE srns.transaction_id = :creating_tx_id
-                 UNION ALL
-                 SELECT orn.account_id, orn.value, t.mined_height
-                 FROM orchard_received_notes orn
-                 JOIN orchard_received_note_spends orns
-                   ON orns.orchard_received_note_id = orn.id
-                 JOIN transactions t ON t.id_tx = orn.transaction_id
-                 WHERE orns.transaction_id = :creating_tx_id
-                 UNION ALL
-                 SELECT irn.account_id, irn.value, t.mined_height
-                 FROM ironwood_received_notes irn
-                 JOIN ironwood_received_note_spends irns
-                   ON irns.ironwood_received_note_id = irn.id
-                 JOIN transactions t ON t.id_tx = irn.transaction_id
-                 WHERE irns.transaction_id = :creating_tx_id
-             )
-             GROUP BY account_id
-         ) contribs ON contribs.account_id = a.id
-         ORDER BY contribs.total_value DESC, contribs.oldest_mined ASC, a.id ASC",
-    )?;
-
-    stmt.query_and_then(
-        named_params![":creating_tx_id": creating_tx_id],
-        |row| -> Result<(AccountUuid, Zatoshis), SqliteClientError> {
-            let account = AccountUuid(row.get(0)?);
-            let raw_value: i64 = row.get(1)?;
-            let value = Zatoshis::from_nonnegative_i64(raw_value).map_err(|_| {
-                SqliteClientError::CorruptedData(format!(
-                    "Invalid funding contribution value: {raw_value}"
-                ))
-            })?;
-            Ok((account, value))
-        },
-    )?
-    .collect()
-}
-
 fn to_unspent_transparent_output(
     conn: &rusqlite::Connection,
     row: &Row,
@@ -1194,7 +1507,7 @@ fn to_unspent_transparent_output(
     // `WalletTransparentOutput` records at most a single funding account; when
     // multiple wallet accounts contributed inputs to the creating transaction we
     // pick the largest contributor.
-    let funding_account = list_funding_accounts(conn, creating_tx_id)?
+    let funding_account = crate::wallet::attribution::list_funding_accounts(conn, creating_tx_id)?
         .into_iter()
         .next()
         .map(|(account, _)| account);
@@ -1421,6 +1734,10 @@ fn spendable_transparent_outputs_query<P: consensus::Parameters>(
                 accounts.uuid AS account_uuid,
                 u.transaction_id AS creating_tx_id,
                 addresses.imported_transparent_receiver_script,
+                addresses.transparent_child_index,
+                CASE WHEN accounts.p2sh_ivk_item_cache IS NOT NULL THEN accounts.ufvk END
+                    AS account_ufvk,
+                accounts.p2sh_ivk_item_cache IS NOT NULL AS has_p2sh_item,
                 t.mined_height AS received_height
          FROM transparent_received_outputs u
          JOIN transactions t ON t.id_tx = u.transaction_id
@@ -1557,7 +1874,7 @@ pub(crate) fn get_spendable_transparent_outputs_for_addresses<P: consensus::Para
     let addresses_ptr = Rc::new(address_values);
 
     let target_height_arg = u32::from(target_height);
-    let min_value = u64::from(zip317::MARGINAL_FEE);
+    let min_value = u64::from(zip317::marginal_fee(params, target_height.into()));
     let overridable_owners = overridable_owners_rarray(lock_filter);
     let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":addresses", &addresses_ptr),
@@ -1570,22 +1887,130 @@ pub(crate) fn get_spendable_transparent_outputs_for_addresses<P: consensus::Para
 
     let mut rows = stmt_utxos.query(&sql_params[..])?;
 
+    let mut p2sh_items = P2shItemCache::new();
     let mut utxos = Vec::<WalletTransparentOutput<_>>::new();
     while let Some(row) = rows.next()? {
-        let mut output = to_unspent_transparent_output(conn, row)?;
-        // If the address has a redeem script, compute the known input size for fee
-        // estimation so that the ZIP 317 fee calculator can handle P2SH inputs.
-        if let Ok(Some(rs_bytes)) =
-            row.get::<_, Option<Vec<u8>>>("imported_transparent_receiver_script")
-            && let Ok(from_chain) = script::FromChain::parse(&script::Code(rs_bytes))
-            && let Some(input_size) = transparent::builder::p2sh_input_serialized_len(&from_chain)
-        {
-            output = output.with_known_input_size(input_size);
-        }
-        utxos.push(output);
+        let output = to_unspent_transparent_output(conn, row)?;
+        utxos.push(with_p2sh_input_size(params, row, output, &mut p2sh_items)?);
     }
 
     Ok(utxos)
+}
+
+/// The P2SH viewing key items of the accounts whose outputs a query returns, each decoded
+/// from the account's UFVK at most once.
+type P2shItemCache = HashMap<AccountUuid, P2shFullViewingKey>;
+
+/// Returns `output`, read from `row` of a [`spendable_transparent_outputs_query`], with the
+/// serialized size of an input that spends it, if the output was received at a P2SH address
+/// whose redeem script the wallet knows: an imported standalone script, or the script that the
+/// P2SH viewing key item of a ZIP 48 account derives for the address.
+///
+/// The size stays unknown for a redeem script that has no known input size.
+///
+/// Returns:
+/// - [`SqliteClientError::UnparsableRedeemScript`] if the stored redeem script cannot be
+///   parsed.
+/// - [`SqliteClientError::Zip48Address`] if the redeem script of a ZIP 48 address cannot be
+///   derived.
+fn with_p2sh_input_size<P: consensus::Parameters>(
+    params: &P,
+    row: &Row,
+    output: WalletTransparentOutput<AccountUuid>,
+    p2sh_items: &mut P2shItemCache,
+) -> Result<WalletTransparentOutput<AccountUuid>, SqliteClientError> {
+    let redeem_script =
+        match row.get::<_, Option<Vec<u8>>>("imported_transparent_receiver_script")? {
+            Some(rs_bytes) => Some(
+                script::FromChain::parse(&script::Code(rs_bytes))
+                    .map_err(SqliteClientError::UnparsableRedeemScript)?,
+            ),
+            None => zip48_redeem_script(params, row, output.recipient_address(), p2sh_items)?,
+        };
+
+    Ok(
+        match redeem_script.as_ref().and_then(p2sh_input_serialized_len) {
+            Some(input_size) => output.with_known_input_size(input_size),
+            None => output,
+        },
+    )
+}
+
+/// Returns the redeem script of the ZIP 48 address at which the output of `row` was received,
+/// or `None` if the receiving account has no P2SH viewing key item or the address is
+/// standalone.
+///
+/// Returns [`SqliteClientError::Zip48Address`] if the account's P2SH viewing key item cannot be
+/// read, or if the script derived for the address's scope and index does not commit to
+/// `address`.
+fn zip48_redeem_script<P: consensus::Parameters>(
+    params: &P,
+    row: &Row,
+    address: &TransparentAddress,
+    p2sh_items: &mut P2shItemCache,
+) -> Result<Option<script::FromChain>, SqliteClientError> {
+    let Some(key_scope) = KeyScope::decode(row.get("key_scope")?)?.as_transparent() else {
+        return Ok(None);
+    };
+    let derivation = AddressDerivation::from_p2sh_item_presence(row.get("has_p2sh_item")?);
+    let Some(scope) = derivation
+        .zip32_scope(key_scope)
+        .map_err(|_| SqliteClientError::UnsupportedStoredAddressScope(key_scope))?
+    else {
+        return Ok(None);
+    };
+
+    let address_index = row
+        .get::<_, Option<u32>>("transparent_child_index")?
+        .and_then(NonHardenedChildIndex::from_index)
+        .ok_or(SqliteClientError::Zip48Address(
+            Zip48AddressError::InvalidChildIndex(*address),
+        ))?;
+
+    let account_uuid = AccountUuid(row.get("account_uuid")?);
+    let p2sh_item = match p2sh_items.entry(account_uuid) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => entry.insert(decode_p2sh_item(
+            params,
+            account_uuid,
+            row.get("account_ufvk")?,
+        )?),
+    };
+
+    let (derived_address, redeem_script) = p2sh_item.derive_address(scope, address_index);
+    if &derived_address != address {
+        return Err(SqliteClientError::Zip48Address(
+            Zip48AddressError::DerivationMismatch(*address),
+        ));
+    }
+    Ok(Some(redeem_script.weaken()))
+}
+
+/// Returns the P2SH viewing key item of the account `account_uuid`, decoded from its stored
+/// UFVK encoding `ufvk`.
+///
+/// Returns [`SqliteClientError::Zip48Address`] if the UFVK is absent or cannot be decoded, or
+/// if it has no P2SH viewing key item.
+fn decode_p2sh_item<P: consensus::Parameters>(
+    params: &P,
+    account_uuid: AccountUuid,
+    ufvk: Option<String>,
+) -> Result<P2shFullViewingKey, SqliteClientError> {
+    let ufvk = ufvk.ok_or(SqliteClientError::Zip48Address(
+        Zip48AddressError::MissingViewingKey(account_uuid),
+    ))?;
+    UnifiedFullViewingKey::decode(params, &ufvk)
+        .map_err(|e| {
+            SqliteClientError::Zip48Address(Zip48AddressError::UnparsableViewingKey(
+                account_uuid,
+                e,
+            ))
+        })?
+        .p2sh()
+        .cloned()
+        .ok_or(SqliteClientError::Zip48Address(
+            Zip48AddressError::MissingP2shItem(account_uuid),
+        ))
 }
 
 /// Returns the spendable transparent outputs received by the given `account` whose total
@@ -1680,7 +2105,7 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
 
     let account_uuid = account.0;
     let target_height_arg = u32::from(target_height);
-    let min_value = u64::from(zip317::MARGINAL_FEE);
+    let min_value = u64::from(zip317::marginal_fee(params, target_height.into()));
     let has_address_allow_list = address_allow_list.is_some();
     let overridable_owners = overridable_owners_rarray(lock_filter);
     let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
@@ -1696,6 +2121,7 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
 
     let mut rows = stmt_utxos.query(&sql_params[..])?;
 
+    let mut p2sh_items = P2shItemCache::new();
     let mut utxos = Vec::<WalletTransparentOutput<_>>::new();
     let mut accumulated_value: u64 = 0;
     // Running total of the serialized size of the transparent inputs gathered so far.
@@ -1712,7 +2138,14 @@ pub(crate) fn select_spendable_transparent_outputs<P: consensus::Parameters>(
             break;
         }
 
-        let output = to_unspent_transparent_output(conn, row)?;
+        // `propose_transfer` gathers the inputs of a ZIP 48 account here, so the size of a
+        // ZIP 48 input must be known here, as it is for a standalone P2SH input.
+        let output = with_p2sh_input_size(
+            params,
+            row,
+            to_unspent_transparent_output(conn, row)?,
+            &mut p2sh_items,
+        )?;
 
         // If we have a target bound, stop once the post-fee accumulated value reaches it.
         if let Some(target) = target_zat {
@@ -1770,6 +2203,8 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
         u32::from(confirmations_policy.untrusted())
     };
 
+    let uneconomic_threshold = zip317::marginal_fee(params, target_height.into());
+
     let mut result = HashMap::new();
 
     let mut stmt_address_balances = conn.prepare(&format!(
@@ -1803,7 +2238,7 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
         let key_origin = KeyScope::decode(key_scope_code)?.as_key_origin();
 
         let entry = result.entry(taddr).or_insert((key_origin, Balance::ZERO));
-        if value <= zip317::MARGINAL_FEE {
+        if value <= uneconomic_threshold {
             entry.1.add_uneconomic_value(value)?;
         } else if is_locked_at(lock_expiry_height, target_height) {
             entry.1.add_locked_value(value)?;
@@ -1862,7 +2297,7 @@ pub(crate) fn get_transparent_balances<P: consensus::Parameters>(
             let key_origin = KeyScope::decode(key_scope_code)?.as_key_origin();
 
             let entry = result.entry(taddr).or_insert((key_origin, Balance::ZERO));
-            if value <= zip317::MARGINAL_FEE {
+            if value <= uneconomic_threshold {
                 entry.1.add_uneconomic_value(value)?;
             } else {
                 entry.1.add_spendable_value(value)?;
@@ -1888,6 +2323,8 @@ pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
     } else {
         u32::from(confirmations_policy.untrusted())
     };
+
+    let uneconomic_threshold = zip317::marginal_fee(params, target_height.into());
 
     let mut stmt_account_spendable_balances = conn.prepare(&format!(
         "SELECT accounts.uuid, u.lock_expiry_height, SUM(u.value_zat),
@@ -1927,7 +2364,7 @@ pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
             .or_insert(AccountBalance::ZERO);
         if is_coinbase {
             balance.with_unshielded_coinbase_balance_mut(|bal| {
-                if value <= zip317::MARGINAL_FEE {
+                if value <= uneconomic_threshold {
                     bal.add_uneconomic_value(value)
                 } else if is_locked_at(lock_expiry_height, target_height) {
                     // A locked coinbase output (selected by an in-flight shielding
@@ -1944,7 +2381,7 @@ pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
             })?;
         } else {
             balance.with_unshielded_regular_balance_mut(|bal| {
-                if value <= zip317::MARGINAL_FEE {
+                if value <= uneconomic_threshold {
                     bal.add_uneconomic_value(value)
                 } else if is_locked_at(lock_expiry_height, target_height) {
                     bal.add_locked_value(value)
@@ -2001,7 +2438,7 @@ pub(crate) fn add_transparent_account_balances<P: consensus::Parameters>(
             let is_coinbase: bool = row.get("is_coinbase")?;
 
             let add_pending = |bal: &mut Balance| {
-                if value <= zip317::MARGINAL_FEE {
+                if value <= uneconomic_threshold {
                     bal.add_uneconomic_value(value)
                 } else if is_locked_at(lock_expiry_height, target_height) {
                     bal.add_locked_value(value)
@@ -2051,6 +2488,14 @@ pub(crate) fn mark_transparent_utxo_spent(
 
     // Since we know that the output is spent, we no longer need to search for
     // it to find out if it has been spent.
+    //
+    // Both paths that record a received output — `observations::reconcile_output` and
+    // `zcash_client_backend`'s `put_received_transparent_output` — queue the outpoint for spend
+    // detection AFTER `put_transparent_output` returns, so an entry this deletes on their behalf
+    // is put back. That ordering is load-bearing. A spend known only by locator gives the
+    // spending transaction a row carrying no transaction data, and this queue is the only thing
+    // that goes on to ask for it; the data is what supplies the transaction's own outputs their
+    // funding account. Queueing before the output is stored would drop the request silently.
     let mut stmt_remove_spend_detection = conn.prepare_cached(
         "DELETE FROM transparent_spend_search_queue
          WHERE output_index = :prevout_idx
@@ -2179,6 +2624,7 @@ pub(crate) fn put_received_transparent_utxo<P: consensus::Parameters>(
         output,
         BlockHeight::from(observed_height),
         true,
+        GapAdvance::Immediate,
     )
 }
 
@@ -2513,163 +2959,202 @@ pub(crate) fn get_transparent_address_metadata<P: consensus::Parameters>(
     account_uuid: AccountUuid,
     address: &TransparentAddress,
 ) -> Result<Option<TransparentAddressMetadata>, SqliteClientError> {
-    let address_str = address.encode(params);
-    let addr_meta = conn
-        .query_row(
-            "SELECT
-                account_id,
-                diversifier_index_be,
-                key_scope,
-                imported_transparent_receiver_pubkey,
-                exposed_at_height,
-                transparent_receiver_next_check_time,
-                imported_transparent_receiver_script
-             FROM addresses
-             JOIN accounts ON addresses.account_id = accounts.id
-             WHERE accounts.uuid = :account_uuid
-             AND cached_transparent_receiver_address = :address",
-            named_params![":account_uuid": account_uuid.0, ":address": &address_str],
+    let mut metadata = get_transparent_addresses_metadata(
+        conn,
+        params,
+        gap_limits,
+        account_uuid,
+        core::slice::from_ref(address),
+    )?;
+    // The list holds one entry, for `address`.
+    Ok(metadata.pop().flatten())
+}
+
+/// Returns the metadata of each of the given receivers of the account, in order, or `None` for a
+/// receiver that the account does not track.
+pub(crate) fn get_transparent_addresses_metadata<P: consensus::Parameters>(
+    conn: &rusqlite::Connection,
+    params: &P,
+    gap_limits: &GapLimits,
+    account_uuid: AccountUuid,
+    addresses: &[TransparentAddress],
+) -> Result<Vec<Option<TransparentAddressMetadata>>, SqliteClientError> {
+    let encoded_addresses = addresses
+        .iter()
+        .map(|address| address.encode(params))
+        .collect::<Vec<_>>();
+    let addresses_ptr = Rc::new(
+        encoded_addresses
+            .iter()
+            .cloned()
+            .map(Value::Text)
+            .collect::<Vec<_>>(),
+    );
+    let mut stmt = conn.prepare_cached(
+        "SELECT
+            cached_transparent_receiver_address,
+            account_id,
+            diversifier_index_be,
+            key_scope,
+            imported_transparent_receiver_pubkey,
+            exposed_at_height,
+            transparent_receiver_next_check_time,
+            imported_transparent_receiver_script,
+            accounts.p2sh_ivk_item_cache IS NOT NULL AS has_p2sh_item
+         FROM addresses
+         JOIN accounts ON addresses.account_id = accounts.id
+         WHERE accounts.uuid = :account_uuid
+         AND cached_transparent_receiver_address IN rarray(:addresses)",
+    )?;
+    let tracked = stmt
+        .query_and_then(
+            named_params![":account_uuid": account_uuid.0, ":addresses": &addresses_ptr],
             |row| {
-                let account_id = row.get("account_id").map(AccountRef)?;
-                let scope_code = row.get("key_scope")?;
-
-                let next_check_time = row
-                    .get::<_, Option<i64>>("transparent_receiver_next_check_time")?
-                    .map(decode_epoch_seconds)
-                    .transpose()
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-
-                Ok(KeyScope::decode(scope_code).and_then(|key_scope| {
-                    let address_index = address_index_from_diversifier_index_be(row.get("diversifier_index_be")?)?;
-                    let exposed_at_height = row.get::<_, Option<u32>>("exposed_at_height")?.map(BlockHeight::from);
-
-                    match key_scope.as_transparent().zip(address_index) {
-                        Some((t_key_scope, address_index)) => {
-                            let exposure = exposed_at_height.map_or(
-                                Ok::<_, SqliteClientError>(Exposure::Unknown),
-                                |at_height| {
-                                    let gap_metadata = match gap_limits.limit_for(t_key_scope) {
-                                        None => GapMetadata::DerivationUnknown,
-                                        Some(gap_limit) => {
-                                            find_gap_start(conn, account_id, t_key_scope, gap_limit)?.map_or(
-                                                GapMetadata::GapRecoverable { gap_limit },
-                                                |gap_start| {
-                                                    if let Some(gap_position) = address_index.index().checked_sub(gap_start.index()) {
-                                                        GapMetadata::InGap {
-                                                            gap_position,
-                                                            gap_limit,
-                                                        }
-                                                    } else {
-                                                        GapMetadata::GapRecoverable { gap_limit }
-                                                    }
-                                                }
-                                            )
-                                        }
-                                    };
-
-                                    Ok(Exposure::Exposed {
-                                        at_height,
-                                        gap_metadata
-                                    })
-                                }
-                            )?;
-
-                            Ok(TransparentAddressMetadata::derived(
-                                t_key_scope,
-                                address_index,
-                                exposure,
-                                next_check_time
-                            ))
-                        }
-                        None => {
-                            let _imported_transparent_receiver_script_bytes: Option<Vec<u8>> = row.get("imported_transparent_receiver_script")?;
-                            let _pubkey_bytes = row.get::<_, Option<Vec<u8>>>("imported_transparent_receiver_pubkey")?;
-
-                            let _standalone_exposure = exposed_at_height.map_or(
-                                Exposure::Unknown,
-                                |at_height| Exposure::Exposed {
-                                    at_height,
-                                    gap_metadata: GapMetadata::DerivationUnknown
-                                }
-                            );
-
-                            #[cfg(feature = "transparent-key-import")]
-                            {
-                                if let Some(ref rs_bytes) = _imported_transparent_receiver_script_bytes {
-
-                                    let imported_transparent_receiver_script =
-                                        script::Redeem::parse(&Code(rs_bytes.clone())).map_err(|e| {
-                                            SqliteClientError::CorruptedData(format!(
-                                                "Invalid redeem script: {e:?}"
-                                            ))
-                                        })?;
-
-                                    Ok(TransparentAddressMetadata::standalone_script(
-                                        imported_transparent_receiver_script,
-                                        _standalone_exposure,
-                                        next_check_time,
-                                    ))
-                                } else if let Some(ref pubkey_bytes_vec) = _pubkey_bytes {
-                                    let pubkey_bytes = PublicKeyBytes::try_from(pubkey_bytes_vec.clone()).map_err(|_| {
-                                        SqliteClientError::CorruptedData(
-                                            "imported_transparent_receiver_pubkey must be 33 bytes in length".to_string()
-                                        )
-                                    })?;
-                                    let pubkey = secp256k1::PublicKey::from_bytes(pubkey_bytes)?;
-
-                                    Ok(TransparentAddressMetadata::standalone_p2pkh(
-                                        pubkey,
-                                        _standalone_exposure,
-                                        next_check_time,
-                                    ))
-                                } else {
-                                    // A Foreign row with neither imported-material column set
-                                    // is an address imported without key material.
-                                    Ok(TransparentAddressMetadata::standalone_address(
-                                        _standalone_exposure,
-                                        next_check_time,
-                                    ))
-                                }
-                            }
-
-                            #[cfg(not(feature = "transparent-key-import"))]
-                            {
-                                if _pubkey_bytes.is_some() || _imported_transparent_receiver_script_bytes.is_some() {
-                                    Err(SqliteClientError::CorruptedData(
-                                        "standalone imported transparent addresses are not supported by this build of `zcash_client_sqlite`".to_string()
-                                    ))
-                                } else {
-                                    Err(SqliteClientError::CorruptedData(
-                                        "imported_transparent_receiver_pubkey or imported_transparent_receiver_script must be set for \"standalone\" transparent addresses".to_string()
-                                    ))
-                                }
-                            }
-                        }
-                    }
-                }))
+                let metadata = address_metadata_from_row(conn, gap_limits, row)?;
+                Ok::<_, SqliteClientError>((row.get::<_, String>(0)?, metadata))
             },
-        )
-        .optional()?
+        )?
+        .collect::<Result<HashMap<_, _>, _>>()?;
+
+    // The legacy transparent address of the account, which the wallet may not track; it is
+    // needed only for an address that the wallet does not track.
+    let legacy_address = if encoded_addresses
+        .iter()
+        .any(|encoded| !tracked.contains_key(encoded))
+    {
+        get_legacy_transparent_address(params, conn, account_uuid)?
+    } else {
+        None
+    };
+    Ok(addresses
+        .iter()
+        .zip(&encoded_addresses)
+        .map(|(address, encoded)| match tracked.get(encoded) {
+            Some(metadata) => Some(metadata.clone()),
+            None => match legacy_address {
+                Some((legacy_taddr, address_index)) if &legacy_taddr == address => {
+                    Some(TransparentAddressMetadata::derived(
+                        Scope::External.into(),
+                        address_index,
+                        Exposure::CannotKnow,
+                        None,
+                    ))
+                }
+                _ => None,
+            },
+        })
+        .collect())
+}
+
+/// Returns the metadata of the address of `row`, which selects the columns of the `addresses`
+/// table that it reads, and `has_p2sh_item` for its account.
+fn address_metadata_from_row(
+    conn: &rusqlite::Connection,
+    gap_limits: &GapLimits,
+    row: &Row,
+) -> Result<TransparentAddressMetadata, SqliteClientError> {
+    let account_id = row.get("account_id").map(AccountRef)?;
+    let scope_code = row.get("key_scope")?;
+    let derivation = AddressDerivation::from_p2sh_item_presence(row.get("has_p2sh_item")?);
+
+    let next_check_time = row
+        .get::<_, Option<i64>>("transparent_receiver_next_check_time")?
+        .map(decode_epoch_seconds)
         .transpose()?;
 
-    if addr_meta.is_some() {
-        return Ok(addr_meta);
-    }
+    KeyScope::decode(scope_code).and_then(|key_scope| {
+        let address_index =
+            address_index_from_diversifier_index_be(row.get("diversifier_index_be")?)?;
+        let exposed_at_height = row
+            .get::<_, Option<u32>>("exposed_at_height")?
+            .map(BlockHeight::from);
 
-    if let Some((legacy_taddr, address_index)) =
-        get_legacy_transparent_address(params, conn, account_uuid)?
-        && &legacy_taddr == address
-    {
-        let metadata = TransparentAddressMetadata::derived(
-            Scope::External.into(),
-            address_index,
-            Exposure::CannotKnow,
-            None,
-        );
-        return Ok(Some(metadata));
-    }
+        match key_scope.as_transparent().zip(address_index) {
+            Some((t_key_scope, address_index)) => {
+                let exposure = exposed_at_height.map_or(
+                    Ok::<_, SqliteClientError>(Exposure::Unknown),
+                    |at_height| {
+                        let gap_metadata = match gap_limits.limit_for(t_key_scope) {
+                            None => GapMetadata::DerivationUnknown,
+                            Some(gap_limit) => {
+                                find_gap_start(conn, account_id, t_key_scope, gap_limit)?.map_or(
+                                    GapMetadata::GapRecoverable { gap_limit },
+                                    |gap_start| {
+                                        if let Some(gap_position) =
+                                            address_index.index().checked_sub(gap_start.index())
+                                        {
+                                            GapMetadata::InGap {
+                                                gap_position,
+                                                gap_limit,
+                                            }
+                                        } else {
+                                            GapMetadata::GapRecoverable { gap_limit }
+                                        }
+                                    },
+                                )
+                            }
+                        };
 
-    Ok(None)
+                        Ok(Exposure::Exposed {
+                            at_height,
+                            gap_metadata,
+                        })
+                    },
+                )?;
+
+                derivation.metadata(t_key_scope, address_index, exposure, next_check_time)
+            }
+            None => {
+                let _imported_transparent_receiver_script_bytes: Option<Vec<u8>> =
+                    row.get("imported_transparent_receiver_script")?;
+                let _pubkey_bytes =
+                    row.get::<_, Option<Vec<u8>>>("imported_transparent_receiver_pubkey")?;
+
+                let _standalone_exposure =
+                    exposed_at_height.map_or(Exposure::Unknown, |at_height| Exposure::Exposed {
+                        at_height,
+                        gap_metadata: GapMetadata::DerivationUnknown,
+                    });
+
+                #[cfg(feature = "transparent-key-import")]
+                {
+                    if let Some(ref rs_bytes) = _imported_transparent_receiver_script_bytes {
+                        let imported_transparent_receiver_script =
+                            script::Redeem::parse(&Code(rs_bytes.clone()))
+                                .map_err(SqliteClientError::UnparsableRedeemScript)?;
+
+                        Ok(TransparentAddressMetadata::standalone_script(
+                            imported_transparent_receiver_script,
+                            _standalone_exposure,
+                            next_check_time,
+                        ))
+                    } else if let Some(ref pubkey_bytes_vec) = _pubkey_bytes {
+                        let pubkey_bytes = PublicKeyBytes::try_from(pubkey_bytes_vec.clone())
+                            .map_err(|_| SqliteClientError::InvalidStoredPublicKeyLength)?;
+                        let pubkey = secp256k1::PublicKey::from_bytes(pubkey_bytes)?;
+
+                        Ok(TransparentAddressMetadata::standalone_p2pkh(
+                            pubkey,
+                            _standalone_exposure,
+                            next_check_time,
+                        ))
+                    } else {
+                        // A Foreign row with neither imported-material column set
+                        // is an address imported without key material.
+                        Ok(TransparentAddressMetadata::standalone_address(
+                            _standalone_exposure,
+                            next_check_time,
+                        ))
+                    }
+                }
+
+                #[cfg(not(feature = "transparent-key-import"))]
+                {
+                    Err(SqliteClientError::StandaloneAddressesNotSupported)
+                }
+            }
+        }
+    })
 }
 
 /// Attempts to determine the account that received the given transparent output.
@@ -2765,6 +3250,138 @@ pub(crate) fn get_receiver_accounts<P: consensus::Parameters>(
     Ok(receivers)
 }
 
+/// Lowers the birthday of the given account to `height`, and queues the range this widens for
+/// scanning. Does nothing if the account's birthday is already at or below `height`.
+///
+/// Involvement mined below an account's birthday means the birthday is wrong: the account was
+/// active earlier than the wallet was told, and every height floor derived from the birthday —
+/// including the range over which the wallet requests transparent address history — sits too
+/// high. Lowering the birthday moves all of them at once, so the birthday is set to `height`
+/// itself.
+///
+/// The range queued for scanning is clamped to Sapling activation, because activity earlier than
+/// the recorded birthday implies the account may have history in every pool over the widened
+/// range, but no shielded pool exists below activation for it to have history in. Every other
+/// writer to the scan queue anchors there for the same reason. Within that range the work is
+/// queued at [`ScanPriority::Historic`], and a range already recorded as scanned is queued again,
+/// because it was scanned without this account among the keys in use. The same reasoning covers a
+/// range recorded as [`ScanPriority::Ignored`], which is why the queued range runs up through
+/// [`widened_range_end`] rather than stopping at the previous birthday: lowering leaves no
+/// `Ignored` range between the new birthday and the previous one.
+///
+/// Where the queued range reaches into the chain-tip pruning window, queueing it leaves blocks of
+/// the window unscanned, and the lowered birthday can extend the window downward. The window's
+/// unscanned ranges are therefore given [`ScanPriority::Anchor`] priority afterwards, so that the
+/// wallet re-establishes a usable anchor before it continues the rest of the rescan.
+///
+/// The note commitment tree sizes stored alongside the birthday are the sizes as of the birthday
+/// height, and cannot be determined offline for a height the wallet has not scanned, so they are
+/// cleared. They inform the reporting of scan progress, which falls back to estimating from
+/// scanned block data when they are absent, and it is that data the queued rescan restores.
+pub(crate) fn lower_account_birthday<P: consensus::Parameters>(
+    conn: &rusqlite::Transaction<'_>,
+    params: &P,
+    account_uuid: AccountUuid,
+    height: BlockHeight,
+) -> Result<(), SqliteClientError> {
+    let current = conn
+        .query_row(
+            "SELECT birthday_height FROM accounts WHERE uuid = :uuid",
+            named_params! { ":uuid": account_uuid.expose_uuid() },
+            |row| row.get::<_, u32>(0).map(BlockHeight::from),
+        )
+        .optional()?;
+
+    let Some(current) = current.filter(|current| height < *current) else {
+        return Ok(());
+    };
+
+    conn.execute(
+        "UPDATE accounts
+         SET birthday_height = :height,
+             birthday_sapling_tree_size = NULL,
+             birthday_orchard_tree_size = NULL
+         WHERE uuid = :uuid AND birthday_height > :height",
+        named_params! {
+            ":height": u32::from(height),
+            ":uuid": account_uuid.expose_uuid(),
+        },
+    )?;
+
+    // In regtest the Sapling activation height may be unset; the genesis block is then the floor.
+    let activation = params
+        .activation_height(NetworkUpgrade::Sapling)
+        .unwrap_or_else(|| BlockHeight::from(0));
+    let queue_from = std::cmp::max(height, activation);
+
+    if queue_from < current {
+        let widened = queue_from..widened_range_end(conn, queue_from, current)?;
+        queue_rescan(conn, widened)?;
+
+        // This runs after the birthday update above, because the window's lower bound depends
+        // on the wallet birthday.
+        mark_anchor_priority_window(conn)?;
+    }
+
+    Ok(())
+}
+
+/// The exclusive upper bound of the range that lowering a birthday to `queue_from` must queue,
+/// given that the birthday previously sat at `previous`.
+///
+/// The bound is `previous`, extended over the [`ScanPriority::Ignored`] coverage that the range
+/// reaches, including an entry that begins at `previous` itself. An `Ignored` entry records blocks
+/// that the wallet skips because no account's keys reach them. Evidence that puts an account's
+/// birthday inside such an entry refutes that for the entry as a whole, so the entry is queued in
+/// full: were it queued only up to `previous`, the remainder would survive as `Ignored` coverage
+/// above the previous birthday, which [`suggest_scan_ranges`] never offers and which nothing
+/// afterwards revisits, because the birthday no longer sits above it.
+///
+/// [`suggest_scan_ranges`]: crate::wallet::scanning::suggest_scan_ranges
+fn widened_range_end(
+    conn: &rusqlite::Transaction<'_>,
+    queue_from: BlockHeight,
+    previous: BlockHeight,
+) -> Result<BlockHeight, SqliteClientError> {
+    let mut end = previous;
+
+    // Each round takes in the `Ignored` entries that the range now reaches; the bound rises
+    // strictly, and the queue is finite, so the loop terminates. A second round is reached only
+    // where `Ignored` entries lie adjacent to one another, which records one skipped region in
+    // more than one row.
+    while let Some(extended) = conn
+        .query_row(
+            "SELECT MAX(block_range_end) FROM scan_queue
+             WHERE priority = :ignored
+             AND block_range_start <= :end
+             AND block_range_end > :start",
+            named_params! {
+                ":ignored": priority_code(&ScanPriority::Ignored),
+                ":start": u32::from(queue_from),
+                ":end": u32::from(end),
+            },
+            |row| row.get::<_, Option<u32>>(0),
+        )?
+        .map(BlockHeight::from)
+        .filter(|extended| *extended > end)
+    {
+        end = extended;
+    }
+
+    Ok(end)
+}
+
+/// Whether recording a transparent output should also extend the gap of preallocated addresses
+/// for each key scope the containing transaction involves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GapAdvance {
+    /// Extend the gap as part of recording the output.
+    Immediate,
+    /// Leave the gap to the caller, which is already deriving successive gap windows and would
+    /// otherwise re-enter that process once per recognized output.
+    Deferred,
+}
+
 /// Add a transparent output relevant to this wallet to the database.
 ///
 /// `output_height` may be None if this is an ephemeral output from a
@@ -2777,6 +3394,7 @@ pub(crate) fn put_transparent_output<P: consensus::Parameters>(
     output: &WalletTransparentOutput<AccountUuid>,
     observation_height: BlockHeight,
     known_unspent: bool,
+    gap_advance: GapAdvance,
 ) -> Result<(AccountRef, AccountUuid, KeyScope, UtxoId), SqliteClientError> {
     let addr_str = output.recipient_address().encode(params);
 
@@ -2932,7 +3550,7 @@ pub(crate) fn put_transparent_output<P: consensus::Parameters>(
              AND ts.prevout_output_index = :prevout_idx
              ORDER BY t.mined_height NULLS LAST LIMIT 1",
             named_params![
-                ":prevout_txid": output.outpoint().txid().as_ref(),
+                ":prevout_txid": output.outpoint().hash().as_slice(),
                 ":prevout_idx": output.outpoint().n()
             ],
             |row| row.get::<_, i64>(0).map(TxRef),
@@ -2945,17 +3563,46 @@ pub(crate) fn put_transparent_output<P: consensus::Parameters>(
         .transpose()?;
 
     if let Some(spending_transaction_id) = spending_tx_ref {
-        mark_transparent_utxo_spent(conn, spending_transaction_id, output.outpoint())?;
+        let link = || mark_transparent_utxo_spent(conn, spending_transaction_id, output.outpoint());
+
+        // Linking the spend establishes that a wallet account funded the spending transaction,
+        // which is what makes that transaction's own outputs the wallet's sends. It was stored
+        // before this output was recognized, so nothing could record them then, and nothing
+        // revisits a stored transaction on its own.
+        #[cfg(feature = "transparent-inputs")]
+        crate::wallet::attribution::link_spend(conn, params, spending_transaction_id, link)?;
+        #[cfg(not(feature = "transparent-inputs"))]
+        link()?;
+    }
+
+    // The wallet was paid at this address when the transaction was mined, so it was active then.
+    // This covers recognition from either direction: a transaction stored or scanned against an
+    // address the wallet already held, and an address added afterwards that reconciliation
+    // matched against a transaction already stored.
+    if let Some(height) = output_height.map(BlockHeight::from) {
+        lower_account_birthday(conn, params, account_uuid, height)?;
     }
 
     #[cfg(feature = "transparent-inputs")]
-    update_gap_limits(
-        conn,
-        params,
-        gap_limits,
-        *output.outpoint().txid(),
-        output_height.map_or(observation_height, BlockHeight::from),
-    )?;
+    {
+        let involvement_height = output_height.map_or(observation_height, BlockHeight::from);
+        match gap_advance {
+            GapAdvance::Immediate => update_gap_limits(
+                conn,
+                params,
+                gap_limits,
+                TxId::from_bytes(*output.outpoint().hash()),
+                involvement_height,
+            )?,
+            GapAdvance::Deferred => {
+                mark_addresses_involved(
+                    conn,
+                    TxId::from_bytes(*output.outpoint().hash()),
+                    involvement_height,
+                )?;
+            }
+        }
+    }
 
     Ok((account_id, account_uuid, key_scope, utxo_id))
 }
@@ -2999,7 +3646,6 @@ mod tests {
     use transparent::{
         address::TransparentAddress,
         bundle::{OutPoint, TxOut},
-        keys::{NonHardenedChildIndex, TransparentKeyScope},
     };
     use zcash_client_backend::{
         data_api::{Account as _, AddressSource, WalletRead, WalletWrite, testing::TestBuilder},
@@ -3021,9 +3667,12 @@ mod tests {
     };
     use rusqlite::named_params;
     use zcash_keys::{
-        address::{Address, UnifiedAddress},
+        address::{Address, TransparentReceiver, UnifiedAddress},
         encoding::AddressCodec,
-        keys::{ReceiverRequirement, UnifiedAddressRequest},
+        keys::{
+            ReceiverRequirement, UnifiedAddressRequest,
+            transparent::{NonHardenedChildIndex, TransparentKeyScope},
+        },
     };
     use zcash_protocol::value::Zatoshis;
     #[cfg(feature = "transparent-key-import")]
@@ -3117,6 +3766,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .transparent()
+            .and_then(TransparentReceiver::legacy)
             .unwrap();
 
         let mined_at = birthday + 100;
@@ -3220,6 +3870,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .transparent()
+            .and_then(TransparentReceiver::legacy)
             .unwrap();
         let taddr_str = taddr.encode(&params);
 
@@ -3328,6 +3979,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .transparent()
+            .and_then(TransparentReceiver::legacy)
             .unwrap();
         let taddr_str = taddr.encode(&params);
 
@@ -3561,6 +4213,14 @@ mod tests {
     }
 
     #[test]
+    fn transparent_dust_threshold_follows_marginal_fee_at_target_height() {
+        zcash_client_backend::data_api::testing::transparent::transparent_dust_threshold_follows_marginal_fee_at_target_height(
+            TestDbFactory::default(),
+            BlockCache::new(),
+        );
+    }
+
+    #[test]
     fn gap_limits() {
         zcash_client_backend::data_api::testing::transparent::gap_limits(
             TestDbFactory::default(),
@@ -3605,7 +4265,9 @@ mod tests {
             let ua = UnifiedAddress::decode(&network, &address).unwrap();
             assert!(ua.has_orchard() || ua.has_sapling());
             assert_eq!(
-                ua.transparent().map(|taddr| taddr.encode(&network)),
+                ua.transparent()
+                    .and_then(TransparentReceiver::legacy)
+                    .map(|taddr| taddr.encode(&network)),
                 cached_taddr,
                 "address {address} omits its cached transparent receiver"
             );
@@ -4273,6 +4935,7 @@ mod tests {
                 let inserted = crate::wallet::import_standalone_transparent_pubkey(
                     &tx,
                     &network,
+                    &GapLimits::default(),
                     account_uuid,
                     pubkey,
                 )
@@ -4321,6 +4984,7 @@ mod tests {
                 let inserted = crate::wallet::import_standalone_transparent_pubkey(
                     &tx,
                     &network,
+                    &GapLimits::default(),
                     account_uuid,
                     pubkey,
                 )
@@ -4331,6 +4995,7 @@ mod tests {
                 let reinserted = crate::wallet::import_standalone_transparent_pubkey(
                     &tx,
                     &network,
+                    &GapLimits::default(),
                     account_uuid,
                     pubkey,
                 )
@@ -4368,8 +5033,13 @@ mod tests {
         let unknown = crate::AccountUuid::from_uuid(uuid::Uuid::from_bytes([0xff; 16]));
 
         let tx = st.wallet().db().conn.unchecked_transaction().unwrap();
-        let result =
-            crate::wallet::import_standalone_transparent_pubkey(&tx, &network, unknown, pubkey);
+        let result = crate::wallet::import_standalone_transparent_pubkey(
+            &tx,
+            &network,
+            &GapLimits::default(),
+            unknown,
+            pubkey,
+        );
         assert!(matches!(
             result,
             Err(crate::error::SqliteClientError::AccountUnknown)
@@ -4410,6 +5080,7 @@ mod tests {
                 let inserted = crate::wallet::import_standalone_transparent_pubkeys(
                     &tx,
                     &network,
+                    &GapLimits::default(),
                     account_uuid,
                     &pubkeys,
                 )
@@ -4433,6 +5104,7 @@ mod tests {
                 let again = crate::wallet::import_standalone_transparent_pubkeys(
                     &tx,
                     &network,
+                    &GapLimits::default(),
                     account_uuid,
                     &pubkeys,
                 )
@@ -4457,8 +5129,13 @@ mod tests {
         let unknown = crate::AccountUuid::from_uuid(uuid::Uuid::from_bytes([0xfe; 16]));
 
         let tx = st.wallet().db().conn.unchecked_transaction().unwrap();
-        let result =
-            crate::wallet::import_standalone_transparent_pubkeys(&tx, &network, unknown, &[pubkey]);
+        let result = crate::wallet::import_standalone_transparent_pubkeys(
+            &tx,
+            &network,
+            &GapLimits::default(),
+            unknown,
+            &[pubkey],
+        );
         assert!(matches!(
             result,
             Err(crate::error::SqliteClientError::AccountUnknown)
@@ -4716,10 +5393,7 @@ mod tests {
     mod funding_accounts {
         use rusqlite::named_params;
         use secrecy::Secret;
-        use transparent::{
-            bundle::{OutPoint, TxOut},
-            keys::TransparentKeyScope,
-        };
+        use transparent::bundle::{OutPoint, TxOut};
         use zcash_client_backend::{
             data_api::{
                 Account as _, AccountBirthday, WalletRead as _, WalletWrite, chain::ChainState,
@@ -4727,7 +5401,10 @@ mod tests {
             },
             wallet::WalletTransparentOutput,
         };
-        use zcash_keys::keys::UnifiedAddressRequest;
+        use zcash_keys::{
+            address::TransparentReceiver,
+            keys::{UnifiedAddressRequest, transparent::TransparentKeyScope},
+        };
         use zcash_primitives::block::BlockHash;
         use zcash_protocol::{
             consensus::{self, BlockHeight},
@@ -4820,6 +5497,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .transparent()
+                    .and_then(TransparentReceiver::legacy)
                     .unwrap();
 
                 // A second account, so that a scenario can pit two accounts' contributions

@@ -177,6 +177,7 @@ mod serialization {
                     ScanPriority::FoundNote => proto::ScanPriority::FoundNote as i32,
                     ScanPriority::ChainTip => proto::ScanPriority::ChainTip as i32,
                     ScanPriority::Verify => proto::ScanPriority::Verify as i32,
+                    ScanPriority::Anchor => proto::ScanPriority::Anchor as i32,
                 },
             }
         }
@@ -195,6 +196,7 @@ mod serialization {
                     proto::ScanPriority::FoundNote => ScanPriority::FoundNote,
                     proto::ScanPriority::ChainTip => ScanPriority::ChainTip,
                     proto::ScanPriority::Verify => ScanPriority::Verify,
+                    proto::ScanPriority::Anchor => ScanPriority::Anchor,
                 },
             )
         }

@@ -199,7 +199,7 @@ fn prepare_selected_bundles(
                         zcash_voting::backend::rand10::rngs::SysRng,
                     ),
                     setup.action_index,
-                    &orchard::keys::SpendAuthorizingKey::from(usk.orchard()),
+                    &orchard::keys::SpendAuthorizingKey::from(Option::<&orchard::keys::SpendingKey>::from(usk.orchard()).unwrap()),
                 )
                 .unwrap();
             let signature = delegate::spend_auth_signature(
