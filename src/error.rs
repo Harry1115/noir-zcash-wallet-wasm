@@ -70,6 +70,8 @@ pub enum Error {
     AccountNotFound(u32),
     #[error("Account with given name not found")]
     AccountNameNotFound,
+    #[error("Account requires an Orchard or Sapling receiver")]
+    MissingShieldedReceiver,
     #[error("Account with name '{0}' already exists")]
     AccountExists(String),
     #[error("Transaction with given txid not found: {0}")]

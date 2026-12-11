@@ -7,7 +7,11 @@ use bip0039::{English, Mnemonic};
 use secrecy::Zeroize;
 use wasm_bindgen::prelude::*;
 
-pub(crate) fn unified_addresses_from_full<P>(address: &zcash_keys::address::UnifiedAddress, params: &P, address_index: Option<u32>) -> UnifiedAddresses
+pub(crate) fn unified_addresses_from_full<P>(
+    address: &zcash_keys::address::UnifiedAddress,
+    params: &P,
+    address_index: Option<u32>,
+) -> Result<UnifiedAddresses, Error>
 where
     P: zcash_protocol::consensus::Parameters,
 {
@@ -18,8 +22,8 @@ where
     let sapling_receiver = address.sapling().cloned();
     let expiry_height = address.expiry_height();
     let expiry_time = address.expiry_time();
-    let shielded_unified = ZcashUnifiedAddress::from_receivers(orchard_receiver, sapling_receiver, None, expiry_height, expiry_time)
-        .expect("all-available unified address should include a shielded receiver");
+    let shielded_unified =
+        ZcashUnifiedAddress::from_receivers(orchard_receiver, sapling_receiver, None, expiry_height, expiry_time).ok_or(Error::MissingShieldedReceiver)?;
 
     let orchard = orchard_receiver
         .as_ref()
@@ -38,7 +42,7 @@ where
         (None, None)
     };
 
-    UnifiedAddresses {
+    Ok(UnifiedAddresses {
         unified: shielded_unified.encode(params),
         full_unified: address.encode(params),
         orchard,
@@ -46,7 +50,7 @@ where
         sapling_zs,
         transparent,
         address_index,
-    }
+    })
 }
 
 pub(crate) fn transparent_address_index(address: &zcash_keys::address::UnifiedAddress, diversifier_index: zip32::DiversifierIndex) -> Option<u32> {
@@ -227,7 +231,7 @@ pub fn mnemonic_to_addresses(network: &str, phrase: &str, passphrase: &str, acco
     let (address, diversifier_index) = uivk.default_address(UnifiedAddressRequest::AllAvailableKeys)?;
     let address_index = transparent_address_index(&address, diversifier_index);
 
-    let result = unified_addresses_from_full(&address, &net, address_index);
+    let result = unified_addresses_from_full(&address, &net, address_index)?;
 
     // Convert to JsValue using serde_wasm_bindgen
     Ok(serde_wasm_bindgen::to_value(&result)?)
@@ -364,7 +368,7 @@ mod tests {
             let full = UnifiedAddress::from_receivers(Some(orchard), Some(sapling), Some(transparent), expiry_height, expiry_time).unwrap();
             let encoded = full.encode(&MainNetwork);
             let parsed = parse_unified_address_components("main", &encoded).unwrap();
-            let derived = unified_addresses_from_full(&full, &MainNetwork, None);
+            let derived = unified_addresses_from_full(&full, &MainNetwork, None).unwrap();
 
             for components in [parsed, derived] {
                 assert_eq!(components.full_unified, encoded);

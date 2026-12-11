@@ -244,6 +244,10 @@ where
         purpose: AccountPurpose,
         key_source: Option<&str>,
     ) -> Result<AccountId, Error> {
+        if !ufvk.has_orchard() && !ufvk.has_sapling() {
+            return Err(Error::MissingShieldedReceiver);
+        }
+
         // Check if an account with this name already exists
         match self.get_account_id_by_name(account_name).await {
             Ok(_) => {

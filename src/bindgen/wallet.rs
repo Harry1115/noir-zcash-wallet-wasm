@@ -1301,22 +1301,25 @@ impl WebWallet {
         use zcash_keys::keys::UnifiedAddressRequest;
 
         let account_ref = AccountId::from(account_id);
-        let db = self.inner.db.read().await;
-        let account = db.get_account(account_ref)?.ok_or(Error::AccountNotFound(account_id))?;
+        let (account, address_infos) = {
+            let db = self.inner.db.read().await;
+            let account = db.get_account(account_ref)?.ok_or(Error::AccountNotFound(account_id))?;
+            (account, db.list_addresses(account_ref)?)
+        };
         let (default_address, _) = account.uivk().default_address(UnifiedAddressRequest::AllAvailableKeys)?;
 
         let mut seen = HashSet::new();
-        let addresses = db
-            .list_addresses(account_ref)?
-            .into_iter()
-            .filter_map(|info| match info.address() {
-                Address::Unified(address) if is_user_facing_shielded_address(address, &default_address) => {
-                    let result = crate::bindgen::mnemonic::unified_addresses_from_full(address, &self.inner.network, None);
-                    seen.insert(result.unified.clone()).then_some(result)
+        let mut addresses = Vec::new();
+        for info in address_infos {
+            if let Address::Unified(address) = info.address()
+                && is_user_facing_shielded_address(address, &default_address)
+            {
+                let result = crate::bindgen::mnemonic::unified_addresses_from_full(address, &self.inner.network, None)?;
+                if seen.insert(result.unified.clone()) {
+                    addresses.push(result);
                 }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+            }
+        }
 
         Ok(serde_wasm_bindgen::to_value(&addresses)?)
     }
