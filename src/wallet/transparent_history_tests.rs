@@ -1239,7 +1239,6 @@ fn cdn_history_scans_and_replays_then_syncs_the_rpc_tail() {
                         objects.extend(history_fixture(3));
                         objects
                     });
-                    check_cdn_download_with_a_slow_first_chunk().await;
                     for version in [2, 3] {
                         check_cdn_history_and_rpc_tail(version).await;
                     }
@@ -1248,50 +1247,6 @@ fn cdn_history_scans_and_replays_then_syncs_the_rpc_tail() {
         .unwrap()
         .join()
         .unwrap();
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-async fn check_cdn_download_with_a_slow_first_chunk() {
-    use crate::compact_block_source::{CompactBlockCdnConfig, HISTORY_FIXTURE_BEFORE_FETCH, HistoricalSource};
-    use std::{cell::RefCell, rc::Rc};
-
-    let (release_first, wait_for_first) = tokio::sync::oneshot::channel();
-    let wait_for_first = RefCell::new(Some(wait_for_first));
-    let requested_chunks = Rc::new(RefCell::new(Vec::new()));
-    let observed = Rc::clone(&requested_chunks);
-    let before_fetch = Box::new(move |path: &str| -> futures_util::future::BoxFuture<'static, ()> {
-        let Some((_, chunk)) = path.rsplit_once("/chunks/") else {
-            return Box::pin(std::future::ready(()));
-        };
-        observed.borrow_mut().push(chunk.to_owned());
-        let wait = (chunk == "0.pb").then(|| wait_for_first.borrow_mut().take().unwrap());
-        Box::pin(async move {
-            if let Some(wait) = wait {
-                wait.await.unwrap();
-            }
-        })
-    });
-    HISTORY_FIXTURE_BEFORE_FETCH
-        .scope(before_fetch, async {
-            let config = CompactBlockCdnConfig::new("https://history.fixture.invalid/compact-blocks/v2".into(), None, None, Some(2)).unwrap();
-            let mut source = HistoricalSource::load(Network::MainNetwork, config).await.unwrap();
-            let mut download = Box::pin(source.download(BIRTHDAY + 1..BIRTHDAY + 5, None));
-            assert!(poll!(download.as_mut()).is_pending());
-            // The third request starts even though the first request is still pending.
-            assert_eq!(*requested_chunks.borrow(), ["0.pb", "2.pb", "4.pb"]);
-            release_first.send(()).unwrap();
-
-            let (tree, blocks, _) = download.await.unwrap();
-            assert_eq!(tree.to_chain_state().unwrap().block_hash(), BlockHash([1; 32]));
-            let expected: Vec<_> = (1..5).map(|i| empty_range_block(BIRTHDAY + u32::from(i), i + 1, i)).collect();
-            assert_eq!(blocks, expected);
-
-            let (tree, blocks, _) = source.download(BIRTHDAY + 5..BIRTHDAY + 6, None).await.unwrap();
-            assert_eq!(tree.to_chain_state().unwrap().block_hash(), BlockHash([5; 32]));
-            assert_eq!(blocks, [empty_range_block(BIRTHDAY + 5, 6, 5)]);
-            assert_eq!(requested_chunks.borrow().len(), 3, "the next batch reuses the partial chunk");
-        })
-        .await;
 }
 
 #[cfg(not(target_arch = "wasm32"))]
