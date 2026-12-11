@@ -61,6 +61,23 @@ pub type MemoryWallet<T> = Wallet<MemoryWalletDb<Network>, T>;
 pub type AccountId = <MemoryWalletDb<Network> as WalletRead>::AccountId;
 pub type NoteRef = <MemoryWalletDb<Network> as InputSource>::NoteRef;
 
+#[cfg(feature = "bonsai-testnet")]
+fn bonsai_input_error(error: zcash_client_memory::Error) -> Error {
+    match error {
+        // The availability check uses this variant when a locally stored transaction spent an input.
+        zcash_client_memory::Error::Other(_) => Error::BonsaiQuoteChanged,
+        other => other.into(),
+    }
+}
+
+#[cfg(feature = "bonsai-testnet")]
+fn bonsai_requote_if_insufficient(error: Error) -> Error {
+    match error {
+        Error::InsufficientTransferFunds(_) => Error::BonsaiQuoteChanged,
+        other => other,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfirmationsPolicyOptions {
@@ -231,16 +248,31 @@ export interface BonsaiUtxo {
     minedHeight: number;
 }
 
+export interface BonsaiHistoryEntry {
+    txid: string;
+    minedHeight: number;
+    received: BonsaiUtxo[];
+    spent: BonsaiUtxo[];
+}
+
 export interface BonsaiDiscoveredReceiver {
     index: number;
     address: string;
     utxos: BonsaiUtxo[];
+    history: BonsaiHistoryEntry[];
 }
 
 export interface BonsaiDiscovery {
     receivers: BonsaiDiscoveredReceiver[];
     nextReceiverIndex: number | undefined;
     height: number;
+    blockHash: string;
+}
+
+export interface BonsaiTransferQuote {
+    amountZats: string;
+    feeZats: string;
+    quoteId: string;
 }
 "#;
 
@@ -305,19 +337,155 @@ impl WebWallet {
     }
 
     #[cfg(feature = "bonsai-testnet")]
-    async fn bonsai_received_before(
+    async fn bonsai_block_hash(&self, client: &mut CompactTxStreamerClient<Client>, height: u32) -> Result<String, Error> {
+        use zcash_client_backend::proto::service::BlockId;
+
+        let block = tokio_with_wasm::alias::time::timeout(
+            self.inner.chain_data_timeout(),
+            client.get_block(BlockId {
+                height: height.into(),
+                hash: vec![],
+            }),
+        )
+        .await
+        .map_err(|_| tonic::Status::deadline_exceeded("Bonsai chain checkpoint request timed out"))??
+        .into_inner();
+        if block.height != u64::from(height) || block.hash.len() != 32 {
+            return Err(Error::Generic("Invalid Bonsai chain checkpoint".into()));
+        }
+        Ok(hex::encode(block.hash))
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_spend_inputs(
+        &self,
+        client: &mut CompactTxStreamerClient<Client>,
+        receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
+        height: u32,
+    ) -> Result<Vec<crate::bindgen::bonsai::read_utxos::BonsaiUtxo>, Error> {
+        use crate::bindgen::bonsai::read_utxos;
+        use zcash_client_backend::proto::service::TxFilter;
+        use zcash_primitives::transaction::Transaction;
+
+        let target = height + 1;
+        let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
+        let mut coins: Vec<_> = self
+            .bonsai_fetch_utxos(client, receiver, height)
+            .await?
+            .into_iter()
+            .filter(|coin| target - coin.mined_height >= min_confirmations)
+            .collect();
+        coins.sort_unstable_by(|left, right| (left.outpoint.hash(), left.output_index).cmp(&(right.outpoint.hash(), right.output_index)));
+        let mut spendable = Vec::with_capacity(coins.len());
+        for coin in coins {
+            let raw = tokio_with_wasm::alias::time::timeout(
+                self.inner.chain_data_timeout(),
+                client.get_transaction(TxFilter {
+                    hash: coin.outpoint.hash().to_vec(),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("Bonsai funding transaction request timed out"))??
+            .into_inner();
+            let mut bytes = raw.data.as_slice();
+            let tx = Transaction::read_and_validate_v7(&mut bytes).map_err(|_| tonic::Status::data_loss("Invalid Bonsai funding transaction"))?;
+            if !bytes.is_empty() {
+                return Err(Error::FailedToCreateTransaction);
+            }
+            if read_utxos::spendable_prevout(&coin, receiver, &tx, raw.height, target)? {
+                spendable.push(coin);
+            }
+        }
+        let inputs = spendable.iter().map(|coin| coin.outpoint.clone()).collect();
+        self.inner
+            .db
+            .read()
+            .await
+            .ensure_pq_inputs_available(&inputs, target.into())
+            .map_err(bonsai_input_error)?;
+        Ok(spendable)
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_source_address(&self, account_id: u32, receiver_index: u32) -> Result<String, Error> {
+        self.inner
+            .db
+            .read()
+            .await
+            .bonsai_receivers(account_id.into())?
+            .get(&receiver_index)
+            .cloned()
+            .ok_or_else(|| Error::Generic("Derive or discover the Bonsai receiver before quoting".into()))
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_ironwood_anchor(
+        &self,
+        destination: &crate::bindgen::bonsai::spend::Destination,
+        height: u32,
+    ) -> Result<Option<zakura_bonsai_orchard::Anchor>, Error> {
+        use crate::bindgen::bonsai::spend::Destination;
+
+        if !matches!(destination, Destination::Ironwood(_)) {
+            return Ok(None);
+        }
+        let db = self.inner.db.read().await;
+        let anchor = db
+            .ironwood_output_anchor(height.into())?
+            .and_then(|bytes| zakura_bonsai_orchard::Anchor::from_bytes(bytes).into())
+            .ok_or_else(|| Error::Generic("Sync the Ironwood commitment tree before sending".into()))?;
+        Ok(Some(anchor))
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_prepare_transfer(
+        &self,
+        account_id: u32,
+        source: &str,
+        recipient: &str,
+        value_zats: Option<u64>,
+    ) -> Result<crate::bindgen::bonsai::spend::PreparedTransfer, Error> {
+        use crate::bindgen::bonsai::{read_utxos, spend};
+        use zcash_protocol::value::Zatoshis;
+
+        let amount = value_zats.map(Zatoshis::from_u64).transpose()?;
+        let payment_recipient = spend::PaymentRecipient::parse(recipient)?;
+        let (mut client, height) = self.bonsai_testnet_client().await?;
+        let block_hash = self.bonsai_block_hash(&mut client, height).await?;
+        let receiver = read_utxos::parse_receiver(source)?;
+        let coins = self.bonsai_spend_inputs(&mut client, &receiver, height).await?;
+        let amounts = spend::payment_amounts(&coins, height, &payment_recipient, amount)?;
+        if self.bonsai_block_hash(&mut client, height).await? != block_hash {
+            return Err(Error::BonsaiQuoteChanged);
+        }
+        let quote = spend::TransferQuote::new(account_id, source, recipient, amount, &coins, &amounts);
+        Ok(spend::PreparedTransfer {
+            recipient: payment_recipient,
+            amounts,
+            quote,
+            receiver,
+            coins,
+            height,
+            block_hash,
+        })
+    }
+
+    #[cfg(feature = "bonsai-testnet")]
+    async fn bonsai_receiver_history(
         &self,
         client: &mut CompactTxStreamerClient<Client>,
         receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
         start: u32,
         end: u32,
-    ) -> Result<bool, Error> {
+    ) -> Result<crate::bindgen::bonsai::read_utxos::ReceiverHistory, Error> {
         use crate::bindgen::bonsai::read_utxos;
         use zcash_client_backend::proto::service::{BlockId, BlockRange, TransparentAddressBlockFilter};
         use zcash_primitives::transaction::Transaction;
 
+        let mut history = read_utxos::ReceiverHistory::default();
         if start > end {
-            return Ok(false);
+            return Ok(history);
         }
         let block = |height: u32| BlockId {
             height: height.into(),
@@ -335,23 +503,21 @@ impl WebWallet {
             let mut stream = client.get_taddress_transactions(request).await?.into_inner();
             while let Some(raw) = stream.message().await? {
                 if !(u64::from(start)..=u64::from(end)).contains(&raw.height) {
-                    return Err(tonic::Status::data_loss("Bonsai transaction outside its requested range"));
+                    return Err(tonic::Status::data_loss("Bonsai transaction outside its requested range").into());
                 }
                 // Only V7 transactions can contain Bonsai receivers.
                 let mut bytes = raw.data.as_slice();
                 let tx = Transaction::read_and_validate_v7(&mut bytes).map_err(|_| tonic::Status::data_loss("Invalid Bonsai history transaction"))?;
                 if !bytes.is_empty() {
-                    return Err(tonic::Status::data_loss("Trailing bytes in Bonsai history transaction"));
+                    return Err(tonic::Status::data_loss("Trailing bytes in Bonsai history transaction").into());
                 }
-                if read_utxos::received_payment(&tx, receiver) {
-                    return Ok(true);
-                }
+                history.record(&tx, receiver, raw.height as u32)?;
             }
-            Ok(false)
+            Ok::<_, Error>(history)
         })
         .await
-        .map_err(|_| tonic::Status::deadline_exceeded("Bonsai history request timed out"))??;
-        Ok(response)
+        .map_err(|_| tonic::Status::deadline_exceeded("Bonsai history request timed out"))?;
+        response
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -723,6 +889,8 @@ impl WebWallet {
         Ok(processed_batch)
     }
 
+    /// Return balances tracked by wallet sync. Bonsai outputs are queried separately
+    /// and are excluded from the unshielded balance and account total.
     pub async fn get_wallet_summary(&self) -> Result<Option<WalletSummary>, Error> {
         let Some((summary, shieldable_balances)) = self.inner.get_wallet_summary_with_shieldable_balances().await? else {
             return Ok(None);
@@ -1090,14 +1258,20 @@ impl WebWallet {
         }
     }
 
-    /// Derive a Bonsai receiver for a software account on an activated NU8 test network.
+    /// Derive and record a Bonsai receiver for a software account on an activated NU8 test network.
     #[cfg(feature = "bonsai-testnet")]
     pub async fn bonsai_receive_address(&self, account_id: u32, phrase: &str, passphrase: &str, receiver_index: u32) -> Result<String, Error> {
         use crate::bindgen::bonsai;
 
         let (_, height) = self.bonsai_testnet_client().await?;
         let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
-        bonsai::receive_address(&seed, hd_index, receiver_index, height)
+        let address = bonsai::receive_address(&seed, hd_index, receiver_index, height)?;
+        self.inner
+            .db
+            .write()
+            .await
+            .put_bonsai_receivers(account_id.into(), [(receiver_index, address.clone())].into())?;
+        Ok(address)
     }
 
     /// Read confirmed Bonsai UTXOs for the supplied receiver from the configured test network.
@@ -1112,19 +1286,39 @@ impl WebWallet {
         Ok(serde_wasm_bindgen::to_value(&utxos)?)
     }
 
-    /// Recover the ZIP 333 receiver sequence, including indices whose payments were fully spent.
-    /// Each call queries the configured indexer and returns at most `limit` receivers.
+    /// Recover Bonsai history and unspent outputs as of a single indexed block.
+    /// Resume with the previous page's next receiver index, height and block hash.
+    /// On `BonsaiDiscoveryReorg`, discard the earlier pages and restart from index zero.
     #[cfg(feature = "bonsai-testnet")]
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(unchecked_return_type = "BonsaiDiscovery")]
-    pub async fn bonsai_discover_account(&self, account_id: u32, phrase: &str, passphrase: &str, start_index: u32, limit: u32) -> Result<JsValue, Error> {
+    pub async fn bonsai_discover_account(
+        &self,
+        account_id: u32,
+        phrase: &str,
+        passphrase: &str,
+        start_index: u32,
+        limit: u32,
+        checkpoint_height: Option<u32>,
+        checkpoint_hash: Option<String>,
+    ) -> Result<JsValue, Error> {
         use crate::bindgen::bonsai::{self, read_utxos};
         use std::collections::BTreeMap;
-        use zcash_client_backend::proto::service::BlockId;
 
         if !(1..=16).contains(&limit) {
             return Err(Error::Generic("Bonsai discovery limit must be between 1 and 16".into()));
         }
-        let (mut client, height) = self.bonsai_testnet_client().await?;
+        let (mut client, tip) = self.bonsai_testnet_client().await?;
+        let (height, block_hash) = match (start_index, checkpoint_height, checkpoint_hash) {
+            (0, None, None) => (tip, self.bonsai_block_hash(&mut client, tip).await?),
+            (1.., Some(height), Some(hash)) => {
+                if height == 0 || height > tip || self.bonsai_block_hash(&mut client, height).await? != hash {
+                    return Err(Error::BonsaiDiscoveryReorg);
+                }
+                (height, hash)
+            }
+            _ => return Err(Error::Generic("Bonsai discovery requires the previous page's checkpoint to resume".into())),
+        };
         let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
         let account = AccountId::from(account_id);
         let (birthday, stored) = {
@@ -1134,25 +1328,15 @@ impl WebWallet {
         if start_index > 0 && !stored.contains_key(&(start_index - 1)) {
             return Err(Error::Generic("Resume Bonsai discovery from a previously checked receiver".into()));
         }
-        let fetch_block = |mut client: CompactTxStreamerClient<Client>| async move {
-            let block = tokio_with_wasm::alias::time::timeout(
-                self.inner.chain_data_timeout(),
-                client.get_block(BlockId {
-                    height: height.into(),
-                    hash: vec![],
-                }),
-            )
-            .await
-            .map_err(|_| tonic::Status::deadline_exceeded("Bonsai chain checkpoint request timed out"))??
-            .into_inner();
-            if block.height != u64::from(height) || block.hash.len() != 32 {
-                return Err(Error::Generic("Invalid Bonsai chain checkpoint".into()));
-            }
-            Ok(block.hash)
-        };
-        let checkpoint = fetch_block(client.clone()).await?;
         let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
         let settled_height = (height + 1).saturating_sub(min_confirmations);
+        if let Some(previous) = start_index.checked_sub(1).and_then(|index| stored.get(&index)) {
+            let receiver = read_utxos::parse_receiver(previous)?;
+            let history = self.bonsai_receiver_history(&mut client, &receiver, birthday, settled_height).await?;
+            if !history.was_paid(settled_height) {
+                return Err(Error::BonsaiDiscoveryReorg);
+            }
+        }
         let mut provisioned = BTreeMap::new();
         let mut receivers = Vec::new();
         let mut next_receiver_index = None;
@@ -1162,37 +1346,58 @@ impl WebWallet {
                 None => bonsai::receive_address(&seed, hd_index, index, height)?,
             };
             let receiver = read_utxos::parse_receiver(&address)?;
-            let utxos = self.bonsai_fetch_utxos(&mut client, &receiver, height).await?;
-            let was_paid = utxos.iter().any(|coin| coin.mined_height <= settled_height)
-                || self.bonsai_received_before(&mut client, &receiver, birthday, settled_height).await?;
-            provisioned.insert(index, address.clone());
-            receivers.push(read_utxos::DiscoveredReceiver { index, address, utxos });
+            let history = self.bonsai_receiver_history(&mut client, &receiver, birthday, height).await?;
+            let (discovered, was_paid) = history.into_receiver(index, address.clone(), settled_height)?;
+            provisioned.insert(index, address);
+            receivers.push(discovered);
             next_receiver_index = was_paid.then(|| index + 1);
             if !was_paid {
                 break;
             }
         }
-        if fetch_block(client).await? != checkpoint {
-            return Err(tonic::Status::aborted("Bonsai chain changed during account discovery").into());
+        if self.bonsai_block_hash(&mut client, height).await? != block_hash {
+            return Err(Error::BonsaiDiscoveryReorg);
         }
         self.inner.db.write().await.put_bonsai_receivers(account, provisioned)?;
         Ok(serde_wasm_bindgen::to_value(&read_utxos::Discovery {
             receivers,
             next_receiver_index,
             height,
+            block_hash,
         })?)
     }
 
-    /// Spend the confirmed funds of one Bonsai receiver to an activated testnet address.
+    /// Quote a fixed payment or Max from a receiver already derived or discovered for this account.
+    /// Pass the address for the selected receiver as `recipient` and omit the amount for Max.
     #[cfg(feature = "bonsai-testnet")]
-    #[wasm_bindgen(unchecked_return_type = "TransferResult")]
-    pub async fn bonsai_send_all(&self, account_id: u32, phrase: &str, passphrase: &str, receiver_index: u32, recipient: &str) -> Result<JsValue, Error> {
-        self.bonsai_transfer(account_id, phrase, passphrase, receiver_index, recipient, None).await
+    #[wasm_bindgen(unchecked_return_type = "BonsaiTransferQuote")]
+    pub async fn bonsai_estimate_transfer(&self, account_id: u32, receiver_index: u32, recipient: &str, value_zats: Option<u64>) -> Result<JsValue, Error> {
+        let source = self.bonsai_source_address(account_id, receiver_index).await?;
+        let prepared = self.bonsai_prepare_transfer(account_id, &source, recipient, value_zats).await?;
+        self.bonsai_ironwood_anchor(&prepared.recipient.destination, prepared.height).await?;
+        Ok(serde_wasm_bindgen::to_value(&prepared.quote)?)
     }
 
-    /// Pay from one Bonsai receiver, returning change to that receiver.
-    /// An omitted amount spends its full confirmed balance after fees.
+    /// Spend the confirmed funds of one Bonsai receiver using an approved Max quote.
     #[cfg(feature = "bonsai-testnet")]
+    #[wasm_bindgen(unchecked_return_type = "TransferResult")]
+    pub async fn bonsai_send_all(
+        &self,
+        account_id: u32,
+        phrase: &str,
+        passphrase: &str,
+        receiver_index: u32,
+        recipient: &str,
+        approved_quote_id: &str,
+    ) -> Result<JsValue, Error> {
+        self.bonsai_transfer(account_id, phrase, passphrase, receiver_index, recipient, approved_quote_id, None)
+            .await
+    }
+
+    /// Pay from one Bonsai receiver after verifying the approved quote. Omit the amount for Max.
+    /// Throws `BonsaiQuoteChanged` before submission when the quote can no longer be honored.
+    #[cfg(feature = "bonsai-testnet")]
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(unchecked_return_type = "TransferResult")]
     pub async fn bonsai_transfer(
         &self,
@@ -1201,68 +1406,59 @@ impl WebWallet {
         passphrase: &str,
         receiver_index: u32,
         recipient: &str,
+        approved_quote_id: &str,
         value_zats: Option<u64>,
     ) -> Result<JsValue, Error> {
-        use crate::bindgen::bonsai::{self, read_utxos, spend};
+        use crate::bindgen::bonsai::spend;
         use zcash_client_backend::{
             data_api::{SentTransaction, SentTransactionOutput},
-            proto::service::TxFilter,
             wallet::Recipient,
         };
-        use zcash_primitives::transaction::Transaction;
-        use zcash_protocol::{
-            consensus::{BlockHeight, BranchId},
-            value::Zatoshis,
-        };
 
-        let amount = value_zats.map(Zatoshis::from_u64).transpose()?;
-        let destination = spend::Destination::parse(recipient)?;
         let recipient_address = ZcashAddress::try_from_encoded(recipient)?;
-        let (mut client, height) = self.bonsai_testnet_client().await?;
-        let target = height + 1;
+        let source = self.bonsai_source_address(account_id, receiver_index).await?;
         let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
-        let address = bonsai::receive_address(&seed, hd_index, receiver_index, height)?;
-        let receiver = read_utxos::parse_receiver(&address)?;
-        let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
-        let coins: Vec<_> = self
-            .bonsai_fetch_utxos(&mut client, &receiver, height)
-            .await?
-            .into_iter()
-            .filter(|coin| target - coin.mined_height >= min_confirmations)
-            .collect();
-        let inputs = coins.iter().map(|coin| coin.outpoint.clone()).collect();
-        let anchor = {
-            let db = self.inner.db.read().await;
-            db.ensure_pq_inputs_available(&inputs, target.into())?;
-            if matches!(destination, spend::Destination::Ironwood(_)) {
-                let anchor = db
-                    .ironwood_output_anchor(BlockHeight::from_u32(height))?
-                    .and_then(|bytes| zakura_bonsai_orchard::Anchor::from_bytes(bytes).into())
-                    .ok_or_else(|| Error::Generic("Sync the Ironwood commitment tree before sending".into()))?;
-                Some(anchor)
-            } else {
-                None
-            }
-        };
-        for coin in &coins {
-            let raw = tokio_with_wasm::alias::time::timeout(
-                self.inner.chain_data_timeout(),
-                client.get_transaction(TxFilter {
-                    hash: coin.outpoint.hash().to_vec(),
-                    ..Default::default()
-                }),
-            )
+        let prepared = self
+            .bonsai_prepare_transfer(account_id, &source, recipient, value_zats)
             .await
-            .map_err(|_| tonic::Status::deadline_exceeded("Bonsai funding transaction request timed out"))??
-            .into_inner();
-            let mut bytes = raw.data.as_slice();
-            let tx = Transaction::read(&mut bytes, BranchId::Nu8)?;
-            if !bytes.is_empty() {
-                return Err(Error::FailedToCreateTransaction);
-            }
-            read_utxos::verify_prevout(coin, &receiver, &tx, raw.height, target)?;
+            .map_err(bonsai_requote_if_insufficient)?;
+        prepared.quote.require_approval(approved_quote_id)?;
+        let expiry_time = prepared.recipient.expiry_time;
+        let anchor = self.bonsai_ironwood_anchor(&prepared.recipient.destination, prepared.height).await?;
+        let payment = spend::prepare_payment(
+            &seed,
+            hd_index,
+            receiver_index,
+            &prepared.receiver,
+            &prepared.coins,
+            prepared.height,
+            prepared.recipient,
+            anchor,
+            prepared.amounts,
+        )?
+        .sign()?;
+        let (mut client, height) = self.bonsai_testnet_client().await?;
+        if height < prepared.height || self.bonsai_block_hash(&mut client, prepared.height).await? != prepared.block_hash {
+            return Err(Error::BonsaiQuoteChanged);
         }
-        let payment = spend::build_payment(&seed, hd_index, receiver_index, &receiver, &coins, height, destination, anchor, amount)?;
+        let height = if height == prepared.height {
+            height
+        } else {
+            let refreshed = self
+                .bonsai_prepare_transfer(account_id, &source, recipient, value_zats)
+                .await
+                .map_err(bonsai_requote_if_insufficient)?;
+            refreshed.quote.require_approval(approved_quote_id)?;
+            if refreshed.height < prepared.height || self.bonsai_block_hash(&mut client, prepared.height).await? != prepared.block_hash {
+                return Err(Error::BonsaiQuoteChanged);
+            }
+            refreshed.height
+        };
+        let target = height + 1;
+        if payment.tx.expiry_height() < target.into() {
+            return Err(Error::BonsaiQuoteChanged);
+        }
+        let inputs = prepared.coins.into_iter().map(|coin| coin.outpoint).collect();
         let outputs = [SentTransactionOutput::from_parts(
             payment.output_index,
             Recipient::External {
@@ -1274,7 +1470,8 @@ impl WebWallet {
         )];
         {
             let mut db = self.inner.db.write().await;
-            db.ensure_pq_inputs_available(&inputs, target.into())?;
+            db.ensure_pq_inputs_available(&inputs, target.into()).map_err(bonsai_input_error)?;
+            spend::check_expiry_time(expiry_time)?;
             db.store_transactions_to_be_sent(&[SentTransaction::new(
                 &payment.tx,
                 time::OffsetDateTime::now_utc(),

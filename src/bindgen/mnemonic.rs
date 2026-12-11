@@ -9,8 +9,8 @@ use wasm_bindgen::prelude::*;
 /// Addresses for all Zcash pools.
 #[derive(Serialize, Deserialize)]
 pub struct UnifiedAddresses {
-    /// The shielded-only unified address (contains Orchard/Sapling receivers only)
-    pub unified: String,
+    /// The shielded-only unified address, when a shielded receiver is present.
+    pub unified: Option<String>,
     /// The full unified address (contains all available receivers)
     pub full_unified: String,
     /// The Orchard receiver address (if available)
@@ -21,6 +21,9 @@ pub struct UnifiedAddresses {
     pub sapling_zs: Option<String>,
     /// The Transparent receiver address (if available)
     pub transparent: Option<String>,
+    /// The Bonsai-only unified address, with any required address metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bonsai: Option<String>,
     /// Transparent child address index corresponding to the full unified address.
     pub address_index: Option<u32>,
 }

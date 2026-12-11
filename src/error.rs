@@ -92,6 +92,10 @@ pub enum Error {
     InsufficientTransferFunds(String),
     #[error("Network fee changed. Review the transaction again.")]
     TransferFeeChanged,
+    #[error("Bonsai payment changed. Request a new quote.")]
+    BonsaiQuoteChanged,
+    #[error("The Bonsai discovery checkpoint is no longer on the indexed chain. Restart discovery.")]
+    BonsaiDiscoveryReorg,
     #[error("Failed to prove Pczt: {0}")]
     PcztProve(String),
     #[error("Failed to send Pczt: {0}")]
@@ -126,6 +130,8 @@ fn javascript_error_name(error: &Error) -> Option<&'static str> {
         Error::TransactionNotFound(_) => Some("TransactionNotFound"),
         Error::TransparentHistoryIncomplete => Some("TransparentHistoryIncomplete"),
         Error::TransferFeeChanged => Some("TransferFeeChanged"),
+        Error::BonsaiQuoteChanged => Some("BonsaiQuoteChanged"),
+        Error::BonsaiDiscoveryReorg => Some("BonsaiDiscoveryReorg"),
         _ => None,
     }
 }
