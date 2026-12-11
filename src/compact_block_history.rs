@@ -1,8 +1,5 @@
 use super::*;
-use futures_util::{
-    TryStreamExt as _,
-    future::{AbortHandle, Abortable},
-};
+use futures_util::future::{AbortHandle, Abortable};
 use incrementalmerkletree::{
     Address, Hashable, Level, Position, Source,
     frontier::{CommitmentTree, Frontier},
@@ -289,7 +286,7 @@ impl HistoricalSource {
         let config = source.config.as_ref().expect("historical source has CDN config");
         let network = source.network;
         let genesis = source.expected_genesis_hash()?;
-        let mut downloaded: Vec<_> = stream::iter(chunk_refs)
+        let downloads = stream::iter(chunk_refs)
             .map(|(start, end, chunk_ref)| {
                 let genesis = &genesis;
                 async move {
@@ -303,28 +300,29 @@ impl HistoricalSource {
                     Ok::<_, CdnError>((start, end, chunk, tree_state))
                 }
             })
-            // Let each completed download free a slot, even if an earlier chunk is still pending.
-            .buffer_unordered(config.max_concurrent_chunk_requests)
-            .try_collect()
-            .await?;
-        downloaded.sort_unstable_by_key(|(start, ..)| *start);
+            .buffered(config.max_concurrent_chunk_requests);
 
         let mut blocks = Vec::new();
         let mut checkpoint = None;
         let mut last_chunk = None;
-        for (segment_start, segment_end, mut chunk, tree_state) in downloaded {
-            let from = if checkpoint.is_none() {
-                checkpoint = Some((chunk.start_height, tree_state.clone()));
-                0
-            } else {
-                (segment_start - chunk.start_height) as usize
-            };
-            let to = (segment_end - chunk.start_height) as usize;
-            if segment_end == end && chunk.end_height_exclusive > end {
-                blocks.extend_from_slice(&chunk.blocks[from..to]);
-                last_chunk = Some(Arc::new((chunk, tree_state)));
-            } else {
-                blocks.extend(chunk.blocks.drain(from..to));
+        {
+            // The buffer yields chunks in height order even when responses arrive out of order.
+            futures_util::pin_mut!(downloads);
+            while let Some(result) = downloads.next().await {
+                let (segment_start, segment_end, mut chunk, tree_state) = result?;
+                let from = if checkpoint.is_none() {
+                    checkpoint = Some((chunk.start_height, tree_state.clone()));
+                    0
+                } else {
+                    (segment_start - chunk.start_height) as usize
+                };
+                let to = (segment_end - chunk.start_height) as usize;
+                if segment_end == end && chunk.end_height_exclusive > end {
+                    blocks.extend_from_slice(&chunk.blocks[from..to]);
+                    last_chunk = Some(Arc::new((chunk, tree_state)));
+                } else {
+                    blocks.extend(chunk.blocks.drain(from..to));
+                }
             }
         }
         let (first_chunk, checkpoint) = checkpoint.ok_or_else(|| invalid("history plan contains no chunks"))?;
