@@ -1444,56 +1444,6 @@ impl WebWallet {
         self.inner.pczt_shield_dynamic_fee(account_id.into(), marginal_fee_zats).await.map(Into::into)
     }
 
-    /// Create a V6 PCZT that sweeps spendable Orchard funds to this account's Ironwood pool.
-    pub async fn pczt_orchard_migration_create(
-        &self,
-        account_id: u32,
-        to_address: String,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<WasmPczt, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        self.inner
-            .pczt_create_orchard_migration(account_id.into(), to_address, memo, marginal_fee_zats, expiry_delta_blocks)
-            .await
-            .map(Into::into)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn oneclick_pczt_orchard_migration(
-        &self,
-        account_id: u32,
-        to_address: String,
-        usk: super::UnifiedSpendingKey,
-        seed_fp: SeedFingerprint,
-        sapling_proof_gen_key: Option<ProofGenerationKey>,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<String, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        let pczt = self
-            .inner
-            .pczt_create_orchard_migration(account_id.into(), to_address, memo, marginal_fee_zats, expiry_delta_blocks)
-            .await?;
-
-        self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
-    }
-
-    pub async fn estimate_orchard_migration_fee(
-        &self,
-        account_id: u32,
-        to_address: String,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-    ) -> Result<u64, Error> {
-        let to_address = ZcashAddress::try_from_encoded(&to_address)?;
-        self.inner
-            .estimate_orchard_migration_fee(account_id.into(), to_address, memo, marginal_fee_zats)
-            .await
-    }
-
     /// Prove and broadcast an externally signed PCZT (hardware wallet flow).
     ///
     /// Hardware-wallet accounts never hold Sapling notes (Keystone supports

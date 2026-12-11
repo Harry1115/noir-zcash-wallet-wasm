@@ -833,79 +833,6 @@ where
         .await
     }
 
-    /// Sweeps all currently spendable Orchard notes into the Ironwood pool.
-    ///
-    /// The destination must belong to the same wallet account. The proposal is restricted to
-    /// Orchard inputs and transaction V6; after NU6.3, its Orchard receiver is carried by the
-    /// Ironwood bundle.
-    pub async fn pczt_create_orchard_migration(
-        &self,
-        account_id: AccountId,
-        to_address: ZcashAddress,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-        expiry_delta_blocks: Option<u32>,
-    ) -> Result<Pczt, Error> {
-        let expiry_delta_blocks = expiry_delta_blocks.map(validate_expiry_delta_blocks).transpose()?;
-        let wallet_address = zcash_client_backend::address::Address::try_from_zcash_address(&self.network, to_address.clone())
-            .map_err(|e| Error::Generic(format!("Invalid migration address: {e:?}")))?;
-        let memo = memo.as_deref().map(MemoBytes::from_bytes).transpose()?;
-        let fee_rule = dynamic_zip317_fee_rule(marginal_fee_zats)?;
-        let consensus = self.nu8_consensus().await?;
-        let mut db = self.db.write().await;
-
-        let destination_account = db
-            .find_account_for_address(&self.network, &wallet_address)
-            .map_err(|e| Error::Generic(format!("Failed to validate migration address: {e:?}")))?;
-        if destination_account != Some(account_id) {
-            return Err(Error::Generic("Orchard migration destination must belong to the source account".into()));
-        }
-
-        let target_height = db
-            .chain_height()?
-            .map(|height| height + 1)
-            .ok_or_else(|| Error::Generic("Wallet must be synced before migration".into()))?;
-        let activation_height = self
-            .network
-            .activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu6_3)
-            .ok_or_else(|| Error::Generic("NU6.3 is not configured for this network".into()))?;
-        if target_height < activation_height {
-            return Err(Error::Generic(format!("Ironwood is not active until height {}", u32::from(activation_height))));
-        }
-
-        let confirmations_policy = self.transfer_confirmations_policy(&*db, expiry_delta_blocks)?;
-        let proposal = propose_send_max_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
-            &mut *db,
-            &self.network,
-            account_id,
-            &[ShieldedPool::Orchard],
-            &fee_rule,
-            to_address,
-            memo,
-            MaxSpendMode::MaxSpendable,
-            confirmations_policy,
-            &Default::default(),
-            None,
-        )
-        .map_err(|e| Error::Generic(format!("Failed to propose Orchard migration: {e:?}")))?
-        .with_proposed_version(Some(TxVersion::V6));
-
-        self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
-        let params = consensus.parameters(self.network, proposal.min_target_height().into())?;
-        create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
-            &mut *db,
-            &params,
-            &WalletClock,
-            &mut UnwrapErr(SysRng),
-            account_id,
-            OvkPolicy::Sender,
-            &proposal,
-            expiry_delta_blocks.map(|delta| BlockHeight::from(proposal.min_target_height()) + delta),
-            zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
-        )
-        .map_err(|e| Error::Generic(format!("Failed to create migration PCZT: {e:?}")))
-    }
-
     pub async fn pczt_shield(&self, account_id: AccountId) -> Result<Pczt, Error> {
         let change_strategy = MultiOutputChangeStrategy::new(
             StandardFeeRule::Zip317,
@@ -1271,57 +1198,6 @@ where
         .map_err(|e| Error::Generic(format!("Error when estimating max transparent transfer: {e:?}")))?;
 
         Ok((proposal_payment_amount_zats(&proposal)?, proposal_fee_required_zats(&proposal)?))
-    }
-
-    pub async fn estimate_orchard_migration_fee(
-        &self,
-        account_id: AccountId,
-        to_address: ZcashAddress,
-        memo: Option<Vec<u8>>,
-        marginal_fee_zats: u64,
-    ) -> Result<u64, Error> {
-        let wallet_address = zcash_client_backend::address::Address::try_from_zcash_address(&self.network, to_address.clone())
-            .map_err(|e| Error::Generic(format!("Invalid migration address: {e:?}")))?;
-        let memo = memo.as_deref().map(MemoBytes::from_bytes).transpose()?;
-        let fee_rule = dynamic_zip317_fee_rule(marginal_fee_zats)?;
-        let mut db = self.db.write().await;
-
-        let destination_account = db
-            .find_account_for_address(&self.network, &wallet_address)
-            .map_err(|e| Error::Generic(format!("Failed to validate migration address: {e:?}")))?;
-        if destination_account != Some(account_id) {
-            return Err(Error::Generic("Orchard migration destination must belong to the source account".into()));
-        }
-
-        let target_height = db
-            .chain_height()?
-            .map(|height| height + 1)
-            .ok_or_else(|| Error::Generic("Wallet must be synced before migration".into()))?;
-        let activation_height = self
-            .network
-            .activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu6_3)
-            .ok_or_else(|| Error::Generic("NU6.3 is not configured for this network".into()))?;
-        if target_height < activation_height {
-            return Err(Error::Generic(format!("Ironwood is not active until height {}", u32::from(activation_height))));
-        }
-
-        let proposal = propose_send_max_transfer::<_, _, _, <W as WalletCommitmentTrees>::Error>(
-            &mut *db,
-            &self.network,
-            account_id,
-            &[ShieldedPool::Orchard],
-            &fee_rule,
-            to_address,
-            memo,
-            MaxSpendMode::MaxSpendable,
-            self.selection_confirmations_policy(),
-            &Default::default(),
-            None,
-        )
-        .map_err(|e| Error::Generic(format!("Failed to estimate Orchard migration: {e:?}")))?
-        .with_proposed_version(Some(TxVersion::V6));
-
-        proposal_fee_required_zats(&proposal)
     }
 
     // ---------------------------------------------------------------- PCZT prove / broadcast
