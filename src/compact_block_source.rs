@@ -1121,18 +1121,10 @@ async fn fetch_bytes(url: &str, timeout: Duration, max_bytes: usize) -> Result<V
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) static HISTORY_FIXTURE: std::sync::OnceLock<BTreeMap<String, Vec<u8>>> = std::sync::OnceLock::new();
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-tokio::task_local! {
-    pub(crate) static HISTORY_FIXTURE_BEFORE_FETCH: Box<dyn Fn(&str) -> futures_util::future::BoxFuture<'static, ()>>;
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 async fn fetch_bytes(_url: &str, _timeout: Duration, _max_bytes: usize) -> Result<Vec<u8>, CdnError> {
     #[cfg(test)]
     if let Some(path) = _url.strip_prefix("https://history.fixture.invalid/compact-blocks/") {
-        if let Ok(before_fetch) = HISTORY_FIXTURE_BEFORE_FETCH.try_with(|before_fetch| before_fetch(path)) {
-            before_fetch.await;
-        }
         return HISTORY_FIXTURE
             .get()
             .and_then(|objects| objects.get(path))
