@@ -4011,7 +4011,8 @@ where
                         expiry_delta_blocks,
                     )
                     .await?;
-                transfer_estimate_from_proposal(&proposal, prim_zip317::MARGINAL_FEE.into())
+                let marginal_fee_zats = prim_zip317::marginal_fee(&self.network, BlockHeight::from(proposal.min_target_height()));
+                transfer_estimate_from_proposal(&proposal, marginal_fee_zats.into())
             }
         }
     }
@@ -4025,41 +4026,26 @@ where
         usk: UnifiedSpendingKey,
         funding_source: TransferFundingSource,
         memo: Option<Vec<u8>>,
-        marginal_fee_zats: Option<u64>,
+        marginal_fee_zats: u64,
+        approved_fee_zats: u64,
         expiry_delta_blocks: Option<u32>,
     ) -> Result<TransferResult, Error> {
-        match self.resolve_transfer_fee(marginal_fee_zats).await? {
-            Some(marginal_fee_zats) => {
-                let proposal = self
-                    .propose_unified_transfer(
-                        account_id,
-                        to_address,
-                        value,
-                        memo,
-                        dynamic_zip317_fee_rule(marginal_fee_zats)?,
-                        funding_source,
-                        allow_exact_send_max_fallback(funding_source, true),
-                        expiry_delta_blocks,
-                    )
-                    .await?;
-                self.execute_unified_transfer(usk, proposal, expiry_delta_blocks).await
-            }
-            None => {
-                let proposal = self
-                    .propose_unified_transfer(
-                        account_id,
-                        to_address,
-                        value,
-                        memo,
-                        StandardFeeRule::Zip317,
-                        funding_source,
-                        false,
-                        expiry_delta_blocks,
-                    )
-                    .await?;
-                self.execute_unified_transfer(usk, proposal, expiry_delta_blocks).await
-            }
+        let proposal = self
+            .propose_unified_transfer(
+                account_id,
+                to_address,
+                value,
+                memo,
+                dynamic_zip317_fee_rule(marginal_fee_zats)?,
+                funding_source,
+                allow_exact_send_max_fallback(funding_source, true),
+                expiry_delta_blocks,
+            )
+            .await?;
+        if proposal_fee_required_zats(&proposal)? != approved_fee_zats {
+            return Err(Error::TransferFeeChanged);
         }
+        self.execute_unified_transfer(usk, proposal, expiry_delta_blocks).await
     }
 }
 

@@ -1338,6 +1338,8 @@ impl WebWallet {
         self.sign_prove_and_send_pczt(pczt, usk, seed_fp, sapling_proof_gen_key).await
     }
 
+    /// Use the marginal fee from the estimate and the total fee approved by the user, in zatoshis.
+    /// Throws `TransferFeeChanged` if the new proposal requires a different total fee.
     #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(unchecked_return_type = "TransferResult")]
     pub async fn oneclick_transfer(
@@ -1348,7 +1350,8 @@ impl WebWallet {
         usk: super::UnifiedSpendingKey,
         #[wasm_bindgen(unchecked_param_type = "\"shielded\" | \"transparent\"")] funding_source: String,
         memo: Option<Vec<u8>>,
-        marginal_fee_zats: Option<u64>,
+        marginal_fee_zats: u64,
+        approved_fee_zats: u64,
         expiry_delta_blocks: Option<u32>,
     ) -> Result<JsValue, Error> {
         let account_id = AccountId::from(account_id);
@@ -1363,6 +1366,7 @@ impl WebWallet {
                 funding_source,
                 memo,
                 marginal_fee_zats,
+                approved_fee_zats,
                 expiry_delta_blocks,
             )
             .await;

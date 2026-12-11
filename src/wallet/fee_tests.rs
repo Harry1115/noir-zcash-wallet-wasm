@@ -91,8 +91,19 @@ async fn unsupported_or_invalid_backend_fee_uses_standard_rule() {
 
 #[tokio::test]
 async fn estimate_reports_selected_rate_and_total_fee() {
-    for (recommended, expected_rate, expected_fee) in [(Some(1_000), "1000", "2000"), (None, "5000", "10000")] {
-        let (db, account_id) = super::confirmations_tests::funded_db_at_confirmations(10);
+    for (recommended, after_fee_reduction, expected_rate, expected_fee) in [
+        (Some(1_000), false, "1000", "2000"),
+        (None, false, "5000", "10000"),
+        (None, true, "1000", "2000"),
+    ] {
+        let (mut db, account_id) = super::confirmations_tests::funded_db_at_confirmations(10);
+        if after_fee_reduction {
+            let tip = BlockHeight::from_u32(4_465_025);
+            db.update_chain_tip(tip).unwrap();
+            db.with_sapling_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+            db.with_orchard_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+            db.with_ironwood_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
+        }
         let (rpc, calls) = rpc(recommended);
         let wallet = Wallet::new(db, rpc, Network::TestNetwork).unwrap();
         let recipient = zcash_client_backend::address::Address::Transparent(transparent::address::TransparentAddress::PublicKeyHash([42; 20]))
@@ -105,4 +116,45 @@ async fn estimate_reports_selected_rate_and_total_fee() {
         assert_eq!(estimate.fee_zats, expected_fee);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+}
+
+#[tokio::test]
+async fn oneclick_requires_the_proposed_total_fee_to_match_the_approved_fee() {
+    let network = Network::TestNetwork;
+    let (db, account_id) = super::confirmations_tests::funded_db_at_confirmations(10);
+    let (rpc, calls) = rpc(None);
+    let wallet = Wallet::new(db, rpc, network).unwrap();
+    let recipient = zcash_client_backend::address::Address::Transparent(TransparentAddress::PublicKeyHash([42; 20])).to_zcash_address(&network);
+    let estimate = wallet
+        .estimate_transfer(
+            account_id,
+            recipient.clone(),
+            100_000,
+            TransferFundingSource::Transparent,
+            None,
+            Some(1_000),
+            None,
+        )
+        .await
+        .unwrap();
+    let total_fee = estimate.fee_zats.parse::<u64>().unwrap();
+
+    for approved_fee in [total_fee - 1, total_fee + 1] {
+        let usk = UnifiedSpendingKey::from_seed(&network, &[31; 32], zip32::AccountId::ZERO).unwrap();
+        let result = wallet
+            .oneclick_transfer(
+                account_id,
+                recipient.clone(),
+                100_000,
+                usk,
+                TransferFundingSource::Transparent,
+                None,
+                1_000,
+                approved_fee,
+                None,
+            )
+            .await;
+        assert!(matches!(result, Err(Error::TransferFeeChanged)), "{result:?}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

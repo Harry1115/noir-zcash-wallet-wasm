@@ -88,6 +88,8 @@ pub enum Error {
     SpendabilityMetadataIncomplete { account_id: u32, note_count: usize, value_zats: u64 },
     #[error("{0}")]
     InsufficientTransferFunds(String),
+    #[error("Network fee changed. Review the transaction again.")]
+    TransferFeeChanged,
     #[error("Failed to prove Pczt: {0}")]
     PcztProve(String),
     #[error("Failed to send Pczt: {0}")]
@@ -121,6 +123,7 @@ fn javascript_error_name(error: &Error) -> Option<&'static str> {
         Error::TransactionSubmissionUnknown { .. } => Some("TransactionSubmissionUnknown"),
         Error::TransactionNotFound(_) => Some("TransactionNotFound"),
         Error::TransparentHistoryIncomplete => Some("TransparentHistoryIncomplete"),
+        Error::TransferFeeChanged => Some("TransferFeeChanged"),
         _ => None,
     }
 }
@@ -179,6 +182,7 @@ mod tests {
             javascript_error_name(&Error::TransactionNotFound(zcash_primitives::transaction::TxId::from_bytes([7; 32]))),
             Some("TransactionNotFound")
         );
+        assert_eq!(javascript_error_name(&Error::TransferFeeChanged), Some("TransferFeeChanged"));
         assert_eq!(javascript_error_name(&Error::Generic("boom".into())), None);
     }
 }
