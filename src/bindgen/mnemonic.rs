@@ -15,7 +15,7 @@ pub struct UnifiedAddresses {
     pub full_unified: String,
     /// The Orchard receiver address (if available)
     pub orchard: Option<String>,
-    /// The Sapling receiver unified address (u1 format, if available)
+    /// The Sapling-only unified address (if available)
     pub sapling: Option<String>,
     /// The Sapling receiver traditional address (zs format, if available)
     pub sapling_zs: Option<String>,

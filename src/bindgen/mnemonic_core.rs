@@ -1,7 +1,4 @@
 //! Address / mnemonic derivation used by the fund-critical transfer path.
-//!
-//! Split out of `src/bindgen/mnemonic.rs` so that this surface is one reviewable file;
-//! pure move, code unchanged. Items are re-exported by the parent module.
 
 use super::mnemonic::*;
 use super::*;
@@ -19,24 +16,35 @@ where
 
     let orchard_receiver = address.orchard().cloned();
     let sapling_receiver = address.sapling().cloned();
-    let shielded_unified = ZcashUnifiedAddress::from_receivers(orchard_receiver, sapling_receiver, None, None, None)
+    let expiry_height = address.expiry_height();
+    let expiry_time = address.expiry_time();
+    let shielded_unified = ZcashUnifiedAddress::from_receivers(orchard_receiver, sapling_receiver, None, expiry_height, expiry_time)
         .expect("all-available unified address should include a shielded receiver");
 
     let orchard = orchard_receiver
         .as_ref()
-        .and_then(|receiver| ZcashUnifiedAddress::from_receivers(Some(*receiver), None, None, None, None).map(|ua| ua.encode(params)));
+        .and_then(|receiver| ZcashUnifiedAddress::from_receivers(Some(*receiver), None, None, expiry_height, expiry_time).map(|ua| ua.encode(params)));
 
     let sapling = sapling_receiver
         .as_ref()
-        .and_then(|receiver| ZcashUnifiedAddress::from_receivers(None, Some(*receiver), None, None, None).map(|ua| ua.encode(params)));
+        .and_then(|receiver| ZcashUnifiedAddress::from_receivers(None, Some(*receiver), None, expiry_height, expiry_time).map(|ua| ua.encode(params)));
+
+    let (sapling_zs, transparent) = if expiry_height.is_none() && expiry_time.is_none() {
+        (
+            address.sapling().map(|addr| addr.encode(params)),
+            address.transparent().and_then(|receiver| receiver.legacy()).map(|addr| addr.encode(params)),
+        )
+    } else {
+        (None, None)
+    };
 
     UnifiedAddresses {
         unified: shielded_unified.encode(params),
         full_unified: address.encode(params),
         orchard,
         sapling,
-        sapling_zs: address.sapling().map(|addr| addr.encode(params)),
-        transparent: address.transparent().and_then(|receiver| receiver.legacy()).map(|addr| addr.encode(params)),
+        sapling_zs,
+        transparent,
         address_index,
     }
 }
@@ -234,7 +242,9 @@ pub fn mnemonic_to_addresses(network: &str, phrase: &str, passphrase: &str, acco
 ///
 /// # Returns
 ///
-/// A JSON object containing individual address types extracted from the unified address
+/// A JSON object containing individual address types extracted from the unified address.
+/// Derived unified addresses retain MUST-understand metadata. Standalone Sapling and
+/// transparent addresses are omitted when they cannot carry that metadata.
 ///
 /// # Example
 ///
@@ -247,6 +257,10 @@ pub fn mnemonic_to_addresses(network: &str, phrase: &str, passphrase: &str, acco
 /// ```
 #[wasm_bindgen]
 pub fn parse_unified_address(network: &str, unified_address: &str) -> Result<JsValue, Error> {
+    Ok(serde_wasm_bindgen::to_value(&parse_unified_address_components(network, unified_address)?)?)
+}
+
+fn parse_unified_address_components(network: &str, unified_address: &str) -> Result<UnifiedAddresses, Error> {
     use std::str::FromStr;
     use transparent::address::TransparentAddress;
     use zcash_address::unified::{self, Container, Encoding};
@@ -263,6 +277,25 @@ pub fn parse_unified_address(network: &str, unified_address: &str) -> Result<JsV
         return Err(Error::InvalidAddress);
     }
 
+    let required_metadata: Vec<_> = ua
+        .metadata_items()
+        .into_iter()
+        .filter(|item| item.typecode().is_must_understand())
+        .cloned()
+        .collect();
+    // Legacy address encodings cannot carry restrictions from the unified address.
+    let can_encode_legacy = required_metadata.is_empty();
+    let encode_receivers = |receivers: Vec<unified::Receiver>| {
+        let items = receivers
+            .into_iter()
+            .map(unified::Uitem::Data)
+            .chain(required_metadata.iter().cloned().map(unified::Uitem::Metadata))
+            .collect();
+        unified::Address::try_from_items(revision, items)
+            .map(|address| address.encode(&parsed_net))
+            .map_err(|_| Error::InvalidAddress)
+    };
+
     // Extract individual receivers and create single-receiver addresses
     let mut orchard_addr: Option<String> = None;
     let mut sapling_addr: Option<String> = None;
@@ -275,30 +308,20 @@ pub fn parse_unified_address(network: &str, unified_address: &str) -> Result<JsV
         match receiver {
             unified::Receiver::Orchard(data) => {
                 shielded_receivers.push(unified::Receiver::Orchard(data));
-                // Create a unified address with only Orchard receiver
-                let single_ua = unified::Address::try_from_items(revision, vec![unified::Uitem::Data(unified::Receiver::Orchard(data))])
-                    .map_err(|_| Error::InvalidAddress)?;
-                // Encode the single-receiver UA
-                orchard_addr = Some(single_ua.encode(&parsed_net));
+                orchard_addr = Some(encode_receivers(vec![unified::Receiver::Orchard(data)])?);
             }
             unified::Receiver::Sapling(data) => {
                 shielded_receivers.push(unified::Receiver::Sapling(data));
-                // Create a unified address with only Sapling receiver
-                let single_ua = unified::Address::try_from_items(revision, vec![unified::Uitem::Data(unified::Receiver::Sapling(data))])
-                    .map_err(|_| Error::InvalidAddress)?;
-                // Encode the single-receiver UA
-                sapling_addr = Some(single_ua.encode(&parsed_net));
+                sapling_addr = Some(encode_receivers(vec![unified::Receiver::Sapling(data)])?);
 
-                // Also generate traditional zs format address
-                use sapling::PaymentAddress;
-                if let Some(payment_addr) = PaymentAddress::from_bytes(&data) {
+                if can_encode_legacy && let Some(payment_addr) = sapling::PaymentAddress::from_bytes(&data) {
                     sapling_zs_addr = Some(payment_addr.encode(&net));
                 }
             }
             unified::Receiver::P2pkh(data) => {
-                // Create a standalone transparent P2PKH address
-                let t_addr = TransparentAddress::PublicKeyHash(data);
-                transparent_addr = Some(t_addr.encode(&net));
+                if can_encode_legacy {
+                    transparent_addr = Some(TransparentAddress::PublicKeyHash(data).encode(&net));
+                }
             }
             unified::Receiver::P2sh(_) | unified::Receiver::PqP2sh(_) | unified::Receiver::Unknown { .. } => {
                 return Err(Error::InvalidAddress);
@@ -306,20 +329,61 @@ pub fn parse_unified_address(network: &str, unified_address: &str) -> Result<JsV
         }
     }
 
-    let shielded_ua =
-        unified::Address::try_from_items(revision, shielded_receivers.into_iter().map(unified::Uitem::Data).collect()).map_err(|_| Error::InvalidAddress)?;
-
-    // Create the result structure
-    let result = UnifiedAddresses {
-        unified: shielded_ua.encode(&parsed_net),
+    Ok(UnifiedAddresses {
+        unified: encode_receivers(shielded_receivers)?,
         full_unified: unified_address.to_string(),
         orchard: orchard_addr,
         sapling: sapling_addr,
         sapling_zs: sapling_zs_addr,
         transparent: transparent_addr,
         address_index: None,
-    };
+    })
+}
 
-    // Convert to JsValue using serde_wasm_bindgen
-    Ok(serde_wasm_bindgen::to_value(&result)?)
+#[cfg(test)]
+mod tests {
+    use super::{parse_unified_address_components, unified_addresses_from_full};
+    use zcash_keys::{
+        address::UnifiedAddress,
+        keys::{UnifiedAddressRequest, UnifiedSpendingKey},
+    };
+    use zcash_protocol::consensus::{BlockHeight, MainNetwork};
+
+    #[test]
+    fn unified_address_components_preserve_recipient_expiry() {
+        let (address, _) = UnifiedSpendingKey::from_seed(&MainNetwork, &[0; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key()
+            .default_address(UnifiedAddressRequest::AllAvailableKeys)
+            .unwrap();
+        let orchard = *address.orchard().unwrap();
+        let sapling = *address.sapling().unwrap();
+        let transparent = *address.transparent().unwrap().legacy().unwrap();
+
+        for (expiry_height, expiry_time) in [(Some(BlockHeight::from_u32(4_000_000)), None), (None, Some(2_000_000_000))] {
+            let full = UnifiedAddress::from_receivers(Some(orchard), Some(sapling), Some(transparent), expiry_height, expiry_time).unwrap();
+            let encoded = full.encode(&MainNetwork);
+            let parsed = parse_unified_address_components("main", &encoded).unwrap();
+            let derived = unified_addresses_from_full(&full, &MainNetwork, None);
+
+            for components in [parsed, derived] {
+                assert_eq!(components.full_unified, encoded);
+                assert!(components.sapling_zs.is_none());
+                assert!(components.transparent.is_none());
+
+                for (encoded, has_orchard, has_sapling) in [
+                    (components.unified, true, true),
+                    (components.orchard.unwrap(), true, false),
+                    (components.sapling.unwrap(), false, true),
+                ] {
+                    let projected = UnifiedAddress::decode(&MainNetwork, &encoded).unwrap();
+                    assert_eq!(projected.expiry_height(), expiry_height);
+                    assert_eq!(projected.expiry_time(), expiry_time);
+                    assert_eq!(projected.orchard(), has_orchard.then_some(&orchard));
+                    assert_eq!(projected.sapling(), has_sapling.then_some(&sapling));
+                    assert!(!projected.has_transparent());
+                }
+            }
+        }
+    }
 }

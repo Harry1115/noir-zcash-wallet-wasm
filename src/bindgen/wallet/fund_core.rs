@@ -21,11 +21,14 @@ impl WebWallet {
     /// # Returns
     ///
     /// Returns a UnifiedAddresses object containing:
-    /// - unified: The shielded unified address (u1 format with Orchard/Sapling receivers only)
+    /// - unified: The shielded unified address containing only Orchard/Sapling receivers
     /// - orchard: Orchard-only unified address (if available)
-    /// - sapling: Sapling-only unified address (u1 format, if available)
+    /// - sapling: Sapling-only unified address (if available)
     /// - sapling_zs: Sapling traditional address (zs format, if available)
     /// - transparent: Transparent P2PKH address (if available)
+    ///
+    /// Derived unified addresses retain address expiry metadata. Addresses in the
+    /// standalone Sapling and transparent formats are omitted when expiry metadata is present.
     ///
     /// # Example
     ///
