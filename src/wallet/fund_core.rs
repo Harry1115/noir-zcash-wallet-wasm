@@ -6,6 +6,7 @@
 //! `use fund_core::*;` re-exported by the parent module.
 
 use super::*;
+use zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT;
 
 // ---------------------------------------------------------------- fee / policy helpers
 
@@ -26,16 +27,32 @@ pub(super) fn dynamic_zip317_fee_rule(marginal_fee_zats: u64) -> Result<prim_zip
 pub(super) fn validate_expiry_delta_blocks(expiry_delta_blocks: u32) -> Result<u32, Error> {
     if expiry_delta_blocks == 0 {
         Err(Error::Generic("expiry_delta_blocks must be greater than 0".to_string()))
+    } else if expiry_delta_blocks > u32::from(MAX_TX_EXPIRY_HEIGHT) {
+        Err(Error::Generic(format!("expiry_delta_blocks must be at most {MAX_TX_EXPIRY_HEIGHT}")))
     } else {
         Ok(expiry_delta_blocks)
     }
 }
 
+fn validate_transaction_expiry_height(expiry_height: u32) -> Result<BlockHeight, Error> {
+    let expiry_height = BlockHeight::from_u32(expiry_height);
+    if expiry_height > MAX_TX_EXPIRY_HEIGHT {
+        return Err(Error::Generic(format!("Transaction expiry height must be at most {MAX_TX_EXPIRY_HEIGHT}")));
+    }
+    Ok(expiry_height)
+}
+
 pub(super) fn transfer_expiry_height(min_target_height: TargetHeight, expiry_delta_blocks: Option<u32>) -> Result<Option<BlockHeight>, Error> {
     expiry_delta_blocks
-        .map(validate_expiry_delta_blocks)
+        .map(|delta| {
+            let delta = validate_expiry_delta_blocks(delta)?;
+            let target_height = u32::from(BlockHeight::from(min_target_height));
+            let expiry_height = target_height
+                .checked_add(delta)
+                .ok_or_else(|| Error::Generic("Transaction expiry height overflow".into()))?;
+            validate_transaction_expiry_height(expiry_height)
+        })
         .transpose()
-        .map(|delta| delta.map(|delta| BlockHeight::from(min_target_height) + delta))
 }
 
 pub(super) fn transparent_transfer_policies() -> (SpendPolicy, TransparentChangePolicy) {
@@ -729,32 +746,18 @@ where
         };
         self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
         let params = consensus.parameters(self.network, proposal.min_target_height().into())?;
-        let pczt = match expiry_delta_blocks {
-            Some(expiry_delta_blocks) => {
-                create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
-                    &mut *db,
-                    &params,
-                    &WalletClock,
-                    &mut UnwrapErr(SysRng),
-                    account_id,
-                    ovk_policy.clone(),
-                    &proposal,
-                    Some(BlockHeight::from(proposal.min_target_height()) + expiry_delta_blocks),
-                    zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
-                )
-            }
-            None => create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
-                &mut *db,
-                &params,
-                &WalletClock,
-                &mut UnwrapErr(SysRng),
-                account_id,
-                ovk_policy,
-                &proposal,
-                None,
-                zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
-            ),
-        }
+        let expiry = transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
+        let pczt = create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
+            &mut *db,
+            &params,
+            &WalletClock,
+            &mut UnwrapErr(SysRng),
+            account_id,
+            ovk_policy,
+            &proposal,
+            expiry,
+            zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
+        )
         .map_err(|e| Error::Generic(format!("Failed to create PCZT for transfer: {e:?}")))?;
         Ok(pczt)
     }
@@ -980,32 +983,18 @@ where
 
         self.ensure_transparent_proposal_allowed(&*db, &proposal)?;
         let params = consensus.parameters(self.network, proposal.min_target_height().into())?;
-        let pczt = match expiry_delta_blocks {
-            Some(expiry_delta_blocks) => {
-                create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
-                    &mut *db,
-                    &params,
-                    &WalletClock,
-                    &mut UnwrapErr(SysRng),
-                    account_id,
-                    OvkPolicy::Sender,
-                    &proposal,
-                    Some(BlockHeight::from(proposal.min_target_height()) + expiry_delta_blocks),
-                    zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
-                )
-            }
-            None => create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
-                &mut *db,
-                &params,
-                &WalletClock,
-                &mut UnwrapErr(SysRng),
-                account_id,
-                OvkPolicy::Sender,
-                &proposal,
-                None,
-                zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
-            ),
-        }
+        let expiry = transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
+        let pczt = create_pczt_from_proposal::<_, _, <MemoryWalletDb<Network> as InputSource>::Error, _, <prim_zip317::FeeRule as FeeRule>::Error, _>(
+            &mut *db,
+            &params,
+            &WalletClock,
+            &mut UnwrapErr(SysRng),
+            account_id,
+            OvkPolicy::Sender,
+            &proposal,
+            expiry,
+            zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
+        )
         .map_err(|e| Error::Generic(format!("Failed to create PCZT for shielding: {e:?}")))?;
 
         Ok(pczt)
@@ -1296,6 +1285,7 @@ where
     }
 
     pub async fn pczt_send(&self, pczt: Pczt) -> Result<String, Error> {
+        validate_transaction_expiry_height(*pczt.global().expiry_height())?;
         let prover = get_prover();
         let (spend_vk, output_vk) = prover.verifying_keys();
         let orchard_circuit_version = orchard_circuit_version_for_pczt(&pczt)?;

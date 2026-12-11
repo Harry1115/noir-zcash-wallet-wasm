@@ -3996,6 +3996,7 @@ where
                         expiry_delta_blocks,
                     )
                     .await?;
+                transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
                 transfer_estimate_from_proposal(&proposal, marginal_fee_zats)
             }
             None => {
@@ -4011,6 +4012,7 @@ where
                         expiry_delta_blocks,
                     )
                     .await?;
+                transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
                 let marginal_fee_zats = prim_zip317::marginal_fee(&self.network, BlockHeight::from(proposal.min_target_height()));
                 transfer_estimate_from_proposal(&proposal, marginal_fee_zats.into())
             }
@@ -4071,7 +4073,7 @@ mod tests {
     use zcash_client_backend::proto::service;
     use zcash_primitives::transaction::TxId;
     use zcash_protocol::ShieldedPool;
-    use zcash_protocol::consensus::BlockHeight;
+    use zcash_protocol::consensus::{BlockHeight, MAX_TX_EXPIRY_HEIGHT};
     use zcash_protocol::value::Zatoshis;
 
     fn txid(value: u8) -> TxId {
@@ -4584,6 +4586,7 @@ mod tests {
         assert!(dynamic_zip317_fee_rule(5_000).is_ok());
         assert!(validate_expiry_delta_blocks(0).is_err());
         assert_eq!(validate_expiry_delta_blocks(12).unwrap(), 12);
+        assert!(validate_expiry_delta_blocks(u32::from(MAX_TX_EXPIRY_HEIGHT) + 1).is_err());
     }
 
     #[test]
@@ -4591,6 +4594,13 @@ mod tests {
         let min_target = TargetHeight::from(BlockHeight::from_u32(2_000_000));
         assert_eq!(transfer_expiry_height(min_target, Some(12)).unwrap(), Some(BlockHeight::from_u32(2_000_012)),);
         assert_eq!(transfer_expiry_height(min_target, None).unwrap(), None);
+
+        let target_before_limit = TargetHeight::from(MAX_TX_EXPIRY_HEIGHT - 1);
+        assert_eq!(transfer_expiry_height(target_before_limit, Some(1)).unwrap(), Some(MAX_TX_EXPIRY_HEIGHT));
+        assert!(transfer_expiry_height(target_before_limit, Some(2)).is_err());
+
+        let max_target = TargetHeight::from(BlockHeight::from_u32(u32::MAX));
+        assert!(transfer_expiry_height(max_target, Some(1)).is_err());
     }
 
     #[test]
