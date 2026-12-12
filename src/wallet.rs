@@ -258,6 +258,7 @@ struct TransactionToSubmit {
     txid: TxId,
     raw: service::RawTransaction,
     requires_zero_indexer: bool,
+    has_pq_inputs: bool,
 }
 
 fn requires_zero_indexer(transaction: &Transaction) -> bool {
@@ -291,6 +292,25 @@ fn lightwalletd_status(error: Error) -> tonic::Status {
         Error::Grpc(status) => status,
         other => tonic::Status::unknown(other.to_string()),
     }
+}
+
+fn classify_send_response(response: service::SendResponse, has_pq_inputs: bool) -> Result<service::SendResponse, tonic::Status> {
+    if has_pq_inputs && response.error_code != 0 {
+        let message = response.error_message.to_ascii_lowercase();
+        let ambiguous = [
+            "already", "duplicate", "known transaction", "queued", "pending", "timeout", "timed out", "unavailable", "unknown",
+            "mempool conflict", "mempool-conflict", "missing inputs", "inputs-missingorspent",
+        ]
+        .iter()
+        .any(|marker| message.contains(marker));
+        if ambiguous || !matches!(response.error_code, 1 | -22 | -25 | -26) {
+            return Err(tonic::Status::unknown(format!(
+                "Transaction submission is uncertain (code {}): {}",
+                response.error_code, response.error_message
+            )));
+        }
+    }
+    Ok(response)
 }
 
 async fn submit_to_first_accepting_endpoint<F, Fut>(
@@ -418,7 +438,7 @@ fn transaction_lookup_timed_out() -> tonic::Status {
 
 async fn submit_transfer_transactions_with<F, Fut>(transactions: NonEmpty<TransactionToSubmit>, mut submit: F) -> TransferResult
 where
-    F: FnMut(service::RawTransaction, bool) -> Fut,
+    F: FnMut(TransactionToSubmit) -> Fut,
     Fut: Future<Output = Result<service::SendResponse, tonic::Status>>,
 {
     let mut stopped = false;
@@ -434,7 +454,7 @@ where
                 error_message: None,
             }
         } else {
-            match submit(transaction.raw, transaction.requires_zero_indexer).await {
+            match submit(transaction).await {
                 Ok(response) if response.error_code == 0 => TransferTransactionResult {
                     tx_id,
                     status: TransferSubmissionStatus::Submitted,
@@ -1374,6 +1394,48 @@ where
         let db = self.sync_db_read("export_snapshot_chunked").await;
         db.encode_chunked(flush_fn)?;
         Ok(())
+    }
+}
+
+impl<P, T> Wallet<MemoryWalletDb<P>, T>
+where
+    P: Parameters,
+    T: GrpcService<tonic::body::Body> + Clone,
+    T::Error: Into<StdError>,
+    T::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <T::ResponseBody as Body>::Error: Into<StdError> + Send,
+{
+    pub async fn send_authorized_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
+        let (transactions, first_submissions, revision) = {
+            let mut db = self.db.write().await;
+            let transactions = Self::load_stored_transfer_transactions(&db, txids)?;
+            let mut first_submissions = Vec::new();
+            for transaction in transactions.iter().filter(|transaction| transaction.has_pq_inputs) {
+                match db.begin_pq_submission(transaction.txid) {
+                    Ok(true) => first_submissions.push(transaction.txid),
+                    Ok(false) => {}
+                    Err(error) => {
+                        for txid in first_submissions {
+                            db.finish_pq_submission(txid, false);
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+            (transactions, first_submissions, db.chain_state_revision())
+        };
+        let result = self.submit_loaded_transfer_transactions(transactions).await;
+        if !first_submissions.is_empty() {
+            let mut db = self.db.write().await;
+            if db.chain_state_revision() == revision {
+                for (txid, outcome) in txids.iter().zip(&result.transactions) {
+                    if first_submissions.contains(txid) {
+                        db.finish_pq_submission(*txid, outcome.status == TransferSubmissionStatus::Rejected);
+                    }
+                }
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -3895,8 +3957,7 @@ where
         Ok(start)
     }
 
-    async fn load_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>) -> Result<NonEmpty<TransactionToSubmit>, Error> {
-        let db = self.db.read().await;
+    fn load_stored_transfer_transactions(db: &W, txids: &NonEmpty<TxId>) -> Result<NonEmpty<TransactionToSubmit>, Error> {
         let mut transactions = Vec::with_capacity(txids.len());
         for requested_txid in txids {
             let tx = db.get_transaction(*requested_txid)?.ok_or(Error::TransactionNotFound(*requested_txid))?;
@@ -3906,12 +3967,14 @@ where
                 txid: tx.txid(),
                 raw: raw_tx,
                 requires_zero_indexer: requires_zero_indexer(&tx),
+                has_pq_inputs: tx.transparent_bundle().is_some_and(|bundle| !bundle.pq_inputs().is_empty()),
             });
         }
         Ok(NonEmpty::from_vec(transactions).expect("txids is non-empty"))
     }
 
-    async fn submit_raw_transaction(&self, raw: service::RawTransaction, requires_zero_indexer: bool) -> Result<service::SendResponse, tonic::Status> {
+    async fn submit_raw_transaction(&self, transaction: TransactionToSubmit) -> Result<service::SendResponse, tonic::Status> {
+        let TransactionToSubmit { raw, requires_zero_indexer, has_pq_inputs, .. } = transaction;
         if requires_zero_indexer && !self.zero_indexer_clients.is_empty() {
             let clients = self.zero_indexer_clients.clone();
             submit_to_zero_indexers_with_fallback(
@@ -3920,22 +3983,25 @@ where
                 self.zero_indexer_send_timeout,
                 move |index, raw| {
                     let mut client = clients[index].clone();
-                    async move { client.send_transaction(raw).await.map(tonic::Response::into_inner) }
+                    async move { classify_send_response(client.send_transaction(raw).await?.into_inner(), has_pq_inputs) }
                 },
-                |raw| self.submit_to_lightwalletd(raw),
+                |raw| self.submit_to_lightwalletd(raw, has_pq_inputs),
             )
             .await
         } else {
-            self.submit_to_lightwalletd(raw).await
+            self.submit_to_lightwalletd(raw, has_pq_inputs).await
         }
     }
 
-    async fn submit_to_lightwalletd(&self, raw: service::RawTransaction) -> Result<service::SendResponse, tonic::Status> {
+    async fn submit_to_lightwalletd(&self, raw: service::RawTransaction, has_pq_inputs: bool) -> Result<service::SendResponse, tonic::Status> {
         let mut uncertain = None;
         let result = self
-            .with_lightwalletd(async |mut client, _, _| match client.send_transaction(raw.clone()).await {
+            .with_lightwalletd(async |mut client, _, _| match client
+                .send_transaction(raw.clone())
+                .await
+                .and_then(|response| classify_send_response(response.into_inner(), has_pq_inputs))
+            {
                 Ok(response) => {
-                    let response = response.into_inner();
                     if response.error_code != 0 {
                         LightwalletdRpc::log_current_failure(&tonic::Status::failed_precondition(format!(
                             "Transaction rejected (code {}): {}",
@@ -3958,15 +4024,12 @@ where
     }
 
     async fn submit_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
-        let transactions = self.load_stored_transfer_transactions(txids).await?;
-        Ok(submit_transfer_transactions_with(transactions, |raw, requires_zero_indexer| {
-            self.submit_raw_transaction(raw, requires_zero_indexer)
-        })
-        .await)
+        let transactions = Self::load_stored_transfer_transactions(&*self.db.read().await, txids)?;
+        Ok(self.submit_loaded_transfer_transactions(transactions).await)
     }
 
-    pub async fn send_authorized_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
-        self.submit_stored_transfer_transactions(txids).await
+    async fn submit_loaded_transfer_transactions(&self, transactions: NonEmpty<TransactionToSubmit>) -> TransferResult {
+        submit_transfer_transactions_with(transactions, |transaction| self.submit_raw_transaction(transaction)).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4301,6 +4364,7 @@ mod tests {
                     ..Default::default()
                 },
                 requires_zero_indexer: false,
+                has_pq_inputs: false,
             },
             tail: vec![super::TransactionToSubmit {
                 txid: txid(2),
@@ -4309,6 +4373,7 @@ mod tests {
                     ..Default::default()
                 },
                 requires_zero_indexer: true,
+                has_pq_inputs: false,
             }],
         }
     }
@@ -4316,8 +4381,8 @@ mod tests {
     #[tokio::test]
     async fn transfer_submission_reports_all_successes_in_order() {
         let mut routes = vec![];
-        let result = submit_transfer_transactions_with(two_raw_transactions(), |_, route| {
-            routes.push(route);
+        let result = submit_transfer_transactions_with(two_raw_transactions(), |transaction| {
+            routes.push(transaction.requires_zero_indexer);
             async { Ok(service::SendResponse::default()) }
         })
         .await;
@@ -4525,7 +4590,7 @@ mod tests {
             Ok(service::SendResponse::default()),
         ]);
 
-        let result = submit_transfer_transactions_with(two_raw_transactions(), |_, _| {
+        let result = submit_transfer_transactions_with(two_raw_transactions(), |_| {
             let response = responses.pop_front().unwrap();
             async move { response }
         })
@@ -4549,7 +4614,7 @@ mod tests {
             }),
         ]);
 
-        let result = submit_transfer_transactions_with(two_raw_transactions(), |_, _| {
+        let result = submit_transfer_transactions_with(two_raw_transactions(), |_| {
             let response = responses.pop_front().unwrap();
             async move { response }
         })
@@ -4566,7 +4631,7 @@ mod tests {
     async fn transfer_submission_stops_after_transport_uncertainty() {
         let mut responses = VecDeque::from([Err(tonic::Status::unavailable("offline")), Ok(service::SendResponse::default())]);
 
-        let result = submit_transfer_transactions_with(two_raw_transactions(), |_, _| {
+        let result = submit_transfer_transactions_with(two_raw_transactions(), |_| {
             let response = responses.pop_front().unwrap();
             async move { response }
         })

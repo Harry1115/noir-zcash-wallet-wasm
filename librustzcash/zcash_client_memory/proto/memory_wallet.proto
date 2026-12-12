@@ -180,6 +180,7 @@ message TransactionEntry {
   optional uint64 fee = 6;
   optional uint32 target_height = 7;
   optional uint32 mined_height = 8;
+  bool pq_submission_rejected = 9;
 }
 
 message TransactionDataRequest {

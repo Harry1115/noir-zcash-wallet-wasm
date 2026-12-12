@@ -1152,18 +1152,21 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         Ok(())
     }
 
-    /// Checks the persisted transaction table before reusing a Bonsai input.
+    /// Returns PQ outpoints reserved by locally created transactions at the target height.
     #[cfg(feature = "transparent-inputs")]
-    pub fn ensure_pq_inputs_available(
+    pub fn occupied_pq_outpoints(
         &self,
-        inputs: &std::collections::HashSet<OutPoint>,
         target: BlockHeight,
-    ) -> Result<(), Error> {
+    ) -> Result<std::collections::HashSet<OutPoint>, Error> {
         use zcash_primitives::transaction::{Transaction, TxVersion};
         use zcash_protocol::consensus::BranchId;
 
+        let mut occupied = std::collections::HashSet::new();
         for entry in self.tx_table.values().filter(|entry| entry.created_locally()) {
-            if entry.mined_height().is_none() && entry.expiry_height().is_some_and(|expiry| expiry < target) {
+            if entry.mined_height().is_none()
+                && (entry.pq_submission == PqSubmission::Rejected
+                    || entry.expiry_height().is_some_and(|expiry| expiry < target))
+            {
                 continue;
             }
             let Some(raw) = entry.raw() else { continue };
@@ -1172,13 +1175,52 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 continue;
             }
             let tx = Transaction::read(raw, BranchId::Nu8).map_err(Error::Io)?;
-            if tx.transparent_bundle().is_some_and(|bundle| {
-                bundle.pq_inputs().iter().any(|input| inputs.contains(input.prevout()))
-            }) {
-                return Err(Error::Other("Bonsai input is already spent by a wallet transaction".into()));
+            if let Some(bundle) = tx.transparent_bundle() {
+                occupied.extend(bundle.pq_inputs().iter().map(|input| input.prevout().clone()));
             }
         }
+        Ok(occupied)
+    }
+
+    /// Checks the persisted transaction table before reusing a Bonsai input.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn ensure_pq_inputs_available(
+        &self,
+        inputs: &std::collections::HashSet<OutPoint>,
+        target: BlockHeight,
+    ) -> Result<(), Error> {
+        if !self.occupied_pq_outpoints(target)?.is_disjoint(inputs) {
+            return Err(Error::Other("Bonsai input is already spent by a wallet transaction".into()));
+        }
         Ok(())
+    }
+
+    /// Claims a PQ transaction's first submission in this process. A recovered or overlapping
+    /// submission cannot establish that no earlier attempt reached the network.
+    pub fn begin_pq_submission(&mut self, txid: TxId) -> Result<bool, Error> {
+        let entry = self.tx_table._get_mut(&txid).ok_or(Error::TransactionNotFound(txid))?;
+        match entry.pq_submission {
+            PqSubmission::Unattempted => {
+                entry.pq_submission = PqSubmission::FirstInFlight;
+                Ok(true)
+            }
+            PqSubmission::FirstInFlight => {
+                entry.pq_submission = PqSubmission::Retained;
+                Ok(false)
+            }
+            PqSubmission::Retained => Ok(false),
+            PqSubmission::Rejected => Err(Error::Other("The Bonsai transaction was rejected; request a new quote".into())),
+        }
+    }
+
+    /// Records whether the first submission was definitively rejected, provided no other
+    /// submission or positive chain observation superseded it.
+    pub fn finish_pq_submission(&mut self, txid: TxId, rejected: bool) {
+        if let Some(entry) = self.tx_table._get_mut(&txid)
+            && entry.pq_submission == PqSubmission::FirstInFlight
+        {
+            entry.pq_submission = if rejected { PqSubmission::Rejected } else { PqSubmission::Retained };
+        }
     }
 
     /// Get the unscanned ranges from the scan queue and their corresponding tree indices.

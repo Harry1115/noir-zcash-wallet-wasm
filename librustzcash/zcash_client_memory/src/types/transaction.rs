@@ -25,6 +25,14 @@ impl Deref for TxLocatorMap {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PqSubmission {
+    Retained,
+    Unattempted,
+    FirstInFlight,
+    Rejected,
+}
+
 /// A table of received notes. Corresponds to sapling_received_notes and orchard_received_notes tables.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TransactionEntry {
@@ -42,6 +50,7 @@ pub(crate) struct TransactionEntry {
     ///   other wallet that uses the same seed (including previous installations of the same
     ///   wallet application.)
     _target_height: Option<TargetHeight>,
+    pub(crate) pq_submission: PqSubmission,
 }
 impl TransactionEntry {
     pub fn new_from_tx_meta(tx_meta: WalletTx<AccountId>, height: BlockHeight) -> Self {
@@ -53,6 +62,7 @@ impl TransactionEntry {
             raw: None,
             fee: None,
             _target_height: None,
+            pq_submission: PqSubmission::Retained,
         }
     }
     pub(crate) fn expiry_height(&self) -> Option<BlockHeight> {
@@ -130,6 +140,7 @@ impl TransactionTable {
             Entry::Occupied(mut entry) => {
                 entry.get_mut().tx_index = Some(u32::from(tx_meta.block_index()));
                 entry.get_mut().tx_status = TransactionStatus::Mined(height);
+                entry.get_mut().pq_submission = PqSubmission::Retained;
             }
             Entry::Vacant(entry) => {
                 entry.insert(TransactionEntry::new_from_tx_meta(tx_meta, height));
@@ -151,6 +162,7 @@ impl TransactionTable {
                 entry.get_mut().tx_status = mined_height
                     .map(TransactionStatus::Mined)
                     .unwrap_or(TransactionStatus::NotInMainChain);
+                entry.get_mut().pq_submission = PqSubmission::Retained;
                 // replace the block if it's not already set
                 entry.get_mut().block = (*block).or(entry.get().block);
             }
@@ -165,6 +177,7 @@ impl TransactionTable {
                     raw: None,
                     fee: None,
                     _target_height: None,
+                    pq_submission: PqSubmission::Retained,
                 });
             }
         }
@@ -177,6 +190,13 @@ impl TransactionTable {
         fee: Option<Zatoshis>,
         target_height: Option<TargetHeight>,
     ) {
+        let new_submission = if target_height.is_some()
+            && tx.transparent_bundle().is_some_and(|bundle| !bundle.pq_inputs().is_empty())
+        {
+            PqSubmission::Unattempted
+        } else {
+            PqSubmission::Retained
+        };
         match self.0.entry(tx.txid()) {
             Entry::Occupied(mut entry) => {
                 if fee.is_some() {
@@ -187,6 +207,9 @@ impl TransactionTable {
                 let mut raw = Vec::new();
                 tx.write(&mut raw).unwrap();
                 entry.get_mut().raw = Some(raw);
+                if target_height.is_none() || entry.get().pq_submission == PqSubmission::Rejected {
+                    entry.get_mut().pq_submission = new_submission;
+                }
             }
             Entry::Vacant(entry) => {
                 let mut raw = Vec::new();
@@ -199,6 +222,7 @@ impl TransactionTable {
                     raw: Some(raw),
                     fee,
                     _target_height: target_height,
+                    pq_submission: new_submission,
                 });
             }
         }
@@ -211,6 +235,9 @@ impl TransactionTable {
     ) -> Result<(), Error> {
         if let Some(entry) = self.0.get_mut(txid) {
             entry.tx_status = status;
+            if status != TransactionStatus::TxidNotRecognized {
+                entry.pq_submission = PqSubmission::Retained;
+            }
             Ok(())
         } else {
             Err(Error::TransactionNotFound(*txid))
@@ -334,6 +361,7 @@ mod serialization {
                 raw_tx: entry.raw,
                 fee: entry.fee.map(Into::into),
                 target_height: entry._target_height.map(Into::into),
+                pq_submission_rejected: entry.pq_submission == PqSubmission::Rejected,
                 mined_height: match entry.tx_status {
                     TransactionStatus::Mined(height) => Some(height.into()),
                     _ => None,
@@ -364,6 +392,11 @@ mod serialization {
                 _target_height: entry
                     .target_height
                     .map(|h| TargetHeight::from(BlockHeight::from(h))),
+                pq_submission: if entry.pq_submission_rejected {
+                    PqSubmission::Rejected
+                } else {
+                    PqSubmission::Retained
+                },
             })
         }
     }

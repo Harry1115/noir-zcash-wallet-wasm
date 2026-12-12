@@ -1310,7 +1310,7 @@ where
         drop(db);
 
         tracing::info!("📡 Broadcasting transaction to network...");
-        let submission = self.send_authorized_transactions(&NonEmpty::new(txid)).await?;
+        let submission = self.submit_stored_transfer_transactions(&NonEmpty::new(txid)).await?;
         let transaction = submission
             .transactions
             .into_iter()

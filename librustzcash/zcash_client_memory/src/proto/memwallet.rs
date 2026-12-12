@@ -676,6 +676,8 @@ pub struct TransactionEntry {
     pub target_height: ::core::option::Option<u32>,
     #[prost(uint32, optional, tag = "8")]
     pub mined_height: ::core::option::Option<u32>,
+    #[prost(bool, tag = "9")]
+    pub pq_submission_rejected: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransactionDataRequest {

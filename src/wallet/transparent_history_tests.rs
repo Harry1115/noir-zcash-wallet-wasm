@@ -429,10 +429,93 @@ async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
         vec![],
     );
-    let status = wallet.submit_to_lightwalletd(raw).await.unwrap_err();
+    let status = wallet.submit_to_lightwalletd(raw, false).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert!(main.0.lock().unwrap().is_empty());
     assert!(backup.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn pq_broadcast_reservations_survive_recovery_except_after_a_definitive_first_rejection() {
+    use super::TransferSubmissionStatus::{Rejected, Submitted, Unknown};
+    use zcash_client_backend::data_api::SentTransaction;
+    use zcash_protocol::value::ZatBalance;
+
+    let outpoint = OutPoint::new([7; 32], 0);
+    let fee = Zatoshis::const_from_u64(10_000);
+    let tx = TransactionData::from_parts_v7_balanced(
+        BranchId::Nu8,
+        0,
+        TIP + 20,
+        ZatBalance::const_from_i64(10_000),
+        |_| Some(Zatoshis::const_from_u64(80_000)),
+        Zatoshis::ZERO,
+        Some(Bundle::from_parts(
+            vec![],
+            vec![TxOut::new(Zatoshis::const_from_u64(70_000), Script::default())],
+            vec![transparent::bundle::pq::Input::new(outpoint.clone(), Script::default(), u32::MAX).unwrap()],
+            vec![],
+            Authorized,
+        )),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    let target = TIP + 1;
+    let stage = |db: &mut MemoryWalletDb<Network>| {
+        db.store_transactions_to_be_sent(&[SentTransaction::new(
+            &tx,
+            time::OffsetDateTime::now_utc(),
+            target.into(),
+            Default::default(),
+            &[],
+            fee,
+            &[],
+        )])
+        .unwrap();
+    };
+    let rejected = service::SendResponse { error_code: 1, ..Default::default() };
+    let txids = nonempty::NonEmpty::new(tx.txid());
+
+    let cases = [
+        (Some(rejected.clone()), Rejected),
+        (None, Unknown),
+        (Some(service::SendResponse::default()), Submitted),
+        (Some(service::SendResponse { error_code: -27, ..Default::default() }), Unknown),
+        (Some(service::SendResponse { error_code: -26, error_message: "txn-already-in-mempool".into() }), Unknown),
+        (Some(service::SendResponse { error_code: -1, error_message: "internal error".into() }), Unknown),
+    ];
+    for (response, initial_status) in cases {
+        let (mut wallet, _, _) = fixture();
+        let rpc = HistoryRpc::default();
+        match response {
+            Some(response) => rpc.reply("/SendTransaction", vec![response]),
+            None => rpc.fail::<service::SendResponse>("/SendTransaction", tonic::Status::deadline_exceeded("no acknowledgement")),
+        }
+        wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+        stage(&mut *wallet.db.write().await);
+        assert!(wallet.db.read().await.ensure_pq_inputs_available(&[outpoint.clone()].into(), target).is_err());
+        assert_eq!(wallet.send_authorized_transactions(&txids).await.unwrap().transactions[0].status, initial_status);
+        assert_eq!(wallet.db.read().await.occupied_pq_outpoints(target).unwrap().contains(&outpoint), initial_status != Rejected);
+
+        let snapshot = wallet.db_to_bytes().await.unwrap();
+        *wallet.db.write().await = MemoryWalletDb::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
+        assert_eq!(wallet.db.read().await.occupied_pq_outpoints(target).unwrap().contains(&outpoint), initial_status != Rejected);
+        if initial_status == Rejected {
+            assert!(wallet.send_authorized_transactions(&txids).await.is_err());
+            stage(&mut *wallet.db.write().await);
+            rpc.reply("/SendTransaction", vec![service::SendResponse::default()]);
+        } else {
+            rpc.reply("/SendTransaction", vec![rejected.clone()]);
+        }
+        let expected = if initial_status == Rejected { Submitted } else { Rejected };
+        assert_eq!(wallet.send_authorized_transactions(&txids).await.unwrap().transactions[0].status, expected);
+        assert!(wallet.db.read().await.occupied_pq_outpoints(target).unwrap().contains(&outpoint));
+        assert!(rpc.0.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
