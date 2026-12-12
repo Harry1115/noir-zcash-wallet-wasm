@@ -246,6 +246,8 @@ export interface BonsaiUtxo {
     outputIndex: number;
     valueZats: string;
     minedHeight: number;
+    /** First valid spend block for coinbase outputs identified during discovery. */
+    maturityHeight?: number;
 }
 
 export interface BonsaiHistoryEntry {
@@ -369,13 +371,12 @@ impl WebWallet {
 
         let target = height + 1;
         let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
-        let mut coins: Vec<_> = self
+        let coins: Vec<_> = self
             .bonsai_fetch_utxos(client, receiver, height)
             .await?
             .into_iter()
             .filter(|coin| target - coin.mined_height >= min_confirmations)
             .collect();
-        coins.sort_unstable_by(|left, right| (left.outpoint.hash(), left.output_index).cmp(&(right.outpoint.hash(), right.output_index)));
         let mut spendable = Vec::with_capacity(coins.len());
         for coin in coins {
             let raw = tokio_with_wasm::alias::time::timeout(
@@ -397,13 +398,8 @@ impl WebWallet {
                 spendable.push(coin);
             }
         }
-        let inputs = spendable.iter().map(|coin| coin.outpoint.clone()).collect();
-        self.inner
-            .db
-            .read()
-            .await
-            .ensure_pq_inputs_available(&inputs, target.into())
-            .map_err(bonsai_input_error)?;
+        let occupied = self.inner.db.read().await.occupied_pq_outpoints(target.into())?;
+        spendable.retain(|coin| !occupied.contains(&coin.outpoint));
         Ok(spendable)
     }
 
@@ -454,8 +450,8 @@ impl WebWallet {
         let (mut client, height) = self.bonsai_testnet_client().await?;
         let block_hash = self.bonsai_block_hash(&mut client, height).await?;
         let receiver = read_utxos::parse_receiver(source)?;
-        let coins = self.bonsai_spend_inputs(&mut client, &receiver, height).await?;
-        let amounts = spend::payment_amounts(&coins, height, &payment_recipient, amount)?;
+        let mut coins = self.bonsai_spend_inputs(&mut client, &receiver, height).await?;
+        let amounts = spend::select_payment_inputs(&mut coins, height, &payment_recipient, amount)?;
         if self.bonsai_block_hash(&mut client, height).await? != block_hash {
             return Err(Error::BonsaiQuoteChanged);
         }
@@ -1368,7 +1364,8 @@ impl WebWallet {
     }
 
     /// Quote a fixed payment or Max from a receiver already derived or discovered for this account.
-    /// Pass the address for the selected receiver as `recipient` and omit the amount for Max.
+    /// `account_id` and `receiver_index` select the source. Pass the destination as `recipient` for both fixed payments and Max.
+    /// Omit the amount for Max. Insufficient funds raise `InsufficientTransferFunds`.
     #[cfg(feature = "bonsai-testnet")]
     #[wasm_bindgen(unchecked_return_type = "BonsaiTransferQuote")]
     pub async fn bonsai_estimate_transfer(&self, account_id: u32, receiver_index: u32, recipient: &str, value_zats: Option<u64>) -> Result<JsValue, Error> {
@@ -1437,24 +1434,23 @@ impl WebWallet {
             prepared.amounts,
         )?
         .sign()?;
-        let (mut client, height) = self.bonsai_testnet_client().await?;
-        if height < prepared.height || self.bonsai_block_hash(&mut client, prepared.height).await? != prepared.block_hash {
+        let refreshed = self
+            .bonsai_prepare_transfer(account_id, &source, recipient, value_zats)
+            .await
+            .map_err(bonsai_requote_if_insufficient)?;
+        refreshed.quote.require_approval(approved_quote_id)?;
+        if refreshed.height < prepared.height {
             return Err(Error::BonsaiQuoteChanged);
         }
-        let height = if height == prepared.height {
-            height
+        let checkpoint = if refreshed.height == prepared.height {
+            refreshed.block_hash
         } else {
-            let refreshed = self
-                .bonsai_prepare_transfer(account_id, &source, recipient, value_zats)
-                .await
-                .map_err(bonsai_requote_if_insufficient)?;
-            refreshed.quote.require_approval(approved_quote_id)?;
-            if refreshed.height < prepared.height || self.bonsai_block_hash(&mut client, prepared.height).await? != prepared.block_hash {
-                return Err(Error::BonsaiQuoteChanged);
-            }
-            refreshed.height
+            self.bonsai_block_hash(&mut self.inner.client.clone(), prepared.height).await?
         };
-        let target = height + 1;
+        if checkpoint != prepared.block_hash {
+            return Err(Error::BonsaiQuoteChanged);
+        }
+        let target = refreshed.height + 1;
         if payment.tx.expiry_height() < target.into() {
             return Err(Error::BonsaiQuoteChanged);
         }

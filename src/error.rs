@@ -130,6 +130,7 @@ fn javascript_error_name(error: &Error) -> Option<&'static str> {
         Error::TransactionNotFound(_) => Some("TransactionNotFound"),
         Error::TransparentHistoryIncomplete => Some("TransparentHistoryIncomplete"),
         Error::TransferFeeChanged => Some("TransferFeeChanged"),
+        Error::InsufficientTransferFunds(_) => Some("InsufficientTransferFunds"),
         Error::BonsaiQuoteChanged => Some("BonsaiQuoteChanged"),
         Error::BonsaiDiscoveryReorg => Some("BonsaiDiscoveryReorg"),
         _ => None,

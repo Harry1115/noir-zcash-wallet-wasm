@@ -118,6 +118,8 @@ pub(super) mod read_utxos {
         pub(crate) output_index: u32,
         pub(super) value_zats: String,
         pub(crate) mined_height: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        maturity_height: Option<u32>,
         #[serde(skip)]
         pub(crate) outpoint: transparent::bundle::OutPoint,
         #[serde(skip)]
@@ -175,7 +177,8 @@ pub(super) mod read_utxos {
                     && output.value() > Zatoshis::ZERO
                 {
                     let index = u32::try_from(bundle.vout().len() + index).map_err(|_| tonic::Status::data_loss("Invalid Bonsai history output index"))?;
-                    let coin = BonsaiUtxo::new(txid, index, output.value(), height);
+                    let mut coin = BonsaiUtxo::new(txid, index, output.value(), height);
+                    coin.maturity_height = maturity_height(tx, height);
                     self.outpoints.insert(coin.outpoint.clone(), coin);
                 }
             }
@@ -248,10 +251,15 @@ pub(super) mod read_utxos {
                 output_index,
                 value_zats: u64::from(value).to_string(),
                 mined_height,
+                maturity_height: None,
                 outpoint: transparent::bundle::OutPoint::new(txid.into(), output_index),
                 value,
             }
         }
+    }
+
+    fn maturity_height(tx: &Transaction, height: u32) -> Option<u32> {
+        coinbase::is_coinbase(tx).then(|| height.saturating_add(COINBASE_MATURITY_BLOCKS))
     }
 
     pub(crate) fn spendable_prevout(coin: &BonsaiUtxo, receiver: &ReceiverAddress, tx: &Transaction, mined_height: u64, target: u32) -> Result<bool, Error> {
@@ -268,7 +276,7 @@ pub(super) mod read_utxos {
         {
             return Err(invalid());
         }
-        Ok(!coinbase::is_coinbase(tx) || target.saturating_sub(coin.mined_height) >= COINBASE_MATURITY_BLOCKS)
+        Ok(maturity_height(tx, coin.mined_height).is_none_or(|height| target >= height))
     }
 
     pub(crate) fn validate_replies(receiver: &ReceiverAddress, tip: u32, replies: Vec<GetAddressUtxosReply>) -> Result<Vec<BonsaiUtxo>, Error> {
@@ -527,18 +535,14 @@ pub(super) mod spend {
         .expect("standard action sizes are nonzero")
     }
 
-    pub(crate) fn payment_amounts(
-        coins: &[read_utxos::BonsaiUtxo],
+    pub(crate) fn select_payment_inputs(
+        coins: &mut Vec<read_utxos::BonsaiUtxo>,
         tip: u32,
         recipient: &PaymentRecipient,
         amount: Option<Zatoshis>,
     ) -> Result<PaymentAmounts, Error> {
         recipient.transaction_expiry(tip)?;
-        let total = coins
-            .iter()
-            .map(|coin| coin.value)
-            .sum::<Option<Zatoshis>>()
-            .ok_or_else(|| Error::Generic("Bonsai balance exceeds the monetary range".into()))?;
+        coins.sort_unstable_by_key(|coin| (std::cmp::Reverse(amount.map(|_| coin.value)), *coin.outpoint.hash(), coin.output_index));
 
         // ZIP 317 counts the V7 single-key input using its fixed-size signature and script.
         let parameters = ParameterSet::Bonsai;
@@ -567,12 +571,13 @@ pub(super) mod spend {
         };
         let active = BonsaiHeight::from_u32(tip);
         let fee_rule = fee_rule(tip);
-        let fee = |with_change: bool| {
+        let fee = |count: usize, with_change: bool| {
+            let bytes = input_size.checked_mul(count).ok_or(Error::FailedToCreateTransaction)?;
             let fee = fee_rule
                 .fee_required(
                     &BonsaiTestnet(active),
                     active + 1,
-                    std::iter::repeat_n(InputSize::Known(input_size), coins.len()),
+                    [InputSize::Known(bytes)],
                     output_size.into_iter().chain(with_change.then_some(PqTxOut::SERIALIZED_SIZE)),
                     0,
                     0,
@@ -583,30 +588,33 @@ pub(super) mod spend {
             Ok::<_, Error>(Zatoshis::from_u64(u64::from(fee))?)
         };
 
-        let insufficient = || Error::InsufficientTransferFunds("Bonsai balance does not cover the payment and fee".into());
-        let fee_without_change = fee(false)?;
-        let maximum = (total - fee_without_change).filter(|value| *value > Zatoshis::ZERO).ok_or_else(insufficient)?;
-        let value = amount.unwrap_or(maximum);
-        if value == Zatoshis::ZERO || value > maximum {
-            return Err(insufficient());
+        let mut total = Zatoshis::ZERO;
+        for (index, coin) in coins.iter().enumerate() {
+            let count = index + 1;
+            total = (total + coin.value).ok_or_else(|| Error::Generic("Bonsai balance exceeds the monetary range".into()))?;
+            if amount.is_none() && count < coins.len() {
+                continue;
+            }
+            let exact_fee = fee(count, false)?;
+            let Some(maximum) = total - exact_fee else { continue };
+            let value = amount.unwrap_or(maximum);
+            if value == Zatoshis::ZERO || value > maximum {
+                continue;
+            }
+            let (fee, change) = if value == maximum {
+                (exact_fee, None)
+            } else {
+                let change_fee = fee(count, true)?;
+                let change = (total - value).and_then(|available| available - change_fee);
+                if change.is_none_or(|value| value < Zatoshis::const_from_u64(57)) {
+                    continue;
+                }
+                (change_fee, change)
+            };
+            coins.truncate(count);
+            return Ok(PaymentAmounts { value, fee, change });
         }
-        if value == maximum {
-            return Ok(PaymentAmounts {
-                value,
-                fee: fee_without_change,
-                change: None,
-            });
-        }
-        let fee = fee(true)?;
-        let change = (total - value).and_then(|available| available - fee).ok_or_else(insufficient)?;
-        if change < Zatoshis::const_from_u64(57) {
-            return Err(Error::InsufficientTransferFunds("Bonsai change is below the test network relay minimum".into()));
-        }
-        Ok(PaymentAmounts {
-            value,
-            fee,
-            change: Some(change),
-        })
+        Err(Error::InsufficientTransferFunds("Bonsai balance does not cover the payment and fee".into()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -774,7 +782,12 @@ mod tests {
             ..Default::default()
         };
         assert!(read_utxos::validate_replies(&receiver, height, vec![reply.clone(), reply.clone()]).is_err());
-        let coins = read_utxos::validate_replies(&receiver, height, vec![reply]).unwrap();
+        let dust = GetAddressUtxosReply {
+            index: 3,
+            value_zat: 1,
+            ..reply.clone()
+        };
+        let mut coins = read_utxos::validate_replies(&receiver, height, vec![dust, reply.clone()]).unwrap();
         let mut db = zcash_client_memory::MemoryWalletDb::new(Network::TestNetwork, crate::PRUNING_DEPTH);
         let birthday = AccountBirthday::from_parts(ChainState::empty(BlockHeight::from_u32(height - 100), BlockHash([0; 32])), None);
         let viewing_key = UnifiedSpendingKey::from_seed(&Network::TestNetwork, seed.expose_secret(), account)
@@ -802,7 +815,23 @@ mod tests {
         let destination = ZcashAddress::try_from_encoded(&legacy.encode(&Network::TestNetwork)).unwrap();
         let recipient = destination.encode();
         let destination = spend::PaymentRecipient::parse(&recipient).unwrap();
-        let amounts = spend::payment_amounts(&coins, height, &destination, Some(Zatoshis::const_from_u64(100_000))).unwrap();
+        let second = GetAddressUtxosReply { index: 1, ..reply.clone() };
+        let combined = Some(Zatoshis::const_from_u64(300_000));
+        let mut inputs = read_utxos::validate_replies(&receiver, height, vec![reply, second]).unwrap();
+        let quote_for_inputs = |inputs: &mut Vec<_>| {
+            let amounts = spend::select_payment_inputs(inputs, height, &destination, combined).unwrap();
+            assert_eq!(inputs.len(), 2);
+            serde_json::to_value(spend::TransferQuote::new(0, &receiver.address, &recipient, combined, inputs, &amounts)).unwrap()
+        };
+        let combined_quote = quote_for_inputs(&mut inputs);
+        inputs.reverse();
+        assert_eq!(combined_quote, quote_for_inputs(&mut inputs));
+        let mut sweep = coins.clone();
+        spend::select_payment_inputs(&mut sweep, height, &destination, None).unwrap();
+        assert_eq!(sweep.len(), 2);
+        let amounts = spend::select_payment_inputs(&mut coins, height, &destination, Some(Zatoshis::const_from_u64(100_000))).unwrap();
+        assert_eq!(coins.len(), 1);
+        assert_eq!(coins[0].output_index, 2);
         let quote = spend::TransferQuote::new(0, &receiver.address, &recipient, Some(Zatoshis::const_from_u64(100_000)), &coins, &amounts);
         let quote = serde_json::to_value(&quote).unwrap();
         let payment = spend::prepare_payment(&seed, account, 0, &receiver, &coins, height, destination, None, amounts)
@@ -829,7 +858,7 @@ mod tests {
         payment.tx.write(&mut bytes).unwrap();
         assert_eq!(Transaction::read_and_validate_v7(bytes.as_slice()).unwrap().txid(), payment.tx.txid());
 
-        let max_coins = read_utxos::validate_replies(
+        let mut max_coins = read_utxos::validate_replies(
             &receiver,
             height + 10,
             vec![GetAddressUtxosReply {
@@ -848,7 +877,7 @@ mod tests {
         )
         .unwrap();
         let destination = spend::PaymentRecipient::parse(&recipient).unwrap();
-        let amounts = spend::payment_amounts(&max_coins, height + 10, &destination, None).unwrap();
+        let amounts = spend::select_payment_inputs(&mut max_coins, height + 10, &destination, None).unwrap();
         let max_quote = spend::TransferQuote::new(0, &receiver.address, &recipient, None, &max_coins, &amounts);
         assert!(matches!(
             max_quote.require_approval(quote["quoteId"].as_str().unwrap()),
