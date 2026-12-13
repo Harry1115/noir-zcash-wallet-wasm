@@ -20,7 +20,9 @@ impl Parameters for BonsaiParameters {
 
     fn activation_height(&self, upgrade: NetworkUpgrade) -> Option<BonsaiHeight> {
         match upgrade {
-            NetworkUpgrade::Nu8 => Some(self.1),
+            NetworkUpgrade::Nu8 => crate::wallet::nu8_activation_height(self.0)
+                .map(|height| BonsaiHeight::from_u32(height.into()))
+                .or(Some(self.1)),
             _ => match self.0 {
                 Network::MainNetwork => MAIN_NETWORK.activation_height(upgrade),
                 Network::TestNetwork => TEST_NETWORK.activation_height(upgrade),
@@ -779,7 +781,7 @@ mod tests {
     fn signed_v7_payment_round_trip(network: Network) {
         let seed = SecretVec::new(vec![0x42; 32]);
         let account = zip32::AccountId::ZERO;
-        let height = 4_720_200;
+        let height = 4_726_200;
         let address = receive_address(network, &seed, account, 0, height).unwrap();
         assert_eq!(address, receive_address(network, &seed, account, 0, height + 1).unwrap());
         assert_ne!(address, receive_address(network, &seed, account, 1, height).unwrap());

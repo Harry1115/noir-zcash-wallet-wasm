@@ -87,9 +87,8 @@ fn nu8_legacy_max_builds_the_reviewed_bonsai_v7_proposal() {
     use zcash_keys::address::UnifiedAddress;
 
     let network = Network::TestNetwork;
-    let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
     let (mut db, account) = funded_db();
-    let tip = activation;
+    let tip = BlockHeight::from_u32(4_726_000);
     db.update_chain_tip(tip).unwrap();
     db.with_sapling_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
     db.with_orchard_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
@@ -116,8 +115,7 @@ fn nu8_legacy_max_builds_the_reviewed_bonsai_v7_proposal() {
             ConfirmationsPolicy::default(),
         )
     };
-    assert!(max(&mut db, &nu8::SendParameters::new(network, None)).is_err());
-    let params = nu8::SendParameters::new(network, Some(activation));
+    let params = nu8::SendParameters::new(network, None);
     let proposal = max(&mut db, &params).unwrap();
     assert_eq!(proposal.proposed_version(), Some(TxVersion::V7));
     let amount = proposal_payment_amount_zats(&proposal).unwrap();
@@ -135,7 +133,7 @@ async fn nu8_pczt_uses_the_branch_for_its_target_height() {
     use super::transparent_history_tests::HistoryRpc;
 
     let network = Network::TestNetwork;
-    let activation = network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
+    let activation = BlockHeight::from_u32(4_726_000);
     let recipient = zcash_client_backend::address::Address::Transparent(TransparentAddress::PublicKeyHash([42; 20])).to_zcash_address(&network);
 
     for (target, branch) in [(activation - 1, BranchId::Nu7), (activation, BranchId::Nu8)] {
@@ -146,34 +144,7 @@ async fn nu8_pczt_uses_the_branch_for_its_target_height() {
         db.with_orchard_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
         db.with_ironwood_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
 
-        let primary = HistoryRpc::default();
-        let backup = HistoryRpc::default();
-        let wrong_network = HistoryRpc::default();
-        let info = service::LightdInfo {
-            chain_name: "test".into(),
-            block_height: u64::from(tip),
-            consensus_branch_id: format!("{:08x}", u32::from(BranchId::Nu7)),
-            upgrade_name: "NU8".into(),
-            upgrade_height: activation.into(),
-            ..Default::default()
-        };
-        primary.reply("/GetLightdInfo", vec![info.clone()]);
-        backup.reply("/GetLightdInfo", vec![info.clone()]);
-        wrong_network.reply(
-            "/GetLightdInfo",
-            vec![service::LightdInfo {
-                chain_name: "main".into(),
-                ..info
-            }],
-        );
-
-        let mut wallet = Wallet::new(db, primary, network).unwrap();
-        wallet.set_lightwalletd_options(
-            vec![backup, wrong_network],
-            Duration::from_secs(1),
-            DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
-            vec![vec![0], vec![1], vec![2]],
-        );
+        let wallet = Wallet::new(db, HistoryRpc::default(), network).unwrap();
         mark_transparent_history_checked_for(&wallet).await;
         let pczt = wallet
             .pczt_create_transparent_dynamic_fee(account_id, recipient.clone(), 100_000, None, 5_000)
