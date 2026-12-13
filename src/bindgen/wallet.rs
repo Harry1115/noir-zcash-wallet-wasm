@@ -478,12 +478,13 @@ impl WebWallet {
         source: &str,
         recipient: &str,
         value_zats: Option<u64>,
+        expiry_delta_blocks: Option<u32>,
     ) -> Result<crate::bindgen::bonsai::spend::PreparedTransfer, Error> {
         use crate::bindgen::bonsai::{read_utxos, spend};
         use zcash_protocol::value::Zatoshis;
 
         let amount = value_zats.map(Zatoshis::from_u64).transpose()?;
-        let payment_recipient = spend::PaymentRecipient::parse(self.inner.network, recipient)?;
+        let payment_recipient = spend::PaymentRecipient::parse(self.inner.network, recipient, expiry_delta_blocks)?;
         let (mut client, height) = self.bonsai_client().await?;
         let block_hash = self.bonsai_block_hash(&mut client, height).await?;
         let receiver = read_utxos::parse_receiver(self.inner.network, source)?;
@@ -492,7 +493,7 @@ impl WebWallet {
         if self.bonsai_block_hash(&mut client, height).await? != block_hash {
             return Err(Error::BonsaiQuoteChanged);
         }
-        let quote = spend::TransferQuote::new(account_id, source, recipient, amount, &coins, &amounts);
+        let quote = spend::TransferQuote::new(account_id, source, recipient, amount, &coins, &amounts, expiry_delta_blocks);
         Ok(spend::PreparedTransfer {
             recipient: payment_recipient,
             amounts,
@@ -1434,15 +1435,25 @@ impl WebWallet {
     /// Omit the amount for Max. Insufficient funds raise `InsufficientTransferFunds`.
     #[cfg(feature = "bonsai")]
     #[wasm_bindgen(unchecked_return_type = "BonsaiTransferQuote")]
-    pub async fn bonsai_estimate_transfer(&self, account_id: u32, receiver_index: u32, recipient: &str, value_zats: Option<u64>) -> Result<JsValue, Error> {
+    pub async fn bonsai_estimate_transfer(
+        &self,
+        account_id: u32,
+        receiver_index: u32,
+        recipient: &str,
+        value_zats: Option<u64>,
+        expiry_delta_blocks: Option<u32>,
+    ) -> Result<JsValue, Error> {
         let source = self.bonsai_source_address(account_id, receiver_index).await?;
-        let prepared = self.bonsai_prepare_transfer(account_id, &source, recipient, value_zats).await?;
+        let prepared = self
+            .bonsai_prepare_transfer(account_id, &source, recipient, value_zats, expiry_delta_blocks)
+            .await?;
         self.bonsai_ironwood_anchor(&prepared.recipient.destination, prepared.height).await?;
         Ok(serde_wasm_bindgen::to_value(&prepared.quote)?)
     }
 
     /// Spend the confirmed funds of one Bonsai receiver using an approved Max quote.
     #[cfg(feature = "bonsai")]
+    #[allow(clippy::too_many_arguments)]
     #[wasm_bindgen(unchecked_return_type = "TransferResult")]
     pub async fn bonsai_send_all(
         &self,
@@ -1452,9 +1463,19 @@ impl WebWallet {
         receiver_index: u32,
         recipient: &str,
         approved_quote_id: &str,
+        expiry_delta_blocks: Option<u32>,
     ) -> Result<JsValue, Error> {
-        self.bonsai_transfer(account_id, phrase, passphrase, receiver_index, recipient, approved_quote_id, None)
-            .await
+        self.bonsai_transfer(
+            account_id,
+            phrase,
+            passphrase,
+            receiver_index,
+            recipient,
+            approved_quote_id,
+            None,
+            expiry_delta_blocks,
+        )
+        .await
     }
 
     /// Pay from one Bonsai receiver after verifying the approved quote. Omit the amount for Max.
@@ -1471,6 +1492,7 @@ impl WebWallet {
         recipient: &str,
         approved_quote_id: &str,
         value_zats: Option<u64>,
+        expiry_delta_blocks: Option<u32>,
     ) -> Result<JsValue, Error> {
         use crate::bindgen::bonsai::spend;
         use zcash_client_backend::{
@@ -1482,7 +1504,7 @@ impl WebWallet {
         let source = self.bonsai_source_address(account_id, receiver_index).await?;
         let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
         let prepared = self
-            .bonsai_prepare_transfer(account_id, &source, recipient, value_zats)
+            .bonsai_prepare_transfer(account_id, &source, recipient, value_zats, expiry_delta_blocks)
             .await
             .map_err(bonsai_requote_if_insufficient)?;
         prepared.quote.require_approval(approved_quote_id)?;
@@ -1502,7 +1524,7 @@ impl WebWallet {
         )?
         .sign()?;
         let refreshed = self
-            .bonsai_prepare_transfer(account_id, &source, recipient, value_zats)
+            .bonsai_prepare_transfer(account_id, &source, recipient, value_zats, expiry_delta_blocks)
             .await
             .map_err(bonsai_requote_if_insufficient)?;
         refreshed.quote.require_approval(approved_quote_id)?;

@@ -409,6 +409,7 @@ pub(super) mod spend {
             requested_amount: Option<Zatoshis>,
             coins: &[read_utxos::BonsaiUtxo],
             payment: &PaymentAmounts,
+            expiry_delta_blocks: Option<u32>,
         ) -> Self {
             let mut hash = Sha256::new();
             hash.update(b"noir-bonsai-transfer-v2");
@@ -421,6 +422,9 @@ pub(super) mod spend {
             hash.update([u8::from(requested_amount.is_some())]);
             hash.update(u64::from(payment.value).to_le_bytes());
             hash.update(u64::from(payment.fee).to_le_bytes());
+            if let Some(delta) = expiry_delta_blocks {
+                hash.update(delta.to_le_bytes());
+            }
             for coin in coins {
                 hash.update(coin.outpoint.hash());
                 hash.update(coin.output_index.to_le_bytes());
@@ -450,11 +454,12 @@ pub(super) mod spend {
     pub(crate) struct PaymentRecipient {
         pub(crate) destination: Destination,
         expiry_height: Option<u32>,
+        expiry_delta_blocks: u32,
         pub(crate) expiry_time: Option<u64>,
     }
 
     impl PaymentRecipient {
-        pub(crate) fn parse(network: Network, recipient: &str) -> Result<Self, Error> {
+        pub(crate) fn parse(network: Network, recipient: &str, expiry_delta_blocks: Option<u32>) -> Result<Self, Error> {
             use Destination::{Bonsai, Ironwood, Legacy};
             use zcash_address::unified::{MetadataTypecode, Typecode};
             let parse_transparent = |address: transparent::address::TransparentAddress| match address {
@@ -504,6 +509,7 @@ pub(super) mod spend {
             Ok(Self {
                 destination,
                 expiry_height,
+                expiry_delta_blocks: crate::wallet::validate_expiry_delta_blocks(expiry_delta_blocks.unwrap_or(NU8_DEFAULT_TX_EXPIRY_DELTA))?,
                 expiry_time,
             })
         }
@@ -514,7 +520,7 @@ pub(super) mod spend {
             let expiry = self
                 .expiry_height
                 .unwrap_or(u32::MAX)
-                .min(target + NU8_DEFAULT_TX_EXPIRY_DELTA)
+                .min(target.saturating_add(self.expiry_delta_blocks))
                 .min(u32::from(zcash_protocol::consensus::MAX_TX_EXPIRY_HEIGHT));
             if expiry < target {
                 return Err(Error::InvalidAddress);
@@ -851,14 +857,14 @@ mod tests {
             .unwrap();
         let destination = ZcashAddress::try_from_encoded(&legacy.encode(&network)).unwrap();
         let recipient = destination.encode();
-        let destination = spend::PaymentRecipient::parse(network, &recipient).unwrap();
+        let destination = spend::PaymentRecipient::parse(network, &recipient, Some(5)).unwrap();
         let second = GetAddressUtxosReply { index: 1, ..reply.clone() };
         let combined = Some(Zatoshis::const_from_u64(300_000));
         let mut inputs = read_utxos::validate_replies(&receiver, height, vec![reply, second]).unwrap();
         let quote_for_inputs = |inputs: &mut Vec<_>| {
             let amounts = spend::select_payment_inputs(network, inputs, height, &destination, combined).unwrap();
             assert_eq!(inputs.len(), 2);
-            serde_json::to_value(spend::TransferQuote::new(0, &receiver.address, &recipient, combined, inputs, &amounts)).unwrap()
+            serde_json::to_value(spend::TransferQuote::new(0, &receiver.address, &recipient, combined, inputs, &amounts, Some(5))).unwrap()
         };
         let combined_quote = quote_for_inputs(&mut inputs);
         inputs.reverse();
@@ -869,14 +875,21 @@ mod tests {
         let amounts = spend::select_payment_inputs(network, &mut coins, height, &destination, Some(Zatoshis::const_from_u64(100_000))).unwrap();
         assert_eq!(coins.len(), 1);
         assert_eq!(coins[0].output_index, 2);
-        let quote = spend::TransferQuote::new(0, &receiver.address, &recipient, Some(Zatoshis::const_from_u64(100_000)), &coins, &amounts);
+        let fixed = Some(Zatoshis::const_from_u64(100_000));
+        let quote = spend::TransferQuote::new(0, &receiver.address, &recipient, fixed, &coins, &amounts, Some(5));
         let quote = serde_json::to_value(&quote).unwrap();
+        let changed = spend::TransferQuote::new(0, &receiver.address, &recipient, fixed, &coins, &amounts, None);
+        assert!(matches!(
+            changed.require_approval(quote["quoteId"].as_str().unwrap()),
+            Err(Error::BonsaiQuoteChanged)
+        ));
         let payment = spend::prepare_payment(network, &seed, account, 0, &receiver, &coins, height, destination, None, amounts)
             .unwrap()
             .sign()
             .unwrap();
         assert_eq!(payment.output_pool, PoolType::TRANSPARENT);
         assert_eq!(payment.tx.version(), TxVersion::V7);
+        assert_eq!(u32::from(payment.tx.expiry_height()), height + 1 + 5);
         assert_eq!(payment.tx.consensus_branch_id(), BranchId::Nu8);
         let bundle = payment.tx.transparent_bundle().unwrap();
         assert_eq!(bundle.pq_inputs()[0].prevout(), &coins[0].outpoint);
@@ -913,9 +926,9 @@ mod tests {
             }],
         )
         .unwrap();
-        let destination = spend::PaymentRecipient::parse(network, &recipient).unwrap();
+        let destination = spend::PaymentRecipient::parse(network, &recipient, None).unwrap();
         let amounts = spend::select_payment_inputs(network, &mut max_coins, height + 10, &destination, None).unwrap();
-        let max_quote = spend::TransferQuote::new(0, &receiver.address, &recipient, None, &max_coins, &amounts);
+        let max_quote = spend::TransferQuote::new(0, &receiver.address, &recipient, None, &max_coins, &amounts, None);
         assert!(matches!(
             max_quote.require_approval(quote["quoteId"].as_str().unwrap()),
             Err(Error::BonsaiQuoteChanged)
@@ -925,6 +938,10 @@ mod tests {
             .unwrap()
             .sign()
             .unwrap();
+        assert_eq!(
+            u32::from(max.tx.expiry_height()),
+            height + 11 + zakura_bonsai_primitives::transaction::builder::NU8_DEFAULT_TX_EXPIRY_DELTA
+        );
         assert_eq!(max_quote["amountZats"], u64::from(max.value).to_string());
         assert_eq!(max_quote["feeZats"], u64::from(max.fee).to_string());
         assert_eq!(max.value + max.fee, Some(bundle.pq_outputs()[0].value()));

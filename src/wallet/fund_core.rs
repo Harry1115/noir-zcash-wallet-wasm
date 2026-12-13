@@ -24,7 +24,7 @@ pub(super) fn dynamic_zip317_fee_rule(marginal_fee_zats: u64) -> Result<prim_zip
     .ok_or_else(|| Error::Generic("Invalid ZIP-317 fee parameters".to_string()))
 }
 
-pub(super) fn validate_expiry_delta_blocks(expiry_delta_blocks: u32) -> Result<u32, Error> {
+pub(crate) fn validate_expiry_delta_blocks(expiry_delta_blocks: u32) -> Result<u32, Error> {
     if expiry_delta_blocks == 0 {
         Err(Error::Generic("expiry_delta_blocks must be greater than 0".to_string()))
     } else if expiry_delta_blocks > u32::from(MAX_TX_EXPIRY_HEIGHT) {

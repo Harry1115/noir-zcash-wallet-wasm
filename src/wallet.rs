@@ -140,6 +140,8 @@ pub(crate) use nu8::BonsaiStatus;
 use nu8::{Nu8Consensus, Nu8Report};
 pub(crate) use nu8::{group_lightwalletd_endpoints, nu8_activation_height};
 
+#[cfg(feature = "bonsai")]
+pub(crate) use fund_core::validate_expiry_delta_blocks;
 use fund_core::*;
 
 impl Clock for WalletClock {
