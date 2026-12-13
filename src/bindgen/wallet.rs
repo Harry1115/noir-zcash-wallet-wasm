@@ -61,6 +61,38 @@ pub type MemoryWallet<T> = Wallet<MemoryWalletDb<Network>, T>;
 pub type AccountId = <MemoryWalletDb<Network> as WalletRead>::AccountId;
 pub type NoteRef = <MemoryWalletDb<Network> as InputSource>::NoteRef;
 
+#[derive(Serialize)]
+struct HistoryRow<T> {
+    #[serde(flatten)]
+    entry: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    funding_source: Option<&'static str>,
+}
+
+pub(crate) fn native_pq_payment(db: &MemoryWalletDb<Network>, account: AccountId, txid: TxId) -> Option<(&'static str, u64)> {
+    let tx = db.get_transaction(txid).ok()??;
+    let bundle = tx.transparent_bundle()?;
+    let [payment] = bundle.pq_outputs() else { return None };
+    if !bundle.pq_inputs().is_empty() {
+        return None;
+    }
+    let source = if bundle.vin().is_empty() {
+        if !bundle.vout().is_empty() {
+            return None;
+        }
+        "shielded"
+    } else {
+        if tx.sapling_bundle().is_some() || tx.orchard_bundle().is_some() || tx.ironwood_bundle().is_some() {
+            return None;
+        }
+        for output in bundle.vout() {
+            db.get_transparent_address_metadata(account, &output.recipient_address()?).ok()??;
+        }
+        "transparent"
+    };
+    Some((source, u64::from(payment.value())))
+}
+
 #[cfg(feature = "bonsai")]
 fn bonsai_input_error(error: zcash_client_memory::Error) -> Error {
     match error {
@@ -255,6 +287,7 @@ export interface BonsaiUtxo {
 export interface BonsaiHistoryEntry {
     txid: string;
     minedHeight: number;
+    feeZats?: string;
     received: BonsaiUtxo[];
     spent: BonsaiUtxo[];
 }
@@ -1019,8 +1052,19 @@ impl WebWallet {
             tracing::warn!("Unable to enhance transaction history: {error}");
         }
         let db = self.inner.sync_db_read("read_transaction_history").await;
-        let entries = db.get_transaction_history(AccountId::from(account_id));
-        serde_wasm_bindgen::to_value(&entries).map_err(Error::from)
+        let account = AccountId::from(account_id);
+        let rows = db.get_transaction_history(account).into_iter().map(|mut entry| {
+            let mut funding_source = None;
+            if entry.kind == "send"
+                && let Ok(bytes) = entry.txid.as_slice().try_into()
+                && let Some((source, amount)) = native_pq_payment(&db, account, TxId::from_bytes(bytes))
+            {
+                entry.amount_zatoshis = amount;
+                funding_source = Some(source);
+            }
+            HistoryRow { entry, funding_source }
+        });
+        serde::Serializer::collect_seq(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true), rows).map_err(Error::from)
     }
 
     /// Journal-aware sync: download + scan one batch, return journal data for persistence.
