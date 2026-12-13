@@ -126,6 +126,7 @@ fn nu8_legacy_max_builds_the_reviewed_bonsai_v7_proposal() {
     let transaction = db.get_transaction(txid).unwrap().unwrap();
     assert_eq!(transaction.version(), TxVersion::V7);
     assert_eq!(u64::from(transaction.transparent_bundle().unwrap().pq_outputs()[0].value()), amount);
+    assert_eq!(crate::bindgen::wallet::native_pq_payment(&db, account, txid), Some(("transparent", amount)));
 }
 
 #[tokio::test]

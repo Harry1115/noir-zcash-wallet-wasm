@@ -91,7 +91,7 @@ pub(super) mod read_utxos {
     use zcash_primitives::transaction::{Transaction, TxId, coinbase};
     use zcash_protocol::{
         consensus::{COINBASE_MATURITY_BLOCKS, Parameters as _},
-        value::Zatoshis,
+        value::{BalanceError, Zatoshis},
     };
 
     pub(crate) struct ReceiverAddress {
@@ -158,21 +158,29 @@ pub(super) mod read_utxos {
     pub(crate) struct HistoryEntry {
         txid: String,
         mined_height: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fee_zats: Option<String>,
         received: Vec<BonsaiUtxo>,
         spent: Vec<BonsaiUtxo>,
+    }
+
+    struct HistoryTransaction {
+        height: u32,
+        inputs: Vec<transparent::bundle::OutPoint>,
+        fee: Option<Zatoshis>,
     }
 
     #[derive(Default)]
     pub(crate) struct ReceiverHistory {
         outpoints: std::collections::HashMap<transparent::bundle::OutPoint, BonsaiUtxo>,
-        transactions: std::collections::BTreeMap<TxId, (u32, Vec<transparent::bundle::OutPoint>)>,
+        transactions: std::collections::BTreeMap<TxId, HistoryTransaction>,
     }
 
     impl ReceiverHistory {
         pub(crate) fn record(&mut self, tx: &Transaction, receiver: &ReceiverAddress, height: u32) -> Result<(), Error> {
             let txid = tx.txid();
-            if let Some((seen_height, _)) = self.transactions.get(&txid) {
-                if *seen_height != height {
+            if let Some(seen) = self.transactions.get(&txid) {
+                if seen.height != height {
                     return Err(tonic::Status::data_loss("Bonsai transaction indexed at two heights").into());
                 }
                 return Ok(());
@@ -192,7 +200,13 @@ pub(super) mod read_utxos {
                 }
             }
             let inputs = bundle.pq_inputs().iter().map(|input| input.prevout().clone()).collect();
-            self.transactions.insert(txid, (height, inputs));
+            let fee = if bundle.vin().is_empty() && !bundle.pq_inputs().is_empty() {
+                tx.fee_paid::<BalanceError, _>(|_| Ok(None))
+                    .map_err(|_| tonic::Status::data_loss("Invalid Bonsai transaction fee"))?
+            } else {
+                None
+            };
+            self.transactions.insert(txid, HistoryTransaction { height, inputs, fee });
             Ok(())
         }
 
@@ -207,21 +221,20 @@ pub(super) mod read_utxos {
             for coin in self.outpoints.values() {
                 transactions
                     .entry((coin.mined_height, coin.txid.clone()))
-                    .or_insert_with(|| (vec![], vec![]))
+                    .or_insert_with(|| (vec![], vec![], None))
                     .0
                     .push(coin.clone());
             }
-            for (txid, (height, inputs)) in self.transactions {
+            for (txid, HistoryTransaction { height, inputs, fee }) in self.transactions {
+                let owned_fee = fee.filter(|_| inputs.iter().all(|input| self.outpoints.contains_key(input)));
                 for outpoint in inputs {
                     if let Some(coin) = self.outpoints.get(&outpoint) {
                         if height < coin.mined_height || !spent_outpoints.insert(outpoint) {
                             return Err(tonic::Status::data_loss("Invalid mined spend in Bonsai history").into());
                         }
-                        transactions
-                            .entry((height, txid.to_string()))
-                            .or_insert_with(|| (vec![], vec![]))
-                            .1
-                            .push(coin.clone());
+                        let payment = transactions.entry((height, txid.to_string())).or_insert_with(|| (vec![], vec![], None));
+                        payment.1.push(coin.clone());
+                        payment.2 = owned_fee.map(|value| u64::from(value).to_string());
                     }
                 }
             }
@@ -230,12 +243,13 @@ pub(super) mod read_utxos {
             sort(&mut utxos);
             let history = transactions
                 .into_iter()
-                .map(|((mined_height, txid), (mut received, mut spent))| {
+                .map(|((mined_height, txid), (mut received, mut spent, fee_zats))| {
                     sort(&mut received);
                     sort(&mut spent);
                     HistoryEntry {
                         txid,
                         mined_height,
+                        fee_zats,
                         received,
                         spent,
                     }
@@ -948,5 +962,6 @@ mod tests {
         let restored = serde_json::to_value(restored).unwrap();
         assert_eq!(restored["history"][0]["received"][0]["outputIndex"], 1);
         assert_eq!(restored["history"][1]["spent"][0]["txid"], payment.tx.txid().to_string());
+        assert_eq!(restored["history"][1]["feeZats"], u64::from(max.fee).to_string());
     }
 }
