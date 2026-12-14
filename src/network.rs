@@ -38,10 +38,12 @@ impl Parameters for Network {
     }
 
     fn activation_height(&self, nu: consensus::NetworkUpgrade) -> Option<consensus::BlockHeight> {
-        match self {
-            Network::MainNetwork => zcash_protocol::consensus::Network::MainNetwork.activation_height(nu),
-            Network::TestNetwork => zcash_protocol::consensus::Network::TestNetwork.activation_height(nu),
-        }
+        // ZIP 280 heights until the vendored protocol library supplies them.
+        consensus::Network::from(*self).activation_height(nu).or(match (nu, self) {
+            (consensus::NetworkUpgrade::Nu8, Network::MainNetwork) => Some(consensus::BlockHeight::from_u32(3_685_000)),
+            (consensus::NetworkUpgrade::Nu8, Network::TestNetwork) => Some(consensus::BlockHeight::from_u32(4_726_000)),
+            _ => None,
+        })
     }
 }
 

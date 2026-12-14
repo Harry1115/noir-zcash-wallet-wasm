@@ -5,10 +5,7 @@ use tonic::codegen::http::Uri;
 use zcash_protocol::consensus::NetworkType;
 
 pub(crate) fn nu8_activation_height(network: Network) -> Option<BlockHeight> {
-    network.activation_height(NetworkUpgrade::Nu8).or(match network {
-        Network::TestNetwork => Some(BlockHeight::from_u32(4_726_000)),
-        Network::MainNetwork => None,
-    })
+    network.activation_height(NetworkUpgrade::Nu8)
 }
 
 pub(crate) fn group_lightwalletd_endpoints(urls: &[String]) -> Vec<Vec<usize>> {
@@ -132,10 +129,14 @@ impl Nu8Consensus {
     }
 
     pub(super) fn parameters(&self, network: Network, target: BlockHeight) -> Result<SendParameters, Error> {
-        let mut params = SendParameters::new(network, None);
-        if nu8_activation_height(network).is_some() {
-            return Ok(params);
-        }
+        let height = match nu8_activation_height(network) {
+            Some(height) => Some(height),
+            None => self.inferred_height(target)?,
+        };
+        Ok(SendParameters::new(network, height))
+    }
+
+    fn inferred_height(&self, target: BlockHeight) -> Result<Option<BlockHeight>, Error> {
         let quorum = operator_quorum(self.operator_count);
         let mut active_by = Vec::new();
         let mut scheduled = Vec::new();
@@ -151,11 +152,10 @@ impl Nu8Consensus {
             .iter()
             .find(|&&height| scheduled.iter().filter(|&&other| other == height).count() >= quorum)
         {
-            params.nu8_height = Some(height);
-            return Ok(params);
+            return Ok(Some(height));
         }
         if unscheduled >= quorum {
-            return Ok(params);
+            return Ok(None);
         }
         // After activation the RPC only reports the current branch. A quorum of bound
         // observations is sufficient for targets at or above those reported tips.
@@ -170,14 +170,13 @@ impl Nu8Consensus {
                         "Sync the wallet to confirm the NU8 consensus branch at the transaction height.".into(),
                     ));
                 }
-                params.nu8_height = Some(height);
-                return Ok(params);
+                return Ok(Some(height));
             }
         }
         if activation_indicated {
             return Err(Error::Generic("Unable to confirm NU8 activation with the configured RPC providers.".into()));
         }
-        Ok(params)
+        Ok(None)
     }
 }
 
@@ -198,37 +197,36 @@ mod tests {
     }
 
     #[test]
-    fn nu8_single_report_cannot_override_the_network_schedule() {
-        let activation = BlockHeight::from_u32(4_726_000);
-        let consensus = Nu8Consensus {
-            reports: vec![Nu8Report::ActiveBy(activation + 10)],
-            operator_count: 1,
-        };
-        let params = consensus.parameters(Network::TestNetwork, activation).unwrap();
-        assert_eq!(BranchId::for_height(&params, activation - 1), BranchId::Nu7);
-        assert_eq!(BranchId::for_height(&params, activation), BranchId::Nu8);
-        assert!(consensus.parameters(Network::MainNetwork, activation + 11).is_err());
+    fn nu8_reports_cannot_override_the_network_schedule() {
+        for (network, activation) in [(Network::MainNetwork, 3_685_000), (Network::TestNetwork, 4_726_000)] {
+            let activation = BlockHeight::from_u32(activation);
+            for reports in [
+                vec![Nu8Report::ActiveBy(activation + 10)],
+                vec![Nu8Report::Scheduled(activation - 10); 2],
+                vec![Nu8Report::Unscheduled; 2],
+            ] {
+                let consensus = Nu8Consensus {
+                    operator_count: reports.len(),
+                    reports,
+                };
+                let params = consensus.parameters(network, activation).unwrap();
+                assert_eq!(BranchId::for_height(&params, activation - 1), BranchId::Nu7);
+                assert_eq!(BranchId::for_height(&params, activation), BranchId::Nu8);
+            }
+        }
     }
 
     #[test]
     fn nu8_uses_quorum_for_active_and_conflicting_reports() {
-        let network = Network::MainNetwork;
-        let height = network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
-        let branch = |reports, target| {
-            Nu8Consensus { reports, operator_count: 3 }
-                .parameters(network, target)
-                .map(|params| BranchId::for_height(&params, target))
-                .ok()
-        };
+        let height = Network::MainNetwork.activation_height(NetworkUpgrade::Nu7).unwrap() + 100;
+        let infer = |reports, target| Nu8Consensus { reports, operator_count: 3 }.inferred_height(target);
+        let active = vec![Nu8Report::ActiveBy(height), Nu8Report::ActiveBy(height + 2)];
+        assert_eq!(infer(active.clone(), height + 3).unwrap(), Some(height + 2));
+        assert!(infer(active, height + 1).is_err());
+        assert!(infer(vec![Nu8Report::Scheduled(height), Nu8Report::Scheduled(height + 1)], height + 2).is_err());
         assert_eq!(
-            branch(vec![Nu8Report::ActiveBy(height), Nu8Report::ActiveBy(height + 2)], height + 3),
-            Some(BranchId::Nu8),
-        );
-        assert_eq!(branch(vec![Nu8Report::ActiveBy(height), Nu8Report::ActiveBy(height + 2)], height + 1), None);
-        assert_eq!(branch(vec![Nu8Report::Scheduled(height), Nu8Report::Scheduled(height + 1)], height + 2), None);
-        assert_eq!(
-            branch(vec![Nu8Report::ActiveBy(height), Nu8Report::Unscheduled, Nu8Report::Unscheduled], height + 1),
-            Some(BranchId::Nu7),
+            infer(vec![Nu8Report::ActiveBy(height), Nu8Report::Unscheduled, Nu8Report::Unscheduled], height + 1).unwrap(),
+            None
         );
     }
 

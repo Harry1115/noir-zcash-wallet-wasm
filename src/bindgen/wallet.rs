@@ -208,11 +208,7 @@ export interface ZeroIndexerOptions {
 
 /** Runtime Lightwalletd settings. Supply them again when restoring wallet bytes. */
 export interface LightwalletdOptions {
-    /** Ordered fallback gRPC-Web endpoints for the wallet's network.
-     * NU8 discovery requires a majority of configured operators, with a minimum
-     * of two on mainnet. A single operator is sufficient on testnet.
-     * Subdomains under the same provider domain count as one vote.
-     */
+    /** Ordered fallback gRPC-Web endpoints for the wallet's network. */
     fallbackUrls?: string[];
     /** Concurrent transparent address history requests. Defaults to 6 and accepts 1 through 6. */
     transparentHistoryConcurrency?: number;

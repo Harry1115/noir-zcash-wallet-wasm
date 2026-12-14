@@ -6,9 +6,8 @@ exports `pkg/` with its SHA-256 manifest. It does not build the browser extensio
 
 `make build-bonsai-wasm` adds the dual-network Bonsai bindings to the parallel
 voting package. The extension uses `WebWallet.bonsai_status()` to discover
-runtime readiness. Testnet uses the [NU8 activation height](https://github.com/zcash/librustzcash/commit/ec819291632edf632b1f785484295f95edc245c6)
-and needs only one lightwalletd operator. Mainnet requires at least two independent
-operators until its activation height is known. Select an endpoint that serves PQ-aware `GetAddressUtxos` and
+runtime readiness. Both networks use the [NU8 activation heights](https://zips.z.cash/zip-0280)
+and need only one lightwalletd operator. Select an endpoint that serves PQ-aware `GetAddressUtxos` and
 `GetTaddressTransactions`. The wallet also uses `GetLightdInfo`, `GetBlock`,
 and `GetTransaction` to confirm activation, chain identity, and payment inputs.
 
