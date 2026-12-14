@@ -5053,6 +5053,24 @@ pub fn multi_pool_checkpoint<P0: ShieldedPoolTester, P1: ShieldedPoolTester>(
     ds_factory: impl DataStoreFactory,
     cache: impl TestCache,
 ) {
+    multi_pool_checkpoint_inner::<P0, P1>(ds_factory, cache, false);
+}
+
+/// Checks the same multi-pool scan with a checkpoint at every block near the chain tip.
+#[cfg(feature = "orchard")]
+pub fn multi_pool_checkpoint_with_empty_blocks<P0: ShieldedPoolTester, P1: ShieldedPoolTester>(
+    ds_factory: impl DataStoreFactory,
+    cache: impl TestCache,
+) {
+    multi_pool_checkpoint_inner::<P0, P1>(ds_factory, cache, true);
+}
+
+#[cfg(feature = "orchard")]
+fn multi_pool_checkpoint_inner<P0: ShieldedPoolTester, P1: ShieldedPoolTester>(
+    ds_factory: impl DataStoreFactory,
+    cache: impl TestCache,
+    checkpoint_empty_blocks: bool,
+) {
     // TODO: Allow for Orchard activation after Sapling
     let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache).build::<P0>();
 
@@ -5204,17 +5222,33 @@ pub fn multi_pool_checkpoint<P0: ShieldedPoolTester, P1: ShieldedPoolTester>(
     .map(|(h, pos)| (BlockHeight::from(h), pos.map(Position::from)))
     .collect();
 
+    let expected_history = |checkpoints: Vec<(BlockHeight, Option<Position>)>| {
+        if checkpoint_empty_blocks {
+            // All heights in this fixture are near the tip. In an empty block the
+            // tree position is the one from the previous block.
+            checkpoints.windows(2).flat_map(|pair| {
+                let (height, position) = pair[0];
+                (u32::from(height)..u32::from(pair[1].0))
+                    .map(move |height| (BlockHeight::from(height), position))
+            })
+            .chain(checkpoints.last().copied())
+            .collect()
+        } else {
+            checkpoints
+        }
+    };
+
     let p0_checkpoints = st
         .wallet()
         .get_checkpoint_history(&P0::SHIELDED_PROTOCOL)
         .unwrap();
-    assert_eq!(p0_checkpoints.to_vec(), expected_checkpoints_p0);
+    assert_eq!(p0_checkpoints.to_vec(), expected_history(expected_checkpoints_p0));
 
     let p1_checkpoints = st
         .wallet()
         .get_checkpoint_history(&P1::SHIELDED_PROTOCOL)
         .unwrap();
-    assert_eq!(p1_checkpoints.to_vec(), expected_checkpoints_p1);
+    assert_eq!(p1_checkpoints.to_vec(), expected_history(expected_checkpoints_p1));
 }
 
 #[cfg(feature = "orchard")]

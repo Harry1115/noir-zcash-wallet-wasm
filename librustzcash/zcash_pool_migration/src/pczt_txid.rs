@@ -22,14 +22,16 @@
 
 use core::fmt;
 
-use pczt::Pczt;
-use zcash_primitives::transaction::txid::{TxIdDigester, to_txid};
+use pczt::{ExtractError, Pczt};
+use zcash_primitives::transaction::zip248::V7DigestError;
 use zcash_protocol::TxId;
 
 /// A stored PCZT whose transaction id cannot be derived.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxIdError {
+    /// A transaction bundle digest could not be resolved.
+    Digest(V7DigestError),
     /// The bytes do not parse as a PCZT.
     Parse,
     /// The PCZT parses, but its effects cannot be assembled into transaction data — a bundle is
@@ -40,6 +42,9 @@ pub enum TxIdError {
 impl fmt::Display for TxIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TxIdError::Digest(error) => {
+                write!(f, "could not compute transaction digests: {error}")
+            }
             TxIdError::Parse => f.write_str("the stored bytes do not parse as a PCZT"),
             TxIdError::Effects => {
                 f.write_str("the PCZT's effects do not assemble into transaction data")
@@ -56,17 +61,10 @@ impl core::error::Error for TxIdError {}
 /// unsigned PCZT, the signed PCZT it becomes, and the proven PCZT after that all yield the same
 /// answer — the id the transaction carries once broadcast and mined.
 pub fn pczt_txid(pczt: &Pczt) -> Result<TxId, TxIdError> {
-    // `into_effects` consumes the PCZT, and callers hold stored bytes they may still need; the
-    // clone is one parse's worth of owned data, not a proof-sized copy.
-    let tx_data = pczt
-        .clone()
-        .into_effects()
-        .map_err(|_| TxIdError::Effects)?;
-    let digests = tx_data.digest(TxIdDigester);
-    Ok(
-        to_txid(tx_data.version(), tx_data.consensus_branch_id(), &digests)
-            .expect("version compatibility checked by Pczt::into_effects"),
-    )
+    pczt.txid().map_err(|error| match error {
+        ExtractError::Digest(error) => TxIdError::Digest(error),
+        _ => TxIdError::Effects,
+    })
 }
 
 /// [`pczt_txid`] over stored PCZT bytes, parsing them first.

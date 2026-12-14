@@ -9,7 +9,7 @@ use pczt::roles::signer::Signer;
 use pczt::roles::verifier::Verifier;
 use std::convert::Infallible;
 use std::str::FromStr;
-use transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 use wasm_bindgen::prelude::wasm_bindgen;
 use zcash_protocol::consensus::{NetworkConstants, Parameters};
 
@@ -94,7 +94,7 @@ fn pczt_sign_owned(
                     // This matches the coin_type with hardened flag set
                     let coin_type_value = network.network_type().coin_type() | HARDENED_FLAG;
 
-                    if let Some((_, scope, address_index)) = derivation.extract_bip_44_fields(&seed_fp, coin_type_value.into()) {
+                    if let Some((_, scope, address_index)) = zcash_keys::keys::transparent::extract_bip_44_fields(derivation, &seed_fp, coin_type_value.into()) {
                         spends_to_sign.push(KeyRef::Transparent { index, scope, address_index });
                     }
                 }
@@ -119,9 +119,9 @@ fn pczt_sign_owned(
     let pczt = {
         use pczt::roles::updater::Updater;
 
-        let external_proof_gen_key = usk.sapling().expsk().proof_generation_key();
-        let internal_proof_gen_key = usk
-            .sapling()
+        let sapling = usk.sapling().ok_or_else(|| Error::PcztSign("Sapling spending key unavailable".into()))?;
+        let external_proof_gen_key = sapling.expsk().proof_generation_key();
+        let internal_proof_gen_key = sapling
             .derive_internal()
             .ok_or_else(|| Error::PcztSign("Failed to derive internal Sapling key".into()))?
             .expsk()
@@ -186,7 +186,7 @@ fn pczt_sign_owned(
                     .sign_orchard(
                         rand::rand_core::UnwrapErr(rand::rngs::SysRng),
                         index,
-                        &orchard::keys::SpendAuthorizingKey::from(usk.orchard()),
+                        &orchard::keys::SpendAuthorizingKey::from(usk.orchard().ok_or_else(|| Error::PcztSign("Orchard spending key unavailable".into()))?),
                     )
                     .map_err(|e| Error::PcztSign(format!("Failed to sign Orchard spend {index}: {e:?}")))?;
             }
@@ -195,20 +195,20 @@ fn pczt_sign_owned(
                     .sign_ironwood(
                         rand::rand_core::UnwrapErr(rand::rngs::SysRng),
                         index,
-                        &orchard::keys::SpendAuthorizingKey::from(usk.orchard()),
+                        &orchard::keys::SpendAuthorizingKey::from(usk.orchard().ok_or_else(|| Error::PcztSign("Orchard spending key unavailable".into()))?),
                     )
                     .map_err(|e| Error::PcztSign(format!("Failed to sign Ironwood spend {index}: {e:?}")))?;
             }
             KeyRef::Sapling { index } => {
                 signer
-                    .sign_sapling(rand::rand_core::UnwrapErr(rand::rngs::SysRng), index, usk.sapling().expsk().ask())
+                    .sign_sapling(rand::rand_core::UnwrapErr(rand::rngs::SysRng), index, usk.sapling().ok_or_else(|| Error::PcztSign("Sapling spending key unavailable".into()))?.expsk().ask())
                     .map_err(|e| Error::PcztSign(format!("Failed to sign Sapling spend {index}: {e:?}")))?;
             }
             KeyRef::Transparent { index, scope, address_index } => {
                 signer
                     .sign_transparent(
                         index,
-                        &usk.transparent()
+                        &usk.transparent().ok_or_else(|| Error::PcztSign("Transparent spending key unavailable".into()))?
                             .derive_secret_key(scope, address_index)
                             .map_err(|e| Error::PcztSign(format!("Failed to derive transparent key at .../{scope:?}/{address_index:?}: {e:?}",)))?,
                     )
@@ -232,7 +232,7 @@ pub(crate) fn sign_delegation_owned(
     use crate::voting::types::{VotingApiError, VotingErrorCode};
     let invalid = || VotingApiError::new(VotingErrorCode::RecoveryConflict);
     if expected.seed_fingerprint != fingerprint.to_bytes()
-        || expected.orchard_fvk_bytes != orchard::keys::FullViewingKey::from(usk.orchard()).to_bytes()
+        || expected.orchard_fvk_bytes != orchard::keys::FullViewingKey::from(usk.orchard().ok_or_else(invalid)?).to_bytes()
         || !pczt.orchard().actions().is_empty()
         || !pczt.sapling().spends().is_empty()
         || !pczt.sapling().outputs().is_empty()
@@ -319,7 +319,7 @@ pub fn sign_message_with_transparent(
     use bitcoin_hashes::{Hash, sha256d};
     use secp256k1::{Message as Secp256k1Message, Secp256k1};
     use serde::{Deserialize, Serialize};
-    use transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
+    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
     use zcash_client_backend::encoding::AddressCodec;
     use zcash_keys::keys::UnifiedAddressRequest;
 
@@ -332,7 +332,7 @@ pub fn sign_message_with_transparent(
 
     let net = Network::from_str(network)?;
     let usk_inner: zcash_keys::keys::UnifiedSpendingKey = usk.into();
-    let transparent_key = usk_inner.transparent();
+    let transparent_key = usk_inner.transparent().ok_or_else(|| Error::Generic("Transparent spending key unavailable".into()))?;
 
     let address_index = match address_index {
         Some(index) => NonHardenedChildIndex::from_index(index).ok_or_else(|| Error::Generic("Invalid transparent child index".into()))?,
@@ -503,7 +503,7 @@ pub(crate) mod tests {
         let account_id = zip32::AccountId::ZERO;
         let usk = UnifiedSpendingKey::from_seed(&network, &seed, account_id).unwrap();
         let seed_fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(&seed).unwrap();
-        let orchard_fvk = orchard::keys::FullViewingKey::from(usk.orchard());
+        let orchard_fvk = orchard::keys::FullViewingKey::from(usk.orchard().unwrap());
         let recipient = orchard_fvk.address_at(0u32, orchard::keys::Scope::External);
 
         let rho = orchard::note::Rho::from_bytes(&[1; 32]).unwrap();

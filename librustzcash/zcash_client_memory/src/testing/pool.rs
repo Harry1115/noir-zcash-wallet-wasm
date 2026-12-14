@@ -520,7 +520,7 @@ pub(crate) fn fully_funded_send_to_t<T: ShieldedPoolTester, TT: ShieldedPoolTest
 
 #[cfg(feature = "orchard")]
 pub(crate) fn multi_pool_checkpoint<T: ShieldedPoolTester, TT: ShieldedPoolTester>() {
-    zcash_client_backend::data_api::testing::pool::multi_pool_checkpoint::<T, TT>(
+    zcash_client_backend::data_api::testing::pool::multi_pool_checkpoint_with_empty_blocks::<T, TT>(
         TestMemDbFactory::new(),
         MemBlockCache::new(),
     )

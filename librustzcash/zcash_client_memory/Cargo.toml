@@ -32,6 +32,7 @@ bs58.workspace = true
 
 # - Logging and metrics
 tracing.workspace = true
+web-time = "1.1"
 
 # - Serialization
 byteorder.workspace = true
@@ -127,7 +128,7 @@ unstable = ["zcash_client_backend/unstable"]
 zcashd-compat = ["zcash_keys/zcashd-compat", "zcash_client_backend/zcashd-compat"]
 
 ## Enables the prospective ZIP 233 (Network Sustainability Mechanism) feature.
-zip-233 = ["zcash_primitives/zip-233"]
+zip-233 = []
 
 [build-dependencies]
 prost-build.workspace = true

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
 };
 
@@ -7,11 +7,12 @@ use rayon::prelude::*;
 use secrecy::{ExposeSecret, SecretVec};
 
 use ::transparent::bundle::OutPoint;
-use incrementalmerkletree::{Hashable, Marking, Position, Retention};
+use incrementalmerkletree::{Address, Hashable, Marking, Position, Retention, frontier::Frontier};
 use shardtree::{
-    ShardTree,
-    store::{ShardStore, TreeState, memory::MemoryShardStore},
+    LocatedPrunableTree, ShardTree,
+    store::{Checkpoint, ShardStore, TreeState, memory::MemoryShardStore},
 };
+use web_time::Instant;
 use zcash_client_backend::{
     TransferType,
     address::UnifiedAddress,
@@ -40,6 +41,125 @@ use crate::{
     AccountId, MemoryWalletBlock, MemoryWalletDb, Nullifier, PRUNING_DEPTH, ReceivedNote,
     VERIFY_LOOKAHEAD, error::Error,
 };
+
+const SYNC_TIMING_TARGET: &str = "zcash_sync_timing";
+
+type ScannedSubtree<H> = (LocatedPrunableTree<H>, BTreeMap<BlockHeight, Position>);
+
+struct ScannedTree<H> {
+    subtrees: Vec<ScannedSubtree<H>>,
+    frontier_checkpoints: Vec<(BlockHeight, Checkpoint)>,
+}
+
+fn build_scanned_tree<H: Hashable + Clone + PartialEq + Send + Sync>(
+    mut commitments: Vec<Option<(H, Retention<BlockHeight>)>>,
+    start: Position,
+    shard_height: u8,
+    checkpoints: BTreeMap<BlockHeight, u32>,
+) -> ScannedTree<H> {
+    let mut by_position: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    let mut frontier_checkpoints = Vec::new();
+    for (height, size) in checkpoints {
+        match size
+            .checked_sub(1)
+            .map(|position| Position::from(u64::from(position)))
+        {
+            Some(position) if position >= start => {
+                by_position.entry(position).or_default().push(height);
+            }
+            position => frontier_checkpoints.push((
+                height,
+                position.map_or_else(Checkpoint::tree_empty, Checkpoint::at_position),
+            )),
+        }
+    }
+
+    const CHUNK_SIZE: usize = 1024;
+    let subtrees = commitments
+        .par_chunks_mut(CHUNK_SIZE)
+        .enumerate()
+        .filter_map(|(chunk_index, chunk)| {
+            let chunk_start = start + (chunk_index * CHUNK_SIZE) as u64;
+            let chunk_end = chunk_start + chunk.len() as u64;
+            let mut additional = BTreeMap::new();
+            let leaves = chunk.iter_mut().enumerate().map(|(index, commitment)| {
+                let (node, retention) = commitment.take().expect("unconsumed commitment");
+                let position = chunk_start + index as u64;
+                let Retention::Checkpoint { marking, .. } = retention else {
+                    return (node, retention);
+                };
+                let retention = match by_position.get(&position) {
+                    Some(heights) => {
+                        // Blocks without commitments share the last leaf of an earlier block.
+                        // Keep that leaf so each of those heights can refer to the same state.
+                        let (first, remaining) =
+                            heights.split_first().expect("checkpoint at this position");
+                        additional.extend(remaining.iter().map(|height| (*height, position)));
+                        Retention::Checkpoint {
+                            id: *first,
+                            marking,
+                        }
+                    }
+                    None => match marking {
+                        Marking::Marked => Retention::Marked,
+                        Marking::Reference => Retention::Reference,
+                        Marking::None => Retention::Ephemeral,
+                    },
+                };
+                (node, retention)
+            });
+            let (subtree, mut checkpoints) =
+                shardtree::LocatedTree::from_iter(chunk_start..chunk_end, shard_height.into(), leaves)
+                    .map(|built| (built.subtree, built.checkpoints))?;
+            checkpoints.append(&mut additional);
+            Some((subtree, checkpoints))
+        })
+        .collect();
+
+    ScannedTree {
+        subtrees,
+        frontier_checkpoints,
+    }
+}
+
+fn apply_scanned_tree<H: Hashable + Clone + PartialEq, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &mut ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
+    frontier: &Frontier<H, DEPTH>,
+    frontier_height: BlockHeight,
+    retained: &BTreeSet<BlockHeight>,
+    scanned: ScannedTree<H>,
+) -> Result<(), Error> {
+    if retained.contains(&frontier_height) {
+        tree.ensure_retained(frontier_height)?;
+    }
+    tree.insert_frontier(
+        frontier.clone(),
+        Retention::Checkpoint {
+            id: frontier_height,
+            marking: Marking::Reference,
+        },
+    )?;
+
+    for (height, checkpoint) in scanned.frontier_checkpoints {
+        if retained.contains(&height) {
+            tree.ensure_retained(height)?;
+        }
+        tree.store_mut().add_checkpoint(height, checkpoint)?;
+    }
+    if scanned.subtrees.is_empty() {
+        // Empty blocks still add checkpoints. An empty insertion runs the same budget
+        // enforcement as an insertion that appends commitments.
+        let root = Address::from_parts(SHARD_HEIGHT.into(), 0);
+        tree.insert_tree(LocatedPrunableTree::empty(root), BTreeMap::new())?;
+    }
+    for (subtree, checkpoints) in scanned.subtrees {
+        for height in checkpoints.keys().filter(|height| retained.contains(height)) {
+            tree.ensure_retained(*height)?;
+        }
+        tree.insert_tree(subtree, checkpoints)?;
+    }
+    Ok(())
+}
 
 /// Carries earlier transaction and memo associations for the same block into the new record.
 ///
@@ -80,18 +200,366 @@ where
 }
 
 #[cfg(feature = "orchard")]
-use {
-    shardtree::error::ShardTreeError, std::collections::BTreeMap,
-    zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT,
-};
+use zcash_client_backend::data_api::ORCHARD_SHARD_HEIGHT;
 
 #[cfg(feature = "transparent-inputs")]
 use {
-    ::transparent::{address::TransparentAddress, bundle::TxOut, keys::TransparentKeyScope},
+    ::transparent::{address::TransparentAddress, bundle::TxOut},
+    zcash_keys::keys::transparent::TransparentKeyScope,
     zcash_client_backend::{
         data_api::TransactionsInvolvingAddress, wallet::TransparentAddressMetadata,
     },
 };
+
+impl<P: consensus::Parameters> MemoryWalletDb<P> {
+    /// Adds a sequence of blocks to the data store.
+    ///
+    /// Assumes blocks will be here in order.
+    fn put_scanned_blocks(
+        &mut self,
+        from_state: &ChainState,
+        blocks: Vec<ScannedBlock<AccountId>>,
+    ) -> Result<(), Error> {
+        tracing::debug!("put_blocks");
+        let started = tracing::enabled!(target: SYNC_TIMING_TARGET, tracing::Level::INFO)
+            .then(Instant::now);
+        let Some(batch_end) = blocks.last().map(ScannedBlock::height) else {
+            return Ok(());
+        };
+        let checkpoint_depth = u32::try_from(self.sapling_tree.max_checkpoints()).unwrap_or(u32::MAX);
+        let checkpoint_floor = self
+            .chain_height()?
+            .unwrap_or(batch_end)
+            .max(batch_end)
+            .saturating_sub(checkpoint_depth);
+        let retained = self.sapling_tree.store().retained_checkpoints()?;
+        #[cfg(feature = "orchard")]
+        let retained = {
+            let mut retained = retained;
+            retained.extend(self.orchard_tree.store().retained_checkpoints()?);
+            retained.extend(self.ironwood_tree.store().retained_checkpoints()?);
+            retained
+        };
+        let mut last_scanned_height = None;
+        struct BlockPositions {
+            height: BlockHeight,
+            sapling_start_position: Position,
+            #[cfg(feature = "orchard")]
+            orchard_start_position: Position,
+            #[cfg(feature = "orchard")]
+            ironwood_start_position: Position,
+        }
+        let start_positions = blocks.first().map(|block| BlockPositions {
+            height: block.height(),
+            sapling_start_position: Position::from(
+                u64::from(block.sapling().final_tree_size())
+                    - u64::try_from(block.sapling().commitments().len()).unwrap(),
+            ),
+            #[cfg(feature = "orchard")]
+            orchard_start_position: Position::from(
+                u64::from(block.orchard().final_tree_size())
+                    - u64::try_from(block.orchard().commitments().len()).unwrap(),
+            ),
+            #[cfg(feature = "orchard")]
+            ironwood_start_position: Position::from(
+                u64::from(block.ironwood().final_tree_size())
+                    - u64::try_from(block.ironwood().commitments().len()).unwrap(),
+            ),
+        });
+
+        let mut sapling_commitments = vec![];
+        let mut sapling_checkpoints = BTreeMap::new();
+        #[cfg(feature = "orchard")]
+        let mut orchard_commitments = vec![];
+        #[cfg(feature = "orchard")]
+        let mut orchard_checkpoints = BTreeMap::new();
+        #[cfg(feature = "orchard")]
+        let mut ironwood_commitments = vec![];
+        #[cfg(feature = "orchard")]
+        let mut ironwood_checkpoints = BTreeMap::new();
+        let mut note_positions = vec![];
+        for block in blocks.into_iter() {
+            let mut transactions = HashMap::new();
+            let mut memos = HashMap::new();
+            if last_scanned_height
+                .iter()
+                .any(|prev| block.height() != *prev + 1)
+            {
+                return Err(Error::NonSequentialBlocks);
+            }
+
+            for transaction in block.transactions().iter() {
+                let txid = transaction.txid();
+
+                if self
+                    .tx_table
+                    .get_transaction(&txid)
+                    .is_none_or(|entry| entry.raw().is_none())
+                {
+                    self.transaction_data_request_queue.queue_enhancement(&txid);
+                }
+
+                // Mark the Sapling nullifiers of the spent notes as spent in the `sapling_spends` map.
+                for spend in transaction.sapling_spends() {
+                    println!(
+                        "marking note {:?} as spent in transaction {:?}",
+                        spend.nf(),
+                        txid
+                    );
+                    self.mark_sapling_note_spent(*spend.nf(), txid)?;
+                }
+
+                // Mark the Orchard nullifiers of the spent notes as spent in the `orchard_spends` map.
+                #[cfg(feature = "orchard")]
+                for spend in transaction.orchard_spends() {
+                    self.mark_orchard_note_spent(*spend.nf(), txid)?;
+                }
+                #[cfg(feature = "orchard")]
+                for spend in transaction.ironwood_spends() {
+                    self.mark_ironwood_note_spent(*spend.nf(), txid)?;
+                }
+
+                for output in transaction.sapling_outputs() {
+                    // Insert the memo into the `memos` map.
+                    let note_id = NoteId::new(
+                        txid,
+                        ShieldedPool::Sapling,
+                        u16::try_from(output.index())
+                            .expect("output indices are representable as u16"),
+                    );
+                    if let Some(memo) = self.get_stored_memo(note_id) {
+                        memos.insert(note_id, memo);
+                    }
+                    // Check whether this note was spent in a later block range that
+                    // we previously scanned.
+                    let spent_in = output
+                        .nf()
+                        .and_then(|nf| self.nullifiers.get(&Nullifier::Sapling(*nf)))
+                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
+                        .copied();
+
+                    self.insert_received_sapling_note(note_id, output, spent_in);
+                }
+
+                #[cfg(feature = "orchard")]
+                for output in transaction.orchard_outputs().iter() {
+                    // Insert the memo into the `memos` map.
+                    let note_id = NoteId::new(
+                        txid,
+                        ShieldedPool::Orchard,
+                        u16::try_from(output.index())
+                            .expect("output indices are representable as u16"),
+                    );
+                    if let Some(memo) = self.get_stored_memo(note_id) {
+                        memos.insert(note_id, memo);
+                    }
+                    // Check whether this note was spent in a later block range that
+                    // we previously scanned.
+                    let spent_in = output
+                        .nf()
+                        .and_then(|nf| self.nullifiers.get(&Nullifier::Orchard(*nf)))
+                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
+                        .copied();
+
+                    self.insert_received_orchard_note(note_id, output, spent_in)
+                }
+
+                #[cfg(feature = "orchard")]
+                for output in transaction.ironwood_outputs() {
+                    let note_id = NoteId::new(
+                        txid,
+                        ShieldedPool::Ironwood,
+                        u16::try_from(output.index())
+                            .expect("output indices are representable as u16"),
+                    );
+                    if let Some(memo) = self.get_stored_memo(note_id) {
+                        memos.insert(note_id, memo);
+                    }
+                    let spent_in = output
+                        .nf()
+                        .and_then(|nf| self.nullifiers.get(&Nullifier::Ironwood(*nf)))
+                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
+                        .copied();
+
+                    self.insert_received_ironwood_note(note_id, output, spent_in)
+                }
+
+                transactions.insert(txid, transaction.clone());
+            }
+
+            // Insert the new nullifiers from this block into the nullifier map
+            self.insert_sapling_nullifier_map(block.height(), block.sapling().nullifier_map())?;
+            #[cfg(feature = "orchard")]
+            self.insert_orchard_nullifier_map(block.height(), block.orchard().nullifier_map())?;
+            #[cfg(feature = "orchard")]
+            self.insert_ironwood_nullifier_map(block.height(), block.ironwood().nullifier_map())?;
+            note_positions.extend(block.transactions().iter().flat_map(|wtx| {
+                let iter = wtx
+                    .sapling_outputs()
+                    .iter()
+                    .map(|out| (ShieldedPool::Sapling, out.note_commitment_tree_position()));
+                #[cfg(feature = "orchard")]
+                let iter = iter.chain(
+                    wtx.orchard_outputs()
+                        .iter()
+                        .map(|out| (ShieldedPool::Orchard, out.note_commitment_tree_position())),
+                );
+                #[cfg(feature = "orchard")]
+                let iter = iter.chain(
+                    wtx.ironwood_outputs()
+                        .iter()
+                        .map(|out| (ShieldedPool::Ironwood, out.note_commitment_tree_position())),
+                );
+
+                iter
+            }));
+
+            let memory_block = MemoryWalletBlock {
+                height: block.height(),
+                hash: block.block_hash(),
+                block_time: block.block_time(),
+                _transactions: transactions.keys().cloned().collect(),
+                _memos: memos,
+                sapling_commitment_tree_size: Some(block.sapling().final_tree_size()),
+                sapling_output_count: Some(block.sapling().commitments().len().try_into().unwrap()),
+                #[cfg(feature = "orchard")]
+                orchard_commitment_tree_size: Some(block.orchard().final_tree_size()),
+                #[cfg(feature = "orchard")]
+                orchard_action_count: Some(block.orchard().commitments().len().try_into().unwrap()),
+                #[cfg(feature = "orchard")]
+                ironwood_commitment_tree_size: Some(block.ironwood().final_tree_size()),
+                #[cfg(feature = "orchard")]
+                ironwood_action_count: Some(
+                    block.ironwood().commitments().len().try_into().unwrap(),
+                ),
+            };
+
+            // Insert transaction metadata into the transaction table
+            transactions
+                .into_iter()
+                .for_each(|(_id, tx)| self.tx_table.put_tx_meta(tx, block.height()));
+
+            // Preserve associations an earlier pass recorded for the same block.
+            let memory_block = match self.blocks.get(&block.height()) {
+                Some(existing) => merge_block_associations(existing, memory_block),
+                None => memory_block,
+            };
+            self.blocks.insert(block.height(), memory_block);
+            last_scanned_height = Some(block.height());
+
+            // Deep history keeps batch boundaries for recovery. Near the tip, record the
+            // exact state of all pools at each height, even if no commitment was appended.
+            let height = block.height();
+            if height > checkpoint_floor || height == batch_end || retained.contains(&height) {
+                sapling_checkpoints.insert(height, block.sapling().final_tree_size());
+                #[cfg(feature = "orchard")]
+                {
+                    orchard_checkpoints.insert(height, block.orchard().final_tree_size());
+                    ironwood_checkpoints.insert(height, block.ironwood().final_tree_size());
+                }
+            }
+
+            let block_commitments = block.into_commitments();
+            sapling_commitments.extend(block_commitments.sapling.into_iter().map(Some));
+            #[cfg(feature = "orchard")]
+            orchard_commitments.extend(block_commitments.orchard.into_iter().map(Some));
+            #[cfg(feature = "orchard")]
+            ironwood_commitments.extend(block_commitments.ironwood.into_iter().map(Some));
+        }
+
+        if let Some((start_positions, last_scanned_height)) =
+            start_positions.zip(last_scanned_height)
+        {
+            let build_started = started.map(|_| Instant::now());
+            let checkpoint_heights = sapling_checkpoints.len() + 1; // Include the batch-start frontier.
+            let sapling = build_scanned_tree(
+                sapling_commitments,
+                start_positions.sapling_start_position,
+                SAPLING_SHARD_HEIGHT,
+                sapling_checkpoints,
+            );
+            #[cfg(feature = "orchard")]
+            let orchard = build_scanned_tree(
+                orchard_commitments,
+                start_positions.orchard_start_position,
+                ORCHARD_SHARD_HEIGHT,
+                orchard_checkpoints,
+            );
+            #[cfg(feature = "orchard")]
+            let ironwood = build_scanned_tree(
+                ironwood_commitments,
+                start_positions.ironwood_start_position,
+                ORCHARD_SHARD_HEIGHT,
+                ironwood_checkpoints,
+            );
+
+            let merge_started = started.map(|_| Instant::now());
+            let merge_span = tracing::info_span!(
+                target: SYNC_TIMING_TARGET,
+                "put_blocks_tree_merge",
+                from_height = u32::from(start_positions.height),
+                end_height_exclusive = u32::from(last_scanned_height + 1),
+                complete = tracing::field::Empty,
+            );
+            let merge_scope = merge_span.enter();
+            let frontier_height = from_state.block_height();
+            apply_scanned_tree(
+                &mut self.sapling_tree,
+                from_state.final_sapling_tree(),
+                frontier_height,
+                &retained,
+                sapling,
+            )?;
+            #[cfg(feature = "orchard")]
+            {
+                apply_scanned_tree(
+                    &mut self.ironwood_tree,
+                    from_state.final_ironwood_tree(),
+                    frontier_height,
+                    &retained,
+                    ironwood,
+                )?;
+                apply_scanned_tree(
+                    &mut self.orchard_tree,
+                    from_state.final_orchard_tree(),
+                    frontier_height,
+                    &retained,
+                    orchard,
+                )?;
+            }
+
+            self.scan_complete(
+                Range {
+                    start: start_positions.height,
+                    end: last_scanned_height + 1,
+                },
+                &note_positions,
+            )?;
+            merge_span.record("complete", true);
+            drop(merge_scope);
+
+            if let (Some(started), Some(build_started), Some(merge_started)) =
+                (started, build_started, merge_started)
+            {
+                let finished = Instant::now();
+                tracing::info!(
+                    target: SYNC_TIMING_TARGET,
+                    from_height = u32::from(start_positions.height),
+                    end_height_exclusive = u32::from(last_scanned_height + 1),
+                    block_state_ms = build_started.duration_since(started).as_millis() as u64,
+                    build_subtrees_ms = merge_started.duration_since(build_started).as_millis() as u64,
+                    checkpoint_floor = u32::from(checkpoint_floor),
+                    checkpoint_heights,
+                    merge_and_checkpoint_ms = finished.duration_since(merge_started).as_millis() as u64,
+                    total_ms = finished.duration_since(started).as_millis() as u64,
+                    "[SYNC PUT BLOCKS TIMING]"
+                );
+            }
+        }
+
+        Ok(())
+    }
+}
 
 impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
     type UtxoRef = OutPoint;
@@ -382,456 +850,13 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         Ok(())
     }
 
-    /// Adds a sequence of blocks to the data store.
-    ///
-    /// Assumes blocks will be here in order.
     fn put_blocks(
         &mut self,
         from_state: &ChainState,
         blocks: Vec<ScannedBlock<AccountId>>,
-    ) -> Result<(), Error> {
-        tracing::debug!("put_blocks");
-        let mut last_scanned_height = None;
-        struct BlockPositions {
-            height: BlockHeight,
-            sapling_start_position: Position,
-            #[cfg(feature = "orchard")]
-            orchard_start_position: Position,
-            #[cfg(feature = "orchard")]
-            ironwood_start_position: Position,
-        }
-        let start_positions = blocks.first().map(|block| BlockPositions {
-            height: block.height(),
-            sapling_start_position: Position::from(
-                u64::from(block.sapling().final_tree_size())
-                    - u64::try_from(block.sapling().commitments().len()).unwrap(),
-            ),
-            #[cfg(feature = "orchard")]
-            orchard_start_position: Position::from(
-                u64::from(block.orchard().final_tree_size())
-                    - u64::try_from(block.orchard().commitments().len()).unwrap(),
-            ),
-            #[cfg(feature = "orchard")]
-            ironwood_start_position: Position::from(
-                u64::from(block.ironwood().final_tree_size())
-                    - u64::try_from(block.ironwood().commitments().len()).unwrap(),
-            ),
-        });
-
-        let mut sapling_commitments = vec![];
-        #[cfg(feature = "orchard")]
-        let mut orchard_commitments = vec![];
-        #[cfg(feature = "orchard")]
-        let mut ironwood_commitments = vec![];
-        let mut note_positions = vec![];
-        for block in blocks.into_iter() {
-            let mut transactions = HashMap::new();
-            let mut memos = HashMap::new();
-            if last_scanned_height
-                .iter()
-                .any(|prev| block.height() != *prev + 1)
-            {
-                return Err(Error::NonSequentialBlocks);
-            }
-
-            for transaction in block.transactions().iter() {
-                let txid = transaction.txid();
-
-                if self
-                    .tx_table
-                    .get_transaction(&txid)
-                    .is_none_or(|entry| entry.raw().is_none())
-                {
-                    self.transaction_data_request_queue.queue_enhancement(&txid);
-                }
-
-                // Mark the Sapling nullifiers of the spent notes as spent in the `sapling_spends` map.
-                for spend in transaction.sapling_spends() {
-                    println!(
-                        "marking note {:?} as spent in transaction {:?}",
-                        spend.nf(),
-                        txid
-                    );
-                    self.mark_sapling_note_spent(*spend.nf(), txid)?;
-                }
-
-                // Mark the Orchard nullifiers of the spent notes as spent in the `orchard_spends` map.
-                #[cfg(feature = "orchard")]
-                for spend in transaction.orchard_spends() {
-                    self.mark_orchard_note_spent(*spend.nf(), txid)?;
-                }
-                #[cfg(feature = "orchard")]
-                for spend in transaction.ironwood_spends() {
-                    self.mark_ironwood_note_spent(*spend.nf(), txid)?;
-                }
-
-                for output in transaction.sapling_outputs() {
-                    // Insert the memo into the `memos` map.
-                    let note_id = NoteId::new(
-                        txid,
-                        ShieldedPool::Sapling,
-                        u16::try_from(output.index())
-                            .expect("output indices are representable as u16"),
-                    );
-                    if let Some(memo) = self.get_stored_memo(note_id) {
-                        memos.insert(note_id, memo);
-                    }
-                    // Check whether this note was spent in a later block range that
-                    // we previously scanned.
-                    let spent_in = output
-                        .nf()
-                        .and_then(|nf| self.nullifiers.get(&Nullifier::Sapling(*nf)))
-                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
-                        .copied();
-
-                    self.insert_received_sapling_note(note_id, output, spent_in);
-                }
-
-                #[cfg(feature = "orchard")]
-                for output in transaction.orchard_outputs().iter() {
-                    // Insert the memo into the `memos` map.
-                    let note_id = NoteId::new(
-                        txid,
-                        ShieldedPool::Orchard,
-                        u16::try_from(output.index())
-                            .expect("output indices are representable as u16"),
-                    );
-                    if let Some(memo) = self.get_stored_memo(note_id) {
-                        memos.insert(note_id, memo);
-                    }
-                    // Check whether this note was spent in a later block range that
-                    // we previously scanned.
-                    let spent_in = output
-                        .nf()
-                        .and_then(|nf| self.nullifiers.get(&Nullifier::Orchard(*nf)))
-                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
-                        .copied();
-
-                    self.insert_received_orchard_note(note_id, output, spent_in)
-                }
-
-                #[cfg(feature = "orchard")]
-                for output in transaction.ironwood_outputs() {
-                    let note_id = NoteId::new(
-                        txid,
-                        ShieldedPool::Ironwood,
-                        u16::try_from(output.index())
-                            .expect("output indices are representable as u16"),
-                    );
-                    if let Some(memo) = self.get_stored_memo(note_id) {
-                        memos.insert(note_id, memo);
-                    }
-                    let spent_in = output
-                        .nf()
-                        .and_then(|nf| self.nullifiers.get(&Nullifier::Ironwood(*nf)))
-                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
-                        .copied();
-
-                    self.insert_received_ironwood_note(note_id, output, spent_in)
-                }
-
-                transactions.insert(txid, transaction.clone());
-            }
-
-            // Insert the new nullifiers from this block into the nullifier map
-            self.insert_sapling_nullifier_map(block.height(), block.sapling().nullifier_map())?;
-            #[cfg(feature = "orchard")]
-            self.insert_orchard_nullifier_map(block.height(), block.orchard().nullifier_map())?;
-            #[cfg(feature = "orchard")]
-            self.insert_ironwood_nullifier_map(block.height(), block.ironwood().nullifier_map())?;
-            note_positions.extend(block.transactions().iter().flat_map(|wtx| {
-                let iter = wtx
-                    .sapling_outputs()
-                    .iter()
-                    .map(|out| (ShieldedPool::Sapling, out.note_commitment_tree_position()));
-                #[cfg(feature = "orchard")]
-                let iter = iter.chain(
-                    wtx.orchard_outputs()
-                        .iter()
-                        .map(|out| (ShieldedPool::Orchard, out.note_commitment_tree_position())),
-                );
-                #[cfg(feature = "orchard")]
-                let iter = iter.chain(
-                    wtx.ironwood_outputs()
-                        .iter()
-                        .map(|out| (ShieldedPool::Ironwood, out.note_commitment_tree_position())),
-                );
-
-                iter
-            }));
-
-            let memory_block = MemoryWalletBlock {
-                height: block.height(),
-                hash: block.block_hash(),
-                block_time: block.block_time(),
-                _transactions: transactions.keys().cloned().collect(),
-                _memos: memos,
-                sapling_commitment_tree_size: Some(block.sapling().final_tree_size()),
-                sapling_output_count: Some(block.sapling().commitments().len().try_into().unwrap()),
-                #[cfg(feature = "orchard")]
-                orchard_commitment_tree_size: Some(block.orchard().final_tree_size()),
-                #[cfg(feature = "orchard")]
-                orchard_action_count: Some(block.orchard().commitments().len().try_into().unwrap()),
-                #[cfg(feature = "orchard")]
-                ironwood_commitment_tree_size: Some(block.ironwood().final_tree_size()),
-                #[cfg(feature = "orchard")]
-                ironwood_action_count: Some(
-                    block.ironwood().commitments().len().try_into().unwrap(),
-                ),
-            };
-
-            // Insert transaction metadata into the transaction table
-            transactions
-                .into_iter()
-                .for_each(|(_id, tx)| self.tx_table.put_tx_meta(tx, block.height()));
-
-            // Preserve associations an earlier pass recorded for the same block.
-            let memory_block = match self.blocks.get(&block.height()) {
-                Some(existing) => merge_block_associations(existing, memory_block),
-                None => memory_block,
-            };
-            self.blocks.insert(block.height(), memory_block);
-            last_scanned_height = Some(block.height());
-
-            let block_commitments = block.into_commitments();
-            sapling_commitments.extend(block_commitments.sapling.into_iter().map(Some));
-            #[cfg(feature = "orchard")]
-            orchard_commitments.extend(block_commitments.orchard.into_iter().map(Some));
-            #[cfg(feature = "orchard")]
-            ironwood_commitments.extend(block_commitments.ironwood.into_iter().map(Some));
-        }
-
-        if let Some((start_positions, last_scanned_height)) =
-            start_positions.zip(last_scanned_height)
-        {
-            // Create subtrees from the note commitments in parallel.
-            const CHUNK_SIZE: usize = 1024;
-            let sapling_subtrees = sapling_commitments
-                .par_chunks_mut(CHUNK_SIZE)
-                .enumerate()
-                .filter_map(|(i, chunk)| {
-                    let start = start_positions.sapling_start_position + (i * CHUNK_SIZE) as u64;
-                    let end = start + chunk.len() as u64;
-
-                    shardtree::LocatedTree::from_iter(
-                        start..end,
-                        SAPLING_SHARD_HEIGHT.into(),
-                        chunk.iter_mut().map(|n| n.take().expect("always Some")),
-                    )
-                })
-                .map(|res| (res.subtree, res.checkpoints))
-                .collect::<Vec<_>>();
-
-            #[cfg(feature = "orchard")]
-            let orchard_subtrees = orchard_commitments
-                .par_chunks_mut(CHUNK_SIZE)
-                .enumerate()
-                .filter_map(|(i, chunk)| {
-                    let start = start_positions.orchard_start_position + (i * CHUNK_SIZE) as u64;
-                    let end = start + chunk.len() as u64;
-
-                    shardtree::LocatedTree::from_iter(
-                        start..end,
-                        ORCHARD_SHARD_HEIGHT.into(),
-                        chunk.iter_mut().map(|n| n.take().expect("always Some")),
-                    )
-                })
-                .map(|res| (res.subtree, res.checkpoints))
-                .collect::<Vec<_>>();
-
-            #[cfg(feature = "orchard")]
-            let ironwood_subtrees = ironwood_commitments
-                .par_chunks_mut(CHUNK_SIZE)
-                .enumerate()
-                .filter_map(|(i, chunk)| {
-                    let start = start_positions.ironwood_start_position + (i * CHUNK_SIZE) as u64;
-                    let end = start + chunk.len() as u64;
-
-                    shardtree::LocatedTree::from_iter(
-                        start..end,
-                        ORCHARD_SHARD_HEIGHT.into(),
-                        chunk.iter_mut().map(|n| n.take().expect("always Some")),
-                    )
-                })
-                .map(|res| (res.subtree, res.checkpoints))
-                .collect::<Vec<_>>();
-
-            // Collect the complete set of Sapling checkpoints
-            #[cfg(feature = "orchard")]
-            let sapling_checkpoint_positions: BTreeMap<BlockHeight, Position> = sapling_subtrees
-                .iter()
-                .flat_map(|(_, checkpoints)| checkpoints.iter())
-                .map(|(k, v)| (*k, *v))
-                .collect();
-
-            #[cfg(feature = "orchard")]
-            let orchard_checkpoint_positions: BTreeMap<BlockHeight, Position> = orchard_subtrees
-                .iter()
-                .flat_map(|(_, checkpoints)| checkpoints.iter())
-                .map(|(k, v)| (*k, *v))
-                .collect();
-
-            #[cfg(feature = "orchard")]
-            let ironwood_checkpoint_positions: BTreeMap<BlockHeight, Position> = ironwood_subtrees
-                .iter()
-                .flat_map(|(_, checkpoints)| checkpoints.iter())
-                .map(|(k, v)| (*k, *v))
-                .collect();
-
-            #[cfg(feature = "orchard")]
-            let (
-                missing_sapling_checkpoints,
-                missing_orchard_checkpoints,
-                missing_ironwood_checkpoints,
-            ) = (
-                ensure_checkpoints(
-                    orchard_checkpoint_positions
-                        .keys()
-                        .chain(ironwood_checkpoint_positions.keys()),
-                    &sapling_checkpoint_positions,
-                    from_state.final_sapling_tree(),
-                ),
-                ensure_checkpoints(
-                    sapling_checkpoint_positions
-                        .keys()
-                        .chain(ironwood_checkpoint_positions.keys()),
-                    &orchard_checkpoint_positions,
-                    from_state.final_orchard_tree(),
-                ),
-                ensure_checkpoints(
-                    sapling_checkpoint_positions
-                        .keys()
-                        .chain(orchard_checkpoint_positions.keys()),
-                    &ironwood_checkpoint_positions,
-                    from_state.final_ironwood_tree(),
-                ),
-            );
-
-            // Update the Sapling note commitment tree with all newly read note commitments
-            {
-                let mut sapling_subtrees_iter = sapling_subtrees.into_iter();
-                self.with_sapling_tree_mut::<_, _, Error>(|sapling_tree| {
-                    sapling_tree.insert_frontier(
-                        from_state.final_sapling_tree().clone(),
-                        Retention::Checkpoint {
-                            id: from_state.block_height(),
-                            marking: Marking::Reference,
-                        },
-                    )?;
-
-                    for (tree, checkpoints) in &mut sapling_subtrees_iter {
-                        sapling_tree.insert_tree(tree, checkpoints)?;
-                    }
-
-                    // Ensure we have a Sapling checkpoint for each checkpointed Orchard block height.
-                    // We skip all checkpoints below the minimum retained checkpoint in the
-                    // Sapling tree, because branches below this height may be pruned.
-                    #[cfg(feature = "orchard")]
-                    {
-                        let min_checkpoint_height = sapling_tree
-                            .store()
-                            .min_checkpoint_id()
-                            .map_err(ShardTreeError::Storage)?
-                            .expect("At least one checkpoint was inserted (by insert_frontier)");
-
-                        for (height, checkpoint) in &missing_sapling_checkpoints {
-                            if *height > min_checkpoint_height {
-                                sapling_tree
-                                    .store_mut()
-                                    .add_checkpoint(*height, checkpoint.clone())
-                                    .map_err(ShardTreeError::Storage)?;
-                            }
-                        }
-                    }
-
-                    Ok(())
-                })?;
-            }
-
-            // Update the Ironwood note commitment tree with all newly read note commitments.
-            #[cfg(feature = "orchard")]
-            {
-                let mut ironwood_subtrees = ironwood_subtrees.into_iter();
-                self.with_ironwood_tree_mut::<_, _, Error>(|ironwood_tree| {
-                    ironwood_tree.insert_frontier(
-                        from_state.final_ironwood_tree().clone(),
-                        Retention::Checkpoint {
-                            id: from_state.block_height(),
-                            marking: Marking::Reference,
-                        },
-                    )?;
-
-                    for (tree, checkpoints) in &mut ironwood_subtrees {
-                        ironwood_tree.insert_tree(tree, checkpoints)?;
-                    }
-
-                    let min_checkpoint_height = ironwood_tree
-                        .store()
-                        .min_checkpoint_id()
-                        .map_err(ShardTreeError::Storage)?
-                        .expect("At least one checkpoint was inserted (by insert_frontier)");
-                    for (height, checkpoint) in &missing_ironwood_checkpoints {
-                        if *height > min_checkpoint_height {
-                            ironwood_tree
-                                .store_mut()
-                                .add_checkpoint(*height, checkpoint.clone())
-                                .map_err(ShardTreeError::Storage)?;
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-
-            // Update the Orchard note commitment tree with all newly read note commitments
-            #[cfg(feature = "orchard")]
-            {
-                let mut orchard_subtrees = orchard_subtrees.into_iter();
-                self.with_orchard_tree_mut::<_, _, Error>(|orchard_tree| {
-                    orchard_tree.insert_frontier(
-                        from_state.final_orchard_tree().clone(),
-                        Retention::Checkpoint {
-                            id: from_state.block_height(),
-                            marking: Marking::Reference,
-                        },
-                    )?;
-
-                    for (tree, checkpoints) in &mut orchard_subtrees {
-                        orchard_tree.insert_tree(tree, checkpoints)?;
-                    }
-
-                    // Ensure we have an Orchard checkpoint for each checkpointed Sapling block height.
-                    // We skip all checkpoints below the minimum retained checkpoint in the
-                    // Orchard tree, because branches below this height may be pruned.
-                    {
-                        let min_checkpoint_height = orchard_tree
-                            .store()
-                            .min_checkpoint_id()
-                            .map_err(ShardTreeError::Storage)?
-                            .expect("At least one checkpoint was inserted (by insert_frontier)");
-
-                        for (height, checkpoint) in &missing_orchard_checkpoints {
-                            if *height > min_checkpoint_height {
-                                orchard_tree
-                                    .store_mut()
-                                    .add_checkpoint(*height, checkpoint.clone())
-                                    .map_err(ShardTreeError::Storage)?;
-                            }
-                        }
-                    }
-                    Ok(())
-                })?;
-            }
-
-            self.scan_complete(
-                Range {
-                    start: start_positions.height,
-                    end: last_scanned_height + 1,
-                },
-                &note_positions,
-            )?;
-        }
-
-        Ok(())
+    ) -> Result<(), zcash_client_backend::data_api::PutBlocksError<Error>> {
+        self.put_scanned_blocks(from_state, blocks)
+            .map_err(zcash_client_backend::data_api::PutBlocksError::Wallet)
     }
 
     /// Adds a transparent UTXO received by the wallet to the data store.
@@ -1091,7 +1116,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             .tx()
             .transparent_bundle()
             .iter()
-            .flat_map(|b| b.vin.iter())
+            .flat_map(|b| b.vin().iter())
         {
             self.mark_transparent_output_spent(&d_tx.tx().txid(), txin.prevout())?;
         }
@@ -1102,7 +1127,7 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
                 .tx()
                 .transparent_bundle()
                 .iter()
-                .flat_map(|b| b.vout.iter())
+                .flat_map(|b| b.vout().iter())
                 .enumerate()
             {
                 if let Some(address) = txout.recipient_address() {
@@ -1380,9 +1405,14 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
         self.tx_table
             .unmine_transactions_greater_than(truncation_height);
 
-        // If we're removing scanned blocks, we need to truncate the note commitment tree and remove
-        // affected block records from the database.
-        if truncation_height < last_scanned_height {
+        // Sync can import subtree roots beyond the last scanned block. Discard those roots
+        // and their completion heights when they belong to the rewound chain.
+        let has_rewound_roots = self.sapling_tip_shard_end_height() > Some(truncation_height);
+        #[cfg(feature = "orchard")]
+        let has_rewound_roots = has_rewound_roots
+            || self.orchard_tip_shard_end_height() > Some(truncation_height)
+            || self.ironwood_tip_shard_end_height() > Some(truncation_height);
+        if truncation_height < last_scanned_height || has_rewound_roots {
             self.with_sapling_tree_mut(|tree| {
                 tree.truncate_to_checkpoint(&truncation_height).map(|_| ())
             })?;
@@ -1394,7 +1424,18 @@ impl<P: consensus::Parameters> WalletWrite for MemoryWalletDb<P> {
             self.with_ironwood_tree_mut(|tree| {
                 tree.truncate_to_checkpoint(&truncation_height).map(|_| ())
             })?;
+            self.sapling_tree_shard_end_heights
+                .retain(|_, height| *height <= truncation_height);
+            #[cfg(feature = "orchard")]
+            {
+                self.orchard_tree_shard_end_heights
+                    .retain(|_, height| *height <= truncation_height);
+                self.ironwood_tree_shard_end_heights
+                    .retain(|_, height| *height <= truncation_height);
+            }
+        }
 
+        if truncation_height < last_scanned_height {
             // Do not delete sent notes; this can contain data that is not recoverable
             // from the chain. Wallets must continue to operate correctly in the
             // presence of stale sent notes that link to unmined transactions.
@@ -1657,7 +1698,7 @@ Instead derive the ufvk in the calling code and import it using `import_account_
         use zcash_keys::keys::AddressGenerationError;
         // TODO: We need to implement first_unsafe_index to make sure we dont violate gap invarient
 
-        use transparent::keys::NonHardenedChildIndex;
+        use zcash_keys::keys::transparent::NonHardenedChildIndex;
         let first_unsafe = self.first_unsafe_index(account_id)?;
         if let Some(account) = self.accounts.get_mut(account_id) {
             let first_unreserved = account.first_unreserved_index()?;
@@ -1810,52 +1851,6 @@ fn range_from(i: u32, n: u32) -> Range<u32> {
 
 use zcash_keys::address::Receiver;
 use zcash_keys::encoding::AddressCodec;
-#[cfg(feature = "orchard")]
-use {incrementalmerkletree::frontier::Frontier, shardtree::store::Checkpoint};
-
-#[cfg(feature = "orchard")]
-fn ensure_checkpoints<'a, H, I: Iterator<Item = &'a BlockHeight>, const DEPTH: u8>(
-    // An iterator of checkpoints heights for which we wish to ensure that
-    // checkpoints exists.
-    ensure_heights: I,
-    // The map of checkpoint positions from which we will draw note commitment tree
-    // position information for the newly created checkpoints.
-    existing_checkpoint_positions: &BTreeMap<BlockHeight, Position>,
-    // The frontier whose position will be used for an inserted checkpoint when
-    // there is no preceding checkpoint in existing_checkpoint_positions.
-    state_final_tree: &Frontier<H, DEPTH>,
-) -> Vec<(BlockHeight, Checkpoint)> {
-    ensure_heights
-        .flat_map(|ensure_height| {
-            existing_checkpoint_positions
-                .range::<BlockHeight, _>(..=*ensure_height)
-                .last()
-                .map_or_else(
-                    || {
-                        Some((
-                            *ensure_height,
-                            state_final_tree
-                                .value()
-                                .map_or_else(Checkpoint::tree_empty, |t| {
-                                    Checkpoint::at_position(t.position())
-                                }),
-                        ))
-                    },
-                    |(existing_checkpoint_height, position)| {
-                        if *existing_checkpoint_height < *ensure_height {
-                            Some((*ensure_height, Checkpoint::at_position(*position)))
-                        } else {
-                            // The checkpoint already exists, so we don't need to
-                            // do anything.
-                            None
-                        }
-                    },
-                )
-                .into_iter()
-        })
-        .collect::<Vec<_>>()
-}
-
 #[cfg(test)]
 mod tests {
     use shardtree::store::{Checkpoint, ShardStore};
@@ -1863,6 +1858,121 @@ mod tests {
     use zcash_protocol::consensus::{Parameters, TxIndex};
 
     use super::*;
+
+    #[test]
+    fn scanned_checkpoint_window_preserves_notes_and_sparse_anchors() {
+        use zcash_client_backend::{
+            data_api::chain::scan_cached_blocks,
+            proto::compact_formats::{ChainMetadata, CompactBlock},
+            scanning::testing::fake_compact_block,
+        };
+
+        let network = consensus::Network::TestNetwork;
+        let birthday = BlockHeight::from_u32(3_000_000);
+        let mut db = MemoryWalletDb::new(network, PRUNING_DEPTH as usize);
+        let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let anchor = ChainState::empty(birthday - 1, BlockHash([0; 32]));
+        db.import_account_ufvk(
+            "checkpoint window test",
+            &ufvk,
+            &AccountBirthday::from_parts(anchor.clone(), None),
+            AccountPurpose::ViewOnly,
+            None,
+        )
+        .unwrap();
+        db.update_chain_tip(birthday + PRUNING_DEPTH + 2).unwrap();
+        let retained_height = birthday + 2;
+        db.sapling_tree.ensure_retained(retained_height).unwrap();
+
+        let note_block = fake_compact_block(
+            birthday,
+            anchor.block_hash(),
+            sapling::Nullifier([0; 32]),
+            ufvk.sapling().unwrap(),
+            Zatoshis::const_from_u64(50_000),
+            false,
+            Some((0, 0)),
+        );
+        let note_tree_size = note_block
+            .chain_metadata
+            .as_ref()
+            .unwrap()
+            .sapling_commitment_tree_size;
+        let note_position = Position::from(u64::from(note_tree_size) - 1);
+        let other_ufvk = UnifiedSpendingKey::from_seed(&network, &[43; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let next_block = fake_compact_block(
+            birthday + 1,
+            BlockHash(note_block.hash.as_slice().try_into().unwrap()),
+            sapling::Nullifier([1; 32]),
+            other_ufvk.sapling().unwrap(),
+            Zatoshis::const_from_u64(50_000),
+            false,
+            Some((note_tree_size, 0)),
+        );
+        let sapling_tree_size = next_block
+            .chain_metadata
+            .as_ref()
+            .unwrap()
+            .sapling_commitment_tree_size;
+        let checkpoint_position = Position::from(u64::from(sapling_tree_size) - 1);
+        let mut previous_hash = next_block.hash.clone();
+        let mut blocks = BTreeMap::from([(birthday, note_block), (birthday + 1, next_block)]);
+        for offset in 2..=4 {
+            let hash = vec![offset as u8; 32];
+            let height = birthday + offset;
+            blocks.insert(
+                height,
+                CompactBlock {
+                    height: height.into(),
+                    hash: hash.clone(),
+                    prev_hash: previous_hash,
+                    chain_metadata: Some(ChainMetadata {
+                        sapling_commitment_tree_size: sapling_tree_size,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            previous_hash = hash;
+        }
+        let cache = crate::MemBlockCache::new();
+        *cache.0.write().unwrap() = blocks;
+        scan_cached_blocks(&network, &cache, &mut db, birthday, &anchor, 5).unwrap();
+
+        let checkpoints = db.sapling_tree.store();
+        assert!(checkpoints.get_checkpoint(&birthday).unwrap().is_none());
+        assert!(checkpoints.get_checkpoint(&(birthday + 1)).unwrap().is_none());
+        assert_eq!(db.get_received_notes().iter().count(), 1);
+        for height in [retained_height, birthday + 3, birthday + 4] {
+            assert_eq!(
+                checkpoints.get_checkpoint(&height).unwrap().unwrap().position(),
+                Some(checkpoint_position)
+            );
+            assert!(
+                db.sapling_tree
+                    .witness_at_checkpoint_id(note_position, &height)
+                    .unwrap()
+                    .is_some()
+            );
+            #[cfg(feature = "orchard")]
+            {
+                assert!(db.orchard_tree.store().get_checkpoint(&height).unwrap().is_some());
+                assert!(db.ironwood_tree.store().get_checkpoint(&height).unwrap().is_some());
+            }
+        }
+        assert_eq!(db.truncate_to_height(birthday + 3).unwrap(), birthday + 3);
+        assert!(db.get_block_hash(birthday + 4).unwrap().is_none());
+        assert!(
+            db.sapling_tree
+                .witness_at_checkpoint_id(note_position, &(birthday + 3))
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn wallet_summary_is_none_when_the_chain_tip_is_known_but_no_account_exists() {
@@ -2307,16 +2417,16 @@ mod tests {
             .expect("Sapling activation")
             + 100;
         let internal_ivk = {
-            use ::transparent::keys::IncomingViewingKey as _;
+            use zcash_keys::keys::transparent::IncomingViewingKey as _;
             ufvk.transparent()
                 .expect("the fixture account has a transparent key")
                 .derive_internal_ivk()
                 .expect("internal ivk")
         };
         let internal_address = {
-            use ::transparent::keys::IncomingViewingKey as _;
+            use zcash_keys::keys::transparent::IncomingViewingKey as _;
             internal_ivk
-                .derive_address(::transparent::keys::NonHardenedChildIndex::from_index(0).unwrap())
+                .derive_address(zcash_keys::keys::transparent::NonHardenedChildIndex::from_index(0).unwrap())
                 .expect("internal address")
         };
         let tx = TransactionData::from_parts(

@@ -816,6 +816,11 @@ pub fn extract_pczt_sighash(pczt_bytes: &[u8]) -> Result<[u8; 32], VotingError> 
     let signer = pczt::roles::signer::Signer::new(pczt).map_err(|e| VotingError::Internal {
         message: format!("Failed to create Signer from PCZT: {:?}", e),
     })?;
+    #[cfg(feature = "lrz")]
+    return signer.shielded_sighash().map_err(|e| VotingError::Internal {
+        message: format!("Failed to calculate PCZT sighash: {e:?}"),
+    });
+    #[cfg(not(feature = "lrz"))]
     Ok(signer.shielded_sighash())
 }
 

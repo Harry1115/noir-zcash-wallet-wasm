@@ -11,20 +11,23 @@ use subtle::ConditionallySelectable;
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
-    keys::{NonHardenedChildIndex, TransparentKeyScope},
 };
 use zcash_keys::{
-    address::Address,
-    keys::{UnifiedAddressRequest, transparent::gap_limits::GapLimits},
+    address::{Address, TransparentReceiver},
+    keys::{
+        UnifiedAddressRequest,
+        transparent::{NonHardenedChildIndex, TransparentKeyScope, gap_limits::GapLimits},
+    },
 };
 use zcash_primitives::{
     block::{Block, BlockHash, BlockHeaderData},
-    transaction::{
-        Transaction, TransactionData, TxVersion, builder::NU7_DEFAULT_TX_EXPIRY_DELTA, fees::zip317,
-    },
+    transaction::{Transaction, TransactionData, TxVersion, fees::zip317},
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId, COINBASE_MATURITY_BLOCKS},
+    consensus::{
+        BlockHeight, BranchId, COINBASE_MATURITY_BLOCKS, NU7_DEFAULT_TX_EXPIRY_DELTA,
+        NetworkUpgrade, Parameters,
+    },
     local_consensus::LocalNetwork,
     memo::MemoBytes,
     value::Zatoshis,
@@ -44,7 +47,9 @@ use {
     secp256k1::SecretKey,
     secrecy::Secret,
     std::collections::HashMap,
-    zcash_protocol::consensus::{NetworkUpgrade, Parameters},
+    zcash_primitives::transaction::fees::transparent::{
+        InputSize, InputView as _, p2sh_input_serialized_len,
+    },
     zcash_script::{descriptor::sh, pattern::check_multisig, script},
 };
 
@@ -148,7 +153,10 @@ where
         .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     let height_1 = birthday + 12345;
     st.wallet_mut().update_chain_tip(height_1).unwrap();
@@ -290,7 +298,10 @@ where
         .get_last_generated_address_matching(account_id, UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     st.wallet_mut()
         .update_chain_tip(nu7_activation - 1)
@@ -343,7 +354,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Initialize the wallet with chain data that has no shielded notes for us.
     let not_our_key = ExtendedSpendingKey::master(&[])
@@ -504,7 +518,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Initialize the wallet with chain data that has no shielded notes for us.
     let not_our_key = ExtendedSpendingKey::master(&[])
@@ -593,7 +610,7 @@ where
             .get_next_available_address(account_id, UnifiedAddressRequest::AllAvailableKeys)
             .unwrap()
             .expect("an address should be available within the gap limit");
-        if let Some(taddr) = ua.transparent() {
+        if let Some(taddr) = ua.transparent().and_then(TransparentReceiver::legacy) {
             taddrs.push(*taddr);
         }
     }
@@ -715,7 +732,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Initialize the wallet with chain data that has no shielded notes for us.
     let not_our_key = ExtendedSpendingKey::master(&[])
@@ -803,7 +823,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Initialize the wallet with chain data that has no shielded notes for us.
     let not_our_key = ExtendedSpendingKey::master(&[])
@@ -907,15 +930,15 @@ fn fake_transparent_coinbase_tx(
     value: Zatoshis,
     taddr: &TransparentAddress,
 ) -> Transaction {
-    let coinbase_bundle = Bundle {
-        vin: vec![TxIn::from_parts(
+    let coinbase_bundle = Bundle::from_legacy_parts(
+        vec![TxIn::from_parts(
             OutPoint::NULL,
             Script::default(),
             u32::MAX,
         )],
-        vout: vec![TxOut::new(value, taddr.script().into())],
-        authorization: Authorized,
-    };
+        vec![TxOut::new(value, taddr.script().into())],
+        Authorized,
+    );
 
     TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
         TxVersion::V5,
@@ -929,6 +952,7 @@ fn fake_transparent_coinbase_tx(
         None,
         None,
     )
+    .unwrap()
     .freeze()
     .unwrap()
 }
@@ -969,7 +993,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Mine a coinbase output paying the wallet's transparent address at tx index 0.
     let coinbase_value = Zatoshis::const_from_u64(625_000_000);
@@ -1082,8 +1109,6 @@ where
     DSF: DataStoreFactory,
 {
     let dust_value = Zatoshis::const_from_u64(1000);
-    assert!(dust_value <= zip317::MARGINAL_FEE);
-
     let mut st = TestBuilder::new()
         .with_data_store_factory(ds_factory)
         .with_block_cache(cache)
@@ -1091,12 +1116,16 @@ where
         .build();
 
     let account = st.test_account().cloned().unwrap();
+    assert!(dust_value <= zip317::marginal_fee(st.network(), account.birthday().height() + 1));
     let uaddr = st
         .wallet()
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Mine a dust coinbase output paying the wallet's transparent address at tx index 0.
     let coinbase_tx = fake_transparent_coinbase_tx(0, dust_value, taddr);
@@ -1160,6 +1189,142 @@ where
         balance.unshielded_coinbase_balance().spendable_value(),
         Zatoshis::ZERO
     );
+}
+
+/// The wallet classifies a transparent output as uneconomic by the ZIP 317 marginal fee in effect
+/// at the target height: an output worth the marginal fee before the fee reduction height of
+/// [ZIP 2009] is reported as uneconomic and left out of selection while the target height is
+/// below that height, and is spendable from it.
+///
+/// [ZIP 2009]: https://zips.z.cash/zip-2009
+pub fn transparent_dust_threshold_follows_marginal_fee_at_target_height<DSF>(
+    ds_factory: DSF,
+    cache: impl TestCache,
+) where
+    DSF: DataStoreFactory,
+{
+    let network = super::pool::nu7_activating_network();
+    // On a regtest network the fee reduction takes effect at NU7 activation.
+    let reduction_height = network
+        .activation_height(NetworkUpgrade::Nu7)
+        .expect("the test network activates NU7");
+    let value = zip317::marginal_fee(&network, reduction_height - 1);
+    assert!(value > zip317::marginal_fee(&network, reduction_height));
+
+    let mut st = TestBuilder::new()
+        .with_network(network)
+        .with_data_store_factory(ds_factory)
+        .with_block_cache(cache)
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+
+    let account = st.test_account().cloned().unwrap();
+    let uaddr = st
+        .wallet()
+        .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
+        .unwrap()
+        .unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
+
+    // Receive the output in the first block, well below the reduction height.
+    let received_height = st.generate_and_scan_empty_blocks(1);
+    let utxo = WalletTransparentOutput::from_parts(
+        OutPoint::fake(),
+        TxOut::new(value, taddr.script().into()),
+        Some(received_height),
+        Some(account.id()),
+        Some(TransparentKeyScope::EXTERNAL),
+        None,
+    )
+    .unwrap();
+    st.wallet_mut()
+        .put_received_transparent_utxo(&utxo)
+        .unwrap();
+
+    // Advance the tip to two blocks below the reduction, so that the next transaction targets the
+    // block before it.
+    let blocks_to_add = u32::from(reduction_height) - 2 - u32::from(received_height);
+    let tip = st.generate_and_scan_empty_blocks(
+        usize::try_from(blocks_to_add).expect("block count fits in a usize"),
+    );
+    assert_eq!(tip, reduction_height - 2);
+
+    macro_rules! assert_classified {
+        ($uneconomic:expr, $spendable:expr) => {{
+            let policy = ConfirmationsPolicy::MIN;
+            let tip = st.wallet().chain_height().unwrap().unwrap();
+            let target_height = TargetHeight::from(tip + 1);
+            let balance = get_account_balance::<DSF>(&st, &account, policy);
+            assert_eq!(
+                balance.unshielded_regular_balance().uneconomic_value(),
+                $uneconomic
+            );
+            assert_eq!(
+                balance.unshielded_regular_balance().spendable_value(),
+                $spendable
+            );
+            let address_balance = st
+                .wallet()
+                .get_transparent_balances(account.id(), target_height, policy)
+                .unwrap()
+                .get(taddr)
+                .cloned()
+                .map(|(_, balance)| balance);
+            assert_eq!(
+                address_balance.map_or(Zatoshis::ZERO, |b| b.uneconomic_value()),
+                $uneconomic
+            );
+            assert_eq!(
+                address_balance.map_or(Zatoshis::ZERO, |b| b.spendable_value()),
+                $spendable
+            );
+            assert_eq!(
+                st.wallet()
+                    .get_spendable_transparent_outputs(
+                        taddr,
+                        target_height,
+                        policy,
+                        CoinbaseFilter::AllTransparentOutputs,
+                        LockFilter::Policy(&LockedInputPolicy::Exclude),
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .map(|utxo| utxo.value())
+                    .sum::<Option<Zatoshis>>(),
+                Some($spendable),
+            );
+            assert_eq!(
+                st.wallet()
+                    .select_spendable_transparent_outputs(
+                        account.id(),
+                        target_height,
+                        policy,
+                        CoinbaseFilter::AllTransparentOutputs,
+                        None,
+                        TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+                        usize::MAX,
+                        &StandardFeeRule::Zip317,
+                        LockFilter::Policy(&LockedInputPolicy::Exclude),
+                    )
+                    .unwrap()
+                    .into_iter()
+                    .map(|utxo| utxo.value())
+                    .sum::<Option<Zatoshis>>(),
+                Some($spendable),
+            );
+        }};
+    }
+
+    // Below the reduction height, the output is uneconomic.
+    assert_classified!(value, Zatoshis::ZERO);
+
+    // From the reduction height, it is spendable.
+    let tip = st.generate_and_scan_empty_blocks(1);
+    assert_eq!(tip, reduction_height - 1);
+    assert_classified!(Zatoshis::ZERO, value);
 }
 
 pub fn gap_limits<DSF>(ds_factory: DSF, cache: impl TestCache, gap_limits: GapLimits)
@@ -1231,7 +1396,7 @@ where
         .collect::<BTreeMap<_, _>>();
     let to = Address::from(
         *external_taddrs_sorted
-            .get(&transparent::keys::NonHardenedChildIndex::from_index(4).unwrap())
+            .get(&NonHardenedChildIndex::from_index(4).unwrap())
             .expect("An address exists at index 4."),
     )
     .to_zcash_address(st.network());
@@ -1321,8 +1486,10 @@ where
 
     // A P2SH address, imported without its redeem script.
     let (redeem_script, _) = build_test_redeem_script();
-    let p2sh_addr =
-        TransparentAddress::from_script_pubkey(&sh(&redeem_script)).expect("valid P2SH address");
+    let p2sh_addr = TransparentAddress::from_script_pubkey(
+        &sh(&redeem_script).expect("1-of-1 redeem script fits P2SH"),
+    )
+    .expect("valid P2SH address");
     assert_matches!(
         st.wallet_mut()
             .import_standalone_transparent_address(account_id, p2sh_addr),
@@ -1517,8 +1684,10 @@ where
     let p2pkh_addr = TransparentAddress::from_pubkey(&pubkey);
 
     let (redeem_script, _) = build_test_redeem_script();
-    let p2sh_addr =
-        TransparentAddress::from_script_pubkey(&sh(&redeem_script)).expect("valid P2SH address");
+    let p2sh_addr = TransparentAddress::from_script_pubkey(
+        &sh(&redeem_script).expect("1-of-1 redeem script fits P2SH"),
+    )
+    .expect("valid P2SH address");
 
     // Import both addresses without key material.
     st.wallet_mut()
@@ -1913,7 +2082,7 @@ where
         .unwrap();
 
     // The P2SH address derived from the redeem script should be present
-    let script_pubkey = sh(&redeem_script);
+    let script_pubkey = sh(&redeem_script).expect("1-of-1 redeem script fits P2SH");
     let expected_addr =
         TransparentAddress::from_script_pubkey(&script_pubkey).expect("valid P2SH address");
 
@@ -1968,7 +2137,7 @@ where
 
     assert_eq!(receivers_before.len(), receivers_after.len());
 
-    let script_pubkey = sh(&redeem_script);
+    let script_pubkey = sh(&redeem_script).expect("1-of-1 redeem script fits P2SH");
     let expected_addr =
         TransparentAddress::from_script_pubkey(&script_pubkey).expect("valid P2SH address");
     let metadata = receivers_after
@@ -2049,7 +2218,7 @@ where
         .unwrap();
 
     // Derive the expected transparent address from the redeem script.
-    let script_pubkey = sh(&redeem_script);
+    let script_pubkey = sh(&redeem_script).expect("1-of-1 redeem script fits P2SH");
     let taddr = TransparentAddress::from_script_pubkey(&script_pubkey).expect("valid P2SH address");
 
     let height = birthday + 1000;
@@ -2096,6 +2265,27 @@ where
         .unwrap();
     assert_eq!(utxos.len(), 1);
     assert_eq!(utxos[0].value(), value);
+
+    // Account-wide transparent input selection reports the size of an input spending it.
+    let selected = st
+        .wallet()
+        .select_spendable_transparent_outputs(
+            account_id,
+            target_height,
+            ConfirmationsPolicy::MIN,
+            CoinbaseFilter::AllTransparentOutputs,
+            None,
+            TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+            usize::MAX,
+            &StandardFeeRule::Zip317,
+            LockFilter::Policy(&LockedInputPolicy::Exclude),
+        )
+        .unwrap();
+    let expected_size = p2sh_input_serialized_len(&redeem_script.weaken()).unwrap();
+    assert_matches!(
+        &selected[..],
+        [utxo] if utxo.serialized_size() == InputSize::Known(expected_size)
+    );
 }
 
 /// Tests spending from a standalone P2SH (multisig) address by shielding its balance.
@@ -2121,7 +2311,7 @@ where
         .unwrap();
 
     // Derive the P2SH address.
-    let script_pubkey = sh(&redeem_script);
+    let script_pubkey = sh(&redeem_script).expect("1-of-1 redeem script fits P2SH");
     let taddr = TransparentAddress::from_script_pubkey(&script_pubkey).expect("valid P2SH address");
 
     // Initialize chain data with blocks (needed for shielding transaction creation).
@@ -2238,6 +2428,7 @@ where
         .unwrap()
         .unwrap()
         .transparent()
+        .and_then(TransparentReceiver::legacy)
         .unwrap();
 
     let exposure_of = |st: &TestState<_, <DSF as DataStoreFactory>::DataStore, LocalNetwork>,
@@ -2423,17 +2614,17 @@ fn fake_transparent_payment_tx(
     value: Zatoshis,
     taddr: &TransparentAddress,
 ) -> Transaction {
-    let bundle = Bundle {
-        vin: if vin.is_empty() {
+    let bundle = Bundle::from_legacy_parts(
+        if vin.is_empty() {
             vec![TxIn::from_parts(OutPoint::fake(), Script::default(), 0)]
         } else {
             vin.iter()
                 .map(|outpoint| TxIn::from_parts(outpoint.clone(), Script::default(), 0))
                 .collect()
         },
-        vout: vec![TxOut::new(value, taddr.script().into())],
-        authorization: Authorized,
-    };
+        vec![TxOut::new(value, taddr.script().into())],
+        Authorized,
+    );
 
     TransactionData::<zcash_primitives::transaction::Authorized>::from_parts(
         TxVersion::V5,
@@ -2445,6 +2636,7 @@ fn fake_transparent_payment_tx(
         None,
         None,
     )
+    .unwrap()
     .freeze()
     .unwrap()
 }
@@ -2610,6 +2802,7 @@ where
         .unwrap()
         .unwrap()
         .transparent()
+        .and_then(TransparentReceiver::legacy)
         .unwrap()
 }
 
@@ -3041,7 +3234,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = uaddr.transparent().unwrap();
+    let taddr = uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Seed the chain with notes that do not belong to us so that heights resolve while
     // the account remains without any shielded notes.
@@ -3204,7 +3400,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = *uaddr.transparent().unwrap();
+    let taddr = *uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Seed the chain with notes that do not belong to us so that heights resolve.
     let not_our_key = ExtendedSpendingKey::master(&[])
@@ -3350,7 +3549,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = *uaddr.transparent().unwrap();
+    let taddr = *uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Seed the chain with notes that do not belong to us so that heights resolve.
     let not_our_key = ExtendedSpendingKey::master(&[])
@@ -3408,8 +3610,9 @@ where
     // The gather stops at `CAP` inputs, whose value the error reports as available; the
     // request needs the payment plus one logical action per gathered input.
     let expected_available = Zatoshis::const_from_u64(DUST_VALUE * (CAP as u64));
-    let expected_required =
-        (payment_amount + (zip317::MARGINAL_FEE * (CAP as u64)).unwrap()).unwrap();
+    let expected_required = (payment_amount
+        + (zip317::marginal_fee(st.network(), height + 1) * (CAP as u64)).unwrap())
+    .unwrap();
     assert_matches!(
         result,
         Err(crate::data_api::error::Error::InsufficientFunds { available, required })
@@ -3546,7 +3749,10 @@ where
         .get_last_generated_address_matching(account.id(), UnifiedAddressRequest::AllAvailableKeys)
         .unwrap()
         .unwrap();
-    let taddr = *uaddr.transparent().unwrap();
+    let taddr = *uaddr
+        .transparent()
+        .and_then(TransparentReceiver::legacy)
+        .unwrap();
 
     // Seed the chain with notes that do not belong to us so that heights resolve.
     let not_our_key = ExtendedSpendingKey::master(&[])
@@ -3999,13 +4205,13 @@ where
     let bundle = tx
         .transparent_bundle()
         .expect("the transaction has a transparent bundle");
-    assert_eq!(bundle.vin.len(), 1);
-    assert_eq!(bundle.vout.len(), 2);
+    assert_eq!(bundle.vin().len(), 1);
+    assert_eq!(bundle.vout().len(), 2);
 
     // Identify the change output as the output that does not pay the external recipient.
     let payment_recipient = TransparentAddress::PublicKeyHash([7u8; 20]);
     let change_outputs: Vec<_> = bundle
-        .vout
+        .vout()
         .iter()
         .filter(|out| out.recipient_address() != Some(payment_recipient))
         .collect();

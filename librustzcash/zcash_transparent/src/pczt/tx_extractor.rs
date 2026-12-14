@@ -1,33 +1,40 @@
 use alloc::vec::Vec;
-use zcash_protocol::value::Zatoshis;
+use core::fmt::Debug;
 use zcash_script::script;
 
 use crate::{
     address::Script,
-    bundle::{Authorization, EffectsOnly, OutPoint, TxIn, TxOut},
-    sighash::TransparentAuthorizingContext,
+    bundle::{Authorization, EffectsOnly, OutPoint, TxIn, TxOut, pq},
+    sighash::{TransparentAuthorizingContext, TransparentSigningContext},
 };
 
 use super::Input;
 
-impl super::Bundle {
+impl<V: Copy + Debug> super::Bundle<V> {
     /// Extracts the effects of this PCZT bundle as a [regular `Bundle`].
     ///
     /// This is used by the Signer role to produce the transaction sighash.
     ///
-    /// [regular `Bundle`]: super::Bundle
+    /// [regular `Bundle`]: crate::bundle::Bundle
     pub fn extract_effects(
         &self,
-    ) -> Result<Option<crate::bundle::Bundle<EffectsOnly>>, TxExtractorError> {
-        self.to_tx_data(|_| Ok(()), |bundle| Ok(effects_only(bundle)))
+    ) -> Result<Option<crate::bundle::Bundle<EffectsOnly, V>>, TxExtractorError> {
+        self.to_tx_data(|_| Ok(()), |_| Ok(EffectsOnly))
+    }
+
+    /// Returns the genuine previous outputs in input order for signature hashing.
+    pub fn signing_context(&self) -> TransparentSigningContext<V> {
+        signing_context(self)
     }
 
     /// Extracts a fully authorized [regular `Bundle`] from this PCZT bundle.
     ///
     /// This is used by the Transaction Extractor role to produce the final transaction.
     ///
-    /// [regular `Bundle`]: super::Bundle
-    pub fn extract(&self) -> Result<Option<crate::bundle::Bundle<Unbound>>, TxExtractorError> {
+    /// [regular `Bundle`]: crate::bundle::Bundle
+    pub fn extract(
+        &self,
+    ) -> Result<Option<crate::bundle::Bundle<Unbound<V>, V>>, TxExtractorError> {
         self.to_tx_data(
             |input| {
                 input
@@ -35,7 +42,7 @@ impl super::Bundle {
                     .clone()
                     .ok_or(TxExtractorError::MissingScriptSig)
             },
-            |bundle| Ok(Unbound(effects_only(bundle))),
+            |bundle| Ok(Unbound(signing_context(bundle))),
         )
     }
 
@@ -43,18 +50,18 @@ impl super::Bundle {
         &self,
         script_sig: F,
         bundle_auth: G,
-    ) -> Result<Option<crate::bundle::Bundle<A>>, E>
+    ) -> Result<Option<crate::bundle::Bundle<A, V>>, E>
     where
         A: Authorization,
         E: From<TxExtractorError>,
-        F: Fn(&Input) -> Result<<A as Authorization>::ScriptSig, E>,
+        F: Fn(&Input<V>) -> Result<<A as Authorization>::ScriptSig, E>,
         G: FnOnce(&Self) -> Result<A, E>,
     {
         let vin = self
             .inputs
             .iter()
             .map(|input| {
-                let prevout = OutPoint::new(input.prevout_txid.into(), input.prevout_index);
+                let prevout = OutPoint::new(input.prevout_txid, input.prevout_index);
 
                 Ok(TxIn::from_parts(
                     prevout,
@@ -73,11 +80,11 @@ impl super::Bundle {
         Ok(if vin.is_empty() && vout.is_empty() {
             None
         } else {
-            Some(crate::bundle::Bundle {
+            Some(crate::bundle::Bundle::from_legacy_parts(
                 vin,
                 vout,
-                authorization: bundle_auth(self)?,
-            })
+                bundle_auth(self)?,
+            ))
         })
     }
 }
@@ -90,31 +97,44 @@ pub enum TxExtractorError {
     MissingScriptSig,
 }
 
-fn effects_only(bundle: &super::Bundle) -> EffectsOnly {
+fn signing_context<V: Copy>(bundle: &super::Bundle<V>) -> TransparentSigningContext<V> {
     let inputs = bundle
         .inputs
         .iter()
-        .map(|input| TxOut::new(input.value, Script::from(&input.script_pubkey)))
+        .map(|input| {
+            (
+                OutPoint::new(input.prevout_txid, input.prevout_index),
+                TxOut::new(input.value, Script::from(&input.script_pubkey)),
+            )
+        })
         .collect();
 
-    EffectsOnly { inputs }
+    TransparentSigningContext::new(inputs, vec![])
 }
 
 /// Authorizing data for a transparent bundle in a transaction that is just missing
 /// binding signatures.
 #[derive(Debug)]
-pub struct Unbound(EffectsOnly);
+pub struct Unbound<V>(TransparentSigningContext<V>);
 
-impl Authorization for Unbound {
+impl<V: Debug> Authorization for Unbound<V> {
     type ScriptSig = script::Sig;
 }
 
-impl TransparentAuthorizingContext for Unbound {
-    fn input_amounts(&self) -> Vec<Zatoshis> {
-        self.0.input_amounts()
+impl<V: Debug> TransparentAuthorizingContext<V> for Unbound<V> {
+    fn spent_outputs<'a>(&'a self) -> impl ExactSizeIterator<Item = (&'a OutPoint, &'a TxOut<V>)>
+    where
+        V: 'a,
+    {
+        self.0.spent_outputs()
     }
 
-    fn input_scriptpubkeys(&self) -> Vec<Script> {
-        self.0.input_scriptpubkeys()
+    fn spent_pq_outputs<'a>(
+        &'a self,
+    ) -> impl ExactSizeIterator<Item = (&'a OutPoint, &'a pq::Output<V>)>
+    where
+        V: 'a,
+    {
+        self.0.spent_pq_outputs()
     }
 }

@@ -14,6 +14,10 @@ workspace.
 - Preserve incremental browser sync and optimized catch-up scanning.
 - Retain transparent send-max transfers and transparent transaction-status regressions.
 - Adapt the in-memory wallet to output locks with owner-scoped persistence and selection.
+- Support v7 send-max proposals to Bonsai receivers after NU8.
+
+### Added
+- `zcash_client_backend::data_api::WalletCommitmentTrees::subtree_root_start_index`
 
 ## [0.25.0] - 2026-10-21
 

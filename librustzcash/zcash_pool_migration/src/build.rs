@@ -27,9 +27,11 @@ use zip32::fingerprint::SeedFingerprint;
 mod prep;
 mod sign;
 mod transfer;
+pub(crate) use prep::build_prep_tx_for;
 pub use prep::{PlacedPrepOutput, build_prep_tx};
 pub use sign::sign_pczt;
 pub use transfer::build_transfer_pczt;
+pub(crate) use transfer::{TransferChange, build_transfer_pczt_with_change};
 
 #[cfg(test)]
 mod end_to_end;
@@ -198,7 +200,8 @@ pub(crate) mod test_util {
     use orchard::keys::FullViewingKey;
 
     pub(crate) use zcash_pool_migration_memory::{
-        TARGET_HEIGHT, regtest_network, shared_anchor_witnesses, single_note_witness, spending_key,
+        TARGET_HEIGHT, orchard_ufvk, regtest_network, shared_anchor_witnesses, single_note_witness,
+        spending_key,
     };
 
     /// An account's Orchard full viewing key (see [`spending_key`]).

@@ -466,7 +466,7 @@ fn internal_transparent_spend_discovery_clears_balance() {
 
 #[test]
 fn restored_internal_discovery_does_not_reserve_candidates() {
-    use transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
+    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
 
     let mut st = TestBuilder::new()
         .with_data_store_factory(TestMemDbFactory::new())
@@ -520,7 +520,7 @@ fn restored_internal_discovery_does_not_reserve_candidates() {
 
 #[test]
 fn restored_internal_history_advances_past_spent_addresses_and_survives_reload() {
-    use transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
+    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
     use zcash_client_backend::data_api::{DecryptedTransaction, TransactionDataRequest};
 
     let mut st = TestBuilder::new()
@@ -643,7 +643,7 @@ fn restored_internal_history_advances_past_spent_addresses_and_survives_reload()
 
 #[test]
 fn restored_internal_utxo_is_recognized_without_prior_reservation() {
-    use transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
+    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
 
     let mut st = TestBuilder::new()
         .with_data_store_factory(TestMemDbFactory::new())
@@ -759,7 +759,7 @@ fn restored_internal_history_cursor_rewinds_with_chain() {
 #[test]
 fn restored_internal_legacy_snapshot_rebuilds_discovery() {
     use prost::Message;
-    use transparent::keys::{IncomingViewingKey, NonHardenedChildIndex};
+    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
     use zcash_client_backend::data_api::TransactionDataRequest;
 
     let mut st = TestBuilder::new()

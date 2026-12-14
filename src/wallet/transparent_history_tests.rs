@@ -2,8 +2,11 @@
 
 use std::{
     collections::VecDeque,
+    future::poll_fn,
     marker::PhantomData,
+    pin::Pin,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use futures_util::{FutureExt, poll};
@@ -16,27 +19,30 @@ use tonic::{
 use transparent::{
     address::Script,
     bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
-    keys::{IncomingViewingKey, NonHardenedChildIndex},
 };
 use zcash_client_backend::{
-    data_api::{AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletWrite, chain::ChainState},
+    data_api::{
+        AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletWrite,
+        chain::{ChainState, CommitmentTreeRoot},
+        scanning::ScanPriority,
+    },
     proto::{
         compact_formats::{ChainMetadata, CompactBlock},
         service,
     },
 };
 use zcash_client_memory::MemoryWalletDb;
-use zcash_keys::keys::UnifiedSpendingKey;
+use zcash_keys::keys::{UnifiedSpendingKey, transparent::{IncomingViewingKey, NonHardenedChildIndex}};
 use zcash_primitives::{
     block::BlockHash,
     transaction::{Transaction, TransactionData, TxVersion},
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId},
+    consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters},
     value::Zatoshis,
 };
 
-use super::Wallet;
+use super::{TransparentHistoryMode, TransparentHistoryState, Wallet};
 use crate::Network;
 
 const BIRTHDAY: BlockHeight = BlockHeight::from_u32(3_000_000);
@@ -56,14 +62,14 @@ impl<M: Message + Send + 'static> Encoder for MessageEncoder<M> {
 type Replies = Arc<Mutex<VecDeque<(&'static str, Body)>>>;
 
 #[derive(Clone, Default)]
-struct HistoryRpc(Replies);
+pub(super) struct HistoryRpc(Replies, Arc<Mutex<Vec<service::GetSubtreeRootsArg>>>, Arc<std::sync::atomic::AtomicUsize>);
 
 fn response_body<M: Message + Send + 'static>(stream: impl futures_util::Stream<Item = Result<M, tonic::Status>> + Send + 'static) -> Body {
     Body::new(EncodeBody::new_server(MessageEncoder(PhantomData), stream, None, Default::default(), None))
 }
 
 impl HistoryRpc {
-    fn reply<M: Message + Send + 'static>(&self, path: &'static str, messages: Vec<M>) {
+    pub(super) fn reply<M: Message + Send + 'static>(&self, path: &'static str, messages: Vec<M>) {
         let body = response_body(futures_util::stream::iter(messages.into_iter().map(Ok)));
         self.0.lock().unwrap().push_back((path, body));
     }
@@ -74,6 +80,10 @@ impl HistoryRpc {
     }
 
     fn pending(&self, path: &'static str) -> tokio::sync::mpsc::Sender<Result<service::RawTransaction, tonic::Status>> {
+        self.pending_reply(path)
+    }
+
+    fn pending_reply<M: Message + Send + 'static>(&self, path: &'static str) -> tokio::sync::mpsc::Sender<Result<M, tonic::Status>> {
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         self.0
             .lock()
@@ -93,6 +103,7 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
     }
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
+        self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (path, body) = self
             .0
             .lock()
@@ -100,7 +111,22 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
             .pop_front()
             .unwrap_or_else(|| ("/GetTaddressTxids", response_body::<service::RawTransaction>(futures_util::stream::empty())));
         assert!(request.uri().path().ends_with(path), "unexpected RPC: {}", request.uri());
-        Box::pin(async move { Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap()) })
+        let subtree_requests = Arc::clone(&self.1);
+        Box::pin(async move {
+            if path == "/GetSubtreeRoots" {
+                let mut request_body = request.into_body();
+                let mut message = Vec::new();
+                while let Some(frame) = poll_fn(|cx| tonic::codegen::Body::poll_frame(Pin::new(&mut request_body), cx)).await {
+                    if let Ok(data) = frame.unwrap().into_data() {
+                        message.extend_from_slice(&data);
+                    }
+                }
+                // A single uncompressed unary request follows the five-byte gRPC header.
+                let args = service::GetSubtreeRootsArg::decode(&message[5..]).unwrap();
+                subtree_requests.lock().unwrap().push(args);
+            }
+            Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap())
+        })
     }
 }
 
@@ -137,15 +163,16 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         BranchId::Nu6,
         0,
         TIP + 20,
-        Some(Bundle {
-            vin: vec![TxIn::from_parts(OutPoint::new([7; 32], 0), Script::default(), u32::MAX)],
-            vout: vec![TxOut::new(Zatoshis::const_from_u64(70_000), internal.script().into())],
-            authorization: Authorized,
-        }),
+        Some(Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(OutPoint::new([7; 32], 0), Script::default(), u32::MAX)],
+            vec![TxOut::new(Zatoshis::const_from_u64(70_000), internal.script().into())],
+            Authorized,
+        )),
         None,
         None,
         None,
     )
+    .unwrap()
     .freeze()
     .unwrap();
     let mut data = Vec::new();
@@ -153,9 +180,15 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
     let raw = service::RawTransaction { data, height: u64::from(TIP) };
     let wallet = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(db)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -167,6 +200,20 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         request_cycles: Default::default(),
     };
     (wallet, tx, raw)
+}
+
+fn import_second_account(db: &mut MemoryWalletDb<Network>, network: &Network) {
+    let ufvk = UnifiedSpendingKey::from_seed(network, &[43; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    db.import_account_ufvk(
+        "second synthetic account",
+        &ufvk,
+        &AccountBirthday::from_parts(ChainState::empty(BIRTHDAY - 1, BlockHash([0; 32])), None),
+        AccountPurpose::ViewOnly,
+        None,
+    )
+    .unwrap();
 }
 
 fn first_history_start(db: &MemoryWalletDb<Network>) -> Option<BlockHeight> {
@@ -194,10 +241,117 @@ fn rewind_and_restore_tip(db: &mut MemoryWalletDb<Network>) {
 }
 
 #[tokio::test]
+async fn sync_setup_requests_and_stores_subtree_roots_at_the_same_index() {
+    let (mut wallet, _, _) = fixture();
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let roots: Vec<_> = [1u8, 2, 3, 4]
+        .into_iter()
+        .map(|value| {
+            let mut root_hash = vec![0; 32];
+            root_hash[0] = value;
+            service::SubtreeRoot {
+                root_hash,
+                completing_block_height: u64::from(BIRTHDAY) + u64::from(value),
+                completing_block_hash: vec![],
+            }
+        })
+        .collect();
+
+    for range in [0..3, 2..4] {
+        rpc.reply(
+            "/GetLatestBlock",
+            vec![service::BlockId {
+                height: u64::from(TIP),
+                ..Default::default()
+            }],
+        );
+        rpc.reply("/GetSubtreeRoots", roots[range].to_vec());
+        rpc.reply::<service::SubtreeRoot>("/GetSubtreeRoots", vec![]);
+        rpc.reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream", vec![]);
+        wallet.sync_session_setup().await.unwrap();
+    }
+
+    let requests = rpc
+        .1
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| (request.shielded_protocol(), request.start_index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        requests,
+        [
+            (service::ShieldedProtocol::Sapling, 0),
+            (service::ShieldedProtocol::Orchard, 0),
+            (service::ShieldedProtocol::Sapling, 2),
+            (service::ShieldedProtocol::Orchard, 0),
+        ]
+    );
+    let mut db = wallet.db.write().await;
+    let expected = sapling::Node::from_bytes(roots[3].root_hash.as_slice().try_into().unwrap()).unwrap();
+    assert_eq!(db.get_sapling_subtree_root(3).unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn concurrent_utxo_refresh_rejects_replies_from_before_a_rewind() {
+    let (wallet, tx, _) = fixture();
+    let revision = {
+        let mut db = wallet.db.write().await;
+        import_second_account(&mut db, &wallet.network);
+        db.chain_state_revision()
+    };
+    let rpc = HistoryRpc::default();
+    let first = rpc.pending_reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream");
+    let second = rpc.pending_reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream");
+    let mut client = super::CompactTxStreamerClient::new(rpc.clone());
+    let mut refresh = Box::pin(wallet.refresh_transparent_utxos_for_all_accounts(&mut client, &revision));
+    assert!(poll!(refresh.as_mut()).is_pending());
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let after_rewind = {
+        let mut db = wallet.db.try_write().expect("waiting UTXO streams release the wallet database lock");
+        rewind_and_restore_tip(&mut db);
+        bytes(&db)
+    };
+    let tx_out = &tx.transparent_bundle().unwrap().vout()[0];
+    second
+        .send(Ok(service::GetAddressUtxosReply {
+            txid: tx.txid().as_ref().to_vec(),
+            index: 0,
+            script: tx_out.script_pubkey().0.0.clone(),
+            value_zat: i64::from_le_bytes(tx_out.value().to_i64_le_bytes()),
+            height: u64::from(TIP),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    drop(first);
+    drop(second);
+    assert!(matches!(refresh.await, Err(crate::Error::HistoryQueryStale)));
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), after_rewind);
+}
+
+#[tokio::test]
 async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
     let (mut wallet, _, _) = fixture();
     let main = HistoryRpc::default();
-    main.fail::<service::BlockId>("/GetLatestBlock", tonic::Status::deadline_exceeded("primary unavailable"));
+    main.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: u64::from(TIP + 1),
+            ..Default::default()
+        }],
+    );
+    main.reply(
+        "/GetSubtreeRoots",
+        vec![service::SubtreeRoot {
+            root_hash: vec![1; 32],
+            completing_block_height: u64::from(BIRTHDAY),
+            completing_block_hash: vec![],
+        }],
+    );
+    main.fail::<service::SubtreeRoot>("/GetSubtreeRoots", tonic::Status::deadline_exceeded("primary unavailable"));
     let wrong_network = HistoryRpc::default();
     wrong_network.reply(
         "/GetLightdInfo",
@@ -238,9 +392,14 @@ async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
         vec![wrong_network, backup],
         std::time::Duration::from_secs(1),
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+        vec![],
     );
     wallet.sync_session_setup().await.unwrap();
-    assert_eq!(wallet.db.read().await.chain_height().unwrap(), Some(TIP + 2));
+    {
+        let mut db = wallet.db.write().await;
+        assert_eq!(db.chain_height().unwrap(), Some(TIP + 2));
+        assert_eq!(db.get_sapling_subtree_root(0).unwrap(), None);
+    }
     assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP + 3));
 }
 
@@ -270,24 +429,185 @@ async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
         vec![backup.clone()],
         std::time::Duration::from_secs(1),
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+        vec![],
     );
-    let status = wallet.submit_to_lightwalletd(raw).await.unwrap_err();
+    let status = wallet.submit_to_lightwalletd(raw, false).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert!(main.0.lock().unwrap().is_empty());
     assert!(backup.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
+async fn pq_broadcast_reservations_survive_recovery_except_after_a_definitive_first_rejection() {
+    use super::TransferSubmissionStatus::{Rejected, Submitted, Unknown};
+    use zcash_client_backend::data_api::SentTransaction;
+    use zcash_protocol::value::ZatBalance;
+
+    let outpoint = OutPoint::new([7; 32], 0);
+    let fee = Zatoshis::const_from_u64(10_000);
+    let tx = TransactionData::from_parts_v7_balanced(
+        BranchId::Nu8,
+        0,
+        TIP + 20,
+        ZatBalance::const_from_i64(10_000),
+        |_| Some(Zatoshis::const_from_u64(80_000)),
+        Zatoshis::ZERO,
+        Some(Bundle::from_parts(
+            vec![],
+            vec![TxOut::new(Zatoshis::const_from_u64(70_000), Script::default())],
+            vec![transparent::bundle::pq::Input::new(outpoint.clone(), Script::default(), u32::MAX).unwrap()],
+            vec![],
+            Authorized,
+        )),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    let target = TIP + 1;
+    let stage = |db: &mut MemoryWalletDb<Network>| {
+        db.store_transactions_to_be_sent(&[SentTransaction::new(
+            &tx,
+            time::OffsetDateTime::now_utc(),
+            target.into(),
+            Default::default(),
+            &[],
+            fee,
+            &[],
+        )])
+        .unwrap();
+    };
+    let rejected = service::SendResponse { error_code: 1, ..Default::default() };
+    let txids = nonempty::NonEmpty::new(tx.txid());
+
+    let cases = [
+        (Some(rejected.clone()), Rejected),
+        (None, Unknown),
+        (Some(service::SendResponse::default()), Submitted),
+        (Some(service::SendResponse { error_code: -27, ..Default::default() }), Unknown),
+        (Some(service::SendResponse { error_code: -26, error_message: "txn-already-in-mempool".into() }), Unknown),
+        (Some(service::SendResponse { error_code: -1, error_message: "internal error".into() }), Unknown),
+    ];
+    for (response, initial_status) in cases {
+        let (mut wallet, _, _) = fixture();
+        let rpc = HistoryRpc::default();
+        match response {
+            Some(response) => rpc.reply("/SendTransaction", vec![response]),
+            None => rpc.fail::<service::SendResponse>("/SendTransaction", tonic::Status::deadline_exceeded("no acknowledgement")),
+        }
+        wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+        stage(&mut *wallet.db.write().await);
+        assert!(wallet.db.read().await.ensure_pq_inputs_available(&[outpoint.clone()].into(), target).is_err());
+        assert_eq!(wallet.send_authorized_transactions(&txids).await.unwrap().transactions[0].status, initial_status);
+        assert_eq!(wallet.db.read().await.occupied_pq_outpoints(target).unwrap().contains(&outpoint), initial_status != Rejected);
+
+        let snapshot = wallet.db_to_bytes().await.unwrap();
+        *wallet.db.write().await = MemoryWalletDb::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
+        assert_eq!(wallet.db.read().await.occupied_pq_outpoints(target).unwrap().contains(&outpoint), initial_status != Rejected);
+        if initial_status == Rejected {
+            assert!(wallet.send_authorized_transactions(&txids).await.is_err());
+            stage(&mut *wallet.db.write().await);
+            rpc.reply("/SendTransaction", vec![service::SendResponse::default()]);
+        } else {
+            rpc.reply("/SendTransaction", vec![rejected.clone()]);
+        }
+        let expected = if initial_status == Rejected { Submitted } else { Rejected };
+        assert_eq!(wallet.send_authorized_transactions(&txids).await.unwrap().transactions[0].status, expected);
+        assert!(wallet.db.read().await.occupied_pq_outpoints(target).unwrap().contains(&outpoint));
+        assert!(rpc.0.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn transparent_history_fallback_shares_network_check_and_skips_a_timed_out_endpoint() {
+    let (mut wallet, _, _) = fixture();
+    let primary = HistoryRpc::default();
+    let fallback = HistoryRpc::default();
+    let network_info = fallback.pending_reply::<service::LightdInfo>("/GetLightdInfo");
+    let revision = wallet.db.read().await.chain_state_revision();
+    let first_rpc = primary.pending("/GetTaddressTxids");
+    let second_rpc = primary.pending("/GetTaddressTxids");
+    primary.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: u64::from(TIP),
+            ..Default::default()
+        }],
+    );
+    wallet.client = super::CompactTxStreamerClient::new(primary.clone());
+    wallet.set_lightwalletd_options(
+        vec![fallback.clone()],
+        std::time::Duration::from_secs(1),
+        super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+        vec![],
+    );
+
+    let wallet_changed = std::sync::atomic::AtomicBool::new(false);
+    let history = |address| {
+        wallet.fetch_transparent_address_history(
+            transparent::address::TransparentAddress::PublicKeyHash([address; 20]),
+            BIRTHDAY..TIP,
+            &revision,
+            &wallet_changed,
+        )
+    };
+    let mut first = Box::pin(async { tokio::join!(history(1), history(2)) });
+    assert!(poll!(first.as_mut()).is_pending());
+    for rpc in [first_rpc, second_rpc] {
+        rpc.send(Err(tonic::Status::deadline_exceeded("no history response"))).await.unwrap();
+    }
+    assert!(poll!(first.as_mut()).is_pending());
+    assert_eq!(fallback.2.load(std::sync::atomic::Ordering::Relaxed), 1);
+    network_info
+        .send(Ok(service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    drop(network_info);
+    let (left, right) = first.await;
+    left.unwrap();
+    right.unwrap();
+    // Expiring the primary's cooldown should not erase the healthy history route.
+    let routes = wallet.lightwalletd_fallback.as_ref().unwrap();
+    *routes.transparent_history[0].cooldown_until.lock().unwrap() = None;
+    history(3).await.unwrap();
+    assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP));
+    assert_eq!(fallback.2.load(std::sync::atomic::Ordering::Relaxed), 4);
+}
+
+#[tokio::test]
 async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
     let (mut wallet, tx, raw) = fixture();
+    wallet.set_transparent_history_concurrency(4).unwrap();
     let rpc = HistoryRpc::default();
     let sender = rpc.pending("/GetTaddressTxids");
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let pending_addresses = |db: &MemoryWalletDb<Network>| {
+        db.transaction_data_requests()
+            .unwrap()
+            .into_iter()
+            .filter_map(|request| match request {
+                TransactionDataRequest::TransactionsInvolvingAddress(request) => Some(request.address()),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let initial_addresses = pending_addresses(&*wallet.db.read().await);
+    assert!(initial_addresses.len() > 4, "the fixture needs work beyond the four configured slots");
     let mut processing = Box::pin(wallet.process_pending_transaction_requests());
     assert!(poll!(&mut processing).is_pending());
     assert!(wallet.db.try_read().is_ok(), "stream waiting must not block wallet reads");
     assert!(wallet.db.try_write().is_ok(), "stream waiting must not block wallet writes");
     assert!(wallet.db_to_bytes().now_or_never().unwrap().is_ok());
+    assert_eq!(
+        pending_addresses(&*wallet.db.read().await),
+        initial_addresses.into_iter().take(1).collect(),
+        "independent address ranges should finish while the first stream waits"
+    );
 
     sender.send(Ok(raw.clone())).await.unwrap();
     assert!(poll!(&mut processing).is_pending());
@@ -309,18 +629,24 @@ async fn history_stream_allows_wallet_access_and_cancelled_work_can_retry() {
 #[tokio::test]
 async fn history_item_from_before_rewind_cannot_restore_orphaned_transaction() {
     let (mut wallet, tx, raw) = fixture();
+    {
+        let mut db = wallet.db.write().await;
+        import_second_account(&mut db, &wallet.network);
+    }
     let rpc = HistoryRpc::default();
-    let sender = rpc.pending("/GetTaddressTxids");
-    wallet.client = super::CompactTxStreamerClient::new(rpc);
+    let streams: Vec<_> = (0..6).map(|_| rpc.pending("/GetTaddressTxids")).collect();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
     let mut processing = Box::pin(wallet.process_pending_transaction_requests());
     assert!(poll!(&mut processing).is_pending());
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 6);
     let after_rewind = {
         let mut db = wallet.db.try_write().expect("history RPC must release the database lock");
         rewind_and_restore_tip(&mut db);
         bytes(&db)
     };
-    sender.send(Ok(raw)).await.unwrap();
-    drop(sender);
+    for stream in streams {
+        stream.send(Ok(raw.clone())).await.unwrap();
+    }
     assert!(
         matches!(processing.await, Err(crate::Error::HistoryQueryStale)),
         "an old-chain reply must require a fresh sync"
@@ -399,9 +725,34 @@ async fn history_query_remains_valid_during_forward_sync_and_address_allocation(
     }
     drop(sender);
     processing.await.unwrap();
+    {
+        let mut db = wallet.db.write().await;
+        assert_eq!(db.chain_height().unwrap(), Some(TIP + 1));
+        assert_eq!(first_history_start(&db), Some(TIP + 1));
+        db.update_chain_tip(TIP + super::RECURRING_CHANGE_DISCOVERY_INTERVAL).unwrap();
+    }
+    wallet.process_pending_transaction_requests().await.unwrap();
+    assert_eq!(first_history_start(&*wallet.db.read().await), None);
+}
+
+#[tokio::test]
+async fn known_funds_trigger_a_spend_check_before_the_discovery_interval() {
+    let (mut wallet, tx, raw) = fixture();
+    wallet.process_pending_transaction_requests().await.unwrap();
+    wallet.db.write().await.update_chain_tip(TIP + 1).unwrap();
+    queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+
+    let rpc = HistoryRpc::default();
+    rpc.reply("/GetTransaction", vec![raw]);
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    wallet.process_pending_transaction_requests().await.unwrap();
+
+    // Transaction enhancement, the spend check, and first discovery of the new gap address.
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 3);
+    let funded = tx.transparent_bundle().unwrap().vout()[0].recipient_address().unwrap();
     let db = wallet.db.read().await;
-    assert_eq!(db.chain_height().unwrap(), Some(TIP + 1));
-    assert_eq!(first_history_start(&db), None);
+    assert!(wallet.ensure_transparent_addresses_checked(&*db, &[funded]).is_ok());
+    assert_eq!(first_history_start(&db), Some(TIP + 1));
 }
 
 async fn stale_transaction_reply_is_rejected(query: TransactionQuery, not_found: bool) {
@@ -422,10 +773,10 @@ async fn stale_transaction_reply_is_rejected(query: TransactionQuery, not_found:
                 let account_id = db.get_account_ids().unwrap()[0];
                 let output = zcash_client_backend::wallet::WalletTransparentOutput::from_parts(
                     OutPoint::new(tx.txid().into(), 0),
-                    tx.transparent_bundle().unwrap().vout[0].clone(),
+                    tx.transparent_bundle().unwrap().vout()[0].clone(),
                     Some(TIP),
                     Some(account_id),
-                    Some(transparent::keys::TransparentKeyScope::INTERNAL),
+                    Some(zcash_keys::keys::transparent::TransparentKeyScope::INTERNAL),
                     None,
                 )
                 .unwrap();
@@ -492,10 +843,10 @@ async fn undecodable_transaction_data_defers_only_its_own_request() {
         let account_id = db.get_account_ids().unwrap()[0];
         let output = zcash_client_backend::wallet::WalletTransparentOutput::from_parts(
             OutPoint::new(tx.txid().into(), 0),
-            tx.transparent_bundle().unwrap().vout[0].clone(),
+            tx.transparent_bundle().unwrap().vout()[0].clone(),
             Some(TIP),
             Some(account_id),
-            Some(transparent::keys::TransparentKeyScope::INTERNAL),
+            Some(zcash_keys::keys::transparent::TransparentKeyScope::INTERNAL),
             None,
         )
         .unwrap();
@@ -560,6 +911,51 @@ async fn undecodable_transaction_data_defers_only_its_own_request() {
         wallet.sync_diagnostics().await.unwrap().deferred_enhancements.is_empty(),
         "a request that completed must leave the report"
     );
+}
+
+#[tokio::test]
+async fn transaction_request_downloads_are_bounded_and_apply_in_order() {
+    let (mut wallet, fixture_tx, _) = fixture();
+    wallet.set_transparent_history_mode(TransparentHistoryMode::Background);
+    let window = super::TRANSACTION_REQUEST_CONCURRENCY;
+    let outputs = fixture_tx.transparent_bundle().unwrap().vout();
+    let mut requests = Vec::new();
+    for i in 0..=window {
+        let input = TxIn::from_parts(OutPoint::new([i as u8 + 20; 32], 0), Script::default(), u32::MAX);
+        let bundle = Bundle::from_legacy_parts(vec![input], outputs.to_vec(), Authorized);
+        let tx = TransactionData::from_parts(TxVersion::V5, BranchId::Nu6, 0, TIP + 20, Some(bundle), None, None, None)
+            .unwrap()
+            .freeze()
+            .unwrap();
+        queue_enhancement_for_fixture(&mut wallet, &tx, Some(TIP)).await;
+        let mut data = Vec::new();
+        tx.write(&mut data).unwrap();
+        requests.push((tx.txid(), service::RawTransaction { data, height: u64::from(TIP) }));
+    }
+    requests.sort_by_key(|(txid, _)| *txid);
+
+    let rpc = HistoryRpc::default();
+    let mut replies = requests
+        .into_iter()
+        .map(|(txid, raw)| (txid, raw, rpc.pending("/GetTransaction")))
+        .collect::<VecDeque<_>>();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let mut run = Box::pin(wallet.process_pending_transaction_requests());
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), window);
+
+    let (_, second_response, second) = replies.remove(1).unwrap();
+    second.send(Ok(second_response)).await.unwrap();
+    drop(second);
+    assert!(poll!(&mut run).is_pending());
+    assert_eq!(wallet.sync_diagnostics().await.unwrap().deferred_enhancements.len(), window + 1);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), window);
+    for (_, response, sender) in replies {
+        sender.send(Ok(response)).await.unwrap();
+    }
+    run.await.unwrap();
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), window + 1);
+    assert!(wallet.sync_diagnostics().await.unwrap().deferred_enhancements.is_empty());
 }
 
 #[tokio::test]
@@ -674,7 +1070,10 @@ async fn unresponsive_chain_tip_lookup_fails_the_session_setup() {
     let stalled = rpc.pending("/GetLatestBlock");
     wallet.client = super::CompactTxStreamerClient::new(rpc);
 
-    let setup = tokio::time::timeout(std::time::Duration::from_secs(5), wallet.sync_session_setup()).await;
+    let mut setup = Box::pin(wallet.sync_session_setup());
+    assert!(poll!(&mut setup).is_pending());
+    assert!(wallet.db.try_read().is_ok(), "the chain tip RPC must leave the wallet readable");
+    let setup = tokio::time::timeout(std::time::Duration::from_secs(5), setup).await;
     let result = setup.expect("a chain tip lookup that never answers must not hold the setup");
     assert!(result.is_err(), "the lookup must report its deadline");
     drop(stalled);
@@ -696,6 +1095,574 @@ fn empty_range_anchor(height: BlockHeight, hash: u8) -> service::TreeState {
         hash: hex::encode([hash; 32]),
         ..Default::default()
     }
+}
+
+fn queue_chain_tip_ahead_of_history(db: &mut MemoryWalletDb<Network>) {
+    let shard_end = BIRTHDAY + 5;
+    let root = sapling::Node::from_bytes([1; 32]).unwrap();
+    db.put_sapling_subtree_roots(0, &[CommitmentTreeRoot::from_parts(shard_end, root)]).unwrap();
+    db.update_chain_tip(TIP).unwrap();
+    let ranges = db.suggest_scan_ranges().unwrap();
+    assert_eq!(ranges[0].priority(), ScanPriority::ChainTip);
+    assert_eq!(ranges[0].block_range().start, shard_end);
+    assert!(
+        ranges
+            .iter()
+            .any(|range| range.block_range().start == BIRTHDAY && range.priority() == ScanPriority::Historic)
+    );
+}
+
+#[tokio::test]
+async fn journal_batch_releases_wallet_during_download_and_checks_chain_before_commit() {
+    for rewind in [false, true] {
+        let (mut wallet, _, _) = fixture();
+        queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
+        let rpc = HistoryRpc::default();
+        rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+        let blocks = rpc.pending_reply("/GetBlockRange");
+        wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+        let mut batch = Box::pin(wallet.prepare_sync_batch(Some(1), false));
+        assert!(poll!(&mut batch).is_pending());
+        assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let expected = {
+            let mut db = wallet.db.try_write().expect("the pending block download must release the wallet database");
+            if rewind {
+                rewind_and_restore_tip(&mut db);
+            }
+            bytes(&db)
+        };
+
+        blocks.send(Ok(empty_range_block(BIRTHDAY, 1, 0))).await.unwrap();
+        drop(blocks);
+        let result = batch.await;
+        let db = wallet.db.read().await;
+        if rewind {
+            assert!(matches!(result, Err(crate::Error::HistoryQueryStale)));
+            assert_eq!(bytes(&db), expected);
+        } else {
+            assert!(result.unwrap().is_some());
+            assert_eq!(db.get_block_hash(BIRTHDAY).unwrap(), Some(BlockHash([1; 32])));
+        }
+    }
+}
+
+#[tokio::test]
+async fn background_history_does_not_hold_up_block_sync_or_journal_replay() {
+    let (mut wallet, _, _) = fixture();
+    wallet.set_transparent_history_mode(TransparentHistoryMode::Background);
+    wallet.set_transparent_history_concurrency(1).unwrap();
+    let rpc = HistoryRpc::default();
+    let history = rpc.pending("/GetTaddressTxids");
+    let snapshot = wallet.db_to_bytes().await.unwrap();
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    let blocks = (0..=u32::from(TIP - BIRTHDAY))
+        .map(|offset| empty_range_block(BIRTHDAY + offset, (offset + 1) as u8, offset as u8))
+        .collect();
+    rpc.reply("/GetBlockRange", blocks);
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let mut slice = Box::pin(wallet.process_transparent_history_slice(Duration::from_secs(5)));
+    assert!(poll!(&mut slice).is_pending());
+    assert_eq!(
+        wallet.clone().process_transparent_history_slice(Duration::from_secs(5)).await.unwrap().state,
+        TransparentHistoryState::Busy
+    );
+
+    let batch = wallet
+        .prepare_sync_batch(Some(100), false)
+        .now_or_never()
+        .expect("unfinished history must not hold the batch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(wallet.db.read().await.get_block_hash(TIP).unwrap(), Some(BlockHash([11; 32])));
+    assert!(
+        wallet
+            .prepare_sync_batch(Some(100), false)
+            .now_or_never()
+            .expect("terminal batch must not wait for the stream")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        rpc.2.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "only the background stream and the two block RPCs should have started"
+    );
+    assert!(wallet.sync_diagnostics().await.unwrap().transparent_history_incomplete);
+
+    let restored = Wallet {
+        db: Arc::new(tokio::sync::RwLock::new(
+            MemoryWalletDb::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap(),
+        )),
+        ..wallet.clone()
+    };
+    restored
+        .scan_journal_entry(&batch)
+        .now_or_never()
+        .expect("journal recovery must not wait for history")
+        .unwrap();
+    assert_eq!(restored.db.read().await.get_block_hash(TIP).unwrap(), Some(BlockHash([11; 32])));
+    assert!(restored.sync_diagnostics().await.unwrap().transparent_history_incomplete);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+    drop(history);
+    let finished = slice.await.unwrap();
+    assert_eq!(finished.state, TransparentHistoryState::Drained);
+    assert!(!finished.pending);
+    assert!(finished.wallet_changed);
+    assert!(!wallet.sync_diagnostics().await.unwrap().transparent_history_incomplete);
+}
+
+#[tokio::test]
+async fn background_history_budget_drains_started_streams_and_resumes_from_completed_cursors() {
+    let (mut wallet, _, _) = fixture();
+    wallet.set_transparent_history_mode(TransparentHistoryMode::Background);
+    wallet.set_transparent_history_concurrency(1).unwrap();
+    let rpc = HistoryRpc::default();
+    let history = rpc.pending("/GetTaddressTxids");
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let mut slice = Box::pin(wallet.process_transparent_history_slice(Duration::from_millis(250)));
+    assert!(poll!(&mut slice).is_pending());
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 1);
+    tokio::time::sleep(Duration::from_millis(275)).await;
+    assert!(poll!(&mut slice).is_pending(), "budget expiry lets a started stream finish");
+    drop(history);
+    let finished = slice.await.unwrap();
+    assert_eq!(finished.state, TransparentHistoryState::More);
+    assert!(finished.pending && finished.wallet_changed);
+    assert_eq!(
+        rpc.2.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "no new stream may start after the dispatch budget"
+    );
+
+    let (mut restored, _, _) = fixture();
+    let snapshot = wallet.db_to_bytes().await.unwrap();
+    *restored.db.write().await = MemoryWalletDb::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
+    restored.set_transparent_history_mode(TransparentHistoryMode::Background);
+    restored.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let restored_requests = restored.db.read().await.transaction_data_requests().unwrap();
+    let remaining = restored_requests
+        .iter()
+        .filter(|request| matches!(request, TransactionDataRequest::TransactionsInvolvingAddress(_)))
+        .count();
+    assert!(remaining > 0);
+    let resumed = restored.process_transparent_history_slice(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(resumed.state, TransparentHistoryState::Drained);
+    assert!(!resumed.pending);
+    assert_eq!(
+        rpc.2.load(std::sync::atomic::Ordering::Relaxed),
+        1 + remaining,
+        "already snapshotted cursors should not be queried again"
+    );
+
+    restored.db.write().await.update_chain_tip(TIP + 1).unwrap();
+    let deferred = restored.process_transparent_history_slice(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(deferred.state, TransparentHistoryState::Drained);
+    assert!(deferred.pending && !deferred.wallet_changed);
+    assert_eq!(deferred.next_eligible_height, Some(u32::from(TIP + super::RECURRING_CHANGE_DISCOVERY_INTERVAL)));
+}
+
+#[tokio::test]
+async fn verifies_the_scanned_chain_before_filling_an_earlier_gap() {
+    let (mut wallet, _, _) = fixture();
+    queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+
+    let scanned = BIRTHDAY + 5;
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(scanned - 1, 5)]);
+    rpc.reply("/GetBlockRange", vec![empty_range_block(scanned, 6, 5)]);
+    wallet.rescan_range(scanned, scanned + 1).await.unwrap();
+    let verification_end = {
+        let mut db = wallet.db.write().await;
+        db.update_chain_tip(TIP + 200).unwrap();
+        let verification = db.suggest_scan_ranges().unwrap().into_iter().next().unwrap();
+        assert_eq!(verification.priority(), ScanPriority::Verify);
+        assert_eq!(verification.block_range().start, scanned + 1);
+        assert_eq!(db.get_block_hash(BIRTHDAY).unwrap(), None);
+        verification.block_range().end
+    };
+
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(scanned, 6)]);
+    rpc.reply(
+        "/GetBlockRange",
+        (u32::from(scanned + 1)..u32::from(verification_end))
+            .map(|height| {
+                let offset = u8::try_from(height - u32::from(BIRTHDAY)).unwrap();
+                empty_range_block(height.into(), offset + 1, offset)
+            })
+            .collect(),
+    );
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", vec![empty_range_block(BIRTHDAY, 1, 0)]);
+    let journal = Box::pin(wallet.prepare_sync_batch(Some(1), false)).await.unwrap().unwrap();
+    assert_eq!(u32::from_le_bytes(journal[..4].try_into().unwrap()), u32::from(BIRTHDAY));
+    let db = wallet.db.read().await;
+    assert_eq!(db.get_block_hash(BIRTHDAY).unwrap(), Some(BlockHash([1; 32])));
+    assert!(db.get_block_hash(verification_end - 1).unwrap().is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cdn_history_scans_and_replays_then_syncs_the_rpc_tail() {
+    use crate::compact_block_source::HISTORY_FIXTURE;
+
+    // The unoptimized native sync futures exceed the test harness's default stack.
+    std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    HISTORY_FIXTURE.get_or_init(|| {
+                        let mut objects = history_fixture(2);
+                        objects.extend(history_fixture(3));
+                        objects
+                    });
+                    for version in [2, 3] {
+                        check_cdn_history_and_rpc_tail(version).await;
+                    }
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn history_fixture(version: u8) -> std::collections::BTreeMap<String, Vec<u8>> {
+    use crate::compact_block_source::CompactBlockChunk;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let start = u64::from(BIRTHDAY);
+    let end = start + 6;
+    let mut objects = BTreeMap::new();
+    let object = |objects: &mut BTreeMap<String, Vec<u8>>, path: &str, bytes: Vec<u8>| {
+        let sha = hex::encode(Sha256::digest(&bytes));
+        objects.insert(format!("v{version}/main/shielded-default/{path}"), bytes);
+        json!({"path":path, "sha256":sha})
+    };
+    let sizes: &[(u8, &[u8])] = if version == 2 {
+        &[(2, &[0, 2, 4])]
+    } else {
+        // Include smaller chunks that overlap the large chunk. Corrupt them below
+        // so that the scan can succeed only if it selects the large chunk.
+        &[(4, &[0]), (2, &[0, 2, 4])]
+    };
+    let mut sets = Vec::new();
+    for &(size, offsets) in sizes {
+        let mut chunks = Vec::new();
+        for &offset in offsets {
+            let chunk_start = start + u64::from(offset);
+            let chunk_end = chunk_start + u64::from(size);
+            let first_hash = vec![offset + 1; 32];
+            let last_hash = vec![offset + size; 32];
+            let chunk = CompactBlockChunk {
+                format_version: 1,
+                network: "main".into(),
+                profile: "shielded-default".into(),
+                genesis_hash: vec![0; 32],
+                start_height: chunk_start,
+                end_height_exclusive: chunk_end,
+                first_block_hash: first_hash.clone(),
+                last_block_hash: last_hash.clone(),
+                blocks: (offset..offset + size)
+                    .map(|i| empty_range_block(BIRTHDAY + u32::from(i), i + 1, i))
+                    .collect(),
+            }
+            .encode_to_vec();
+            let length = chunk.len();
+            let path = if version == 2 { format!("chunks/{offset}.pb") } else { format!("chunks/{size}/{offset}.pb") };
+            let block_ref = object(&mut objects, &path, chunk);
+            let mut tree = empty_range_anchor(BIRTHDAY + u32::from(offset) - 1, offset);
+            tree.network = "main".into();
+            let state = object(&mut objects, &format!("tree-states/{offset}.pb"), tree.encode_to_vec());
+            chunks.push(json!({
+                "start_height":chunk_start, "end_height_exclusive":chunk_end,
+                "path":block_ref["path"], "sha256":block_ref["sha256"], "uncompressed_size":length,
+                "first_block_hash":hex::encode(first_hash), "last_block_hash":hex::encode(last_hash),
+                "tree_state":state
+            }));
+            if version == 3 && size == 2 && offset < 4 {
+                objects.get_mut(&format!("v3/main/shielded-default/{path}")).unwrap()[0] ^= 1;
+            }
+        }
+        let index_start = start + u64::from(offsets[0]);
+        let index_end = start + u64::from(offsets.last().unwrap() + size);
+        let index = serde_json::to_vec(&json!({
+            "format_version":version, "network":"main", "profile":"shielded-default",
+            "start_height":index_start, "end_height_exclusive":index_end, "chunks":chunks
+        }))
+        .unwrap();
+        let index_path = if version == 2 { "indexes/index.json".into() } else { format!("indexes/{size}/index.json") };
+        let mut index_ref = object(&mut objects, &index_path, index);
+        index_ref["start_height"] = json!(index_start);
+        index_ref["end_height_exclusive"] = json!(index_end);
+        sets.push(json!({"chunk_size":size, "indexes":[index_ref]}));
+    }
+    let mut manifest = json!({
+        "format_version":version,"network":"main","genesis_hash":hex::encode([0;32]),
+        "profile":"shielded-default","pool_types":[],"first_height":start,
+        "published_through":end-1,"subtree_roots":[null,null,null]
+    });
+    if version == 2 {
+        manifest["chunk_size"] = json!(2);
+        manifest["indexes"] = sets.remove(0)["indexes"].clone();
+    } else {
+        manifest["chunk_sets"] = json!(sets);
+    }
+    objects.insert(format!("v{version}/main/shielded-default/manifest.json"), serde_json::to_vec(&manifest).unwrap());
+    let mut broken: BTreeMap<_, _> = objects.iter().map(|(path, bytes)| {
+        let (version, path) = path.split_once('/').unwrap();
+        (format!("{version}/corrupt/{path}"), bytes.clone())
+    }).collect();
+    let corrupt_path = if version == 2 { "chunks/2.pb" } else { "chunks/4/0.pb" };
+    broken.get_mut(&format!("v{version}/corrupt/main/shielded-default/{corrupt_path}")).unwrap()[0] ^= 1;
+    objects.append(&mut broken);
+    objects
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn check_cdn_history_and_rpc_tail(version: u8) {
+    use crate::compact_block_source::CompactBlockCdnConfig;
+
+    let (mut wallet, _, _) = fixture();
+    queue_chain_tip_ahead_of_history(Arc::get_mut(&mut wallet.db).unwrap().get_mut());
+    let initial = bytes(&*wallet.db.read().await);
+    let end = u64::from(BIRTHDAY) + 6;
+    let base_url = format!("https://history.fixture.invalid/compact-blocks/v{version}");
+    wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(base_url.clone(), None, None, None).unwrap());
+
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let first = Box::pin(wallet.prepare_sync_batch(Some(3), false))
+        .await
+        .unwrap()
+        .expect("first historical batch");
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 2).unwrap(), Some(BlockHash([3; 32])));
+    let second = Box::pin(wallet.prepare_sync_batch(Some(2), false))
+        .await
+        .unwrap()
+        .expect("second historical batch");
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 4).unwrap(), Some(BlockHash([5; 32])));
+    let third = Box::pin(wallet.prepare_sync_batch(Some(3), false))
+        .await
+        .unwrap()
+        .expect("last historical batch");
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 5).unwrap(), Some(BlockHash([6; 32])));
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
+    *wallet.db.write().await = restored;
+    Box::pin(wallet.replay_journal_entries(vec![first, second, third])).await.unwrap();
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 5).unwrap(), Some(BlockHash([6; 32])));
+
+    rpc.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: end,
+            ..Default::default()
+        }],
+    );
+    for _ in 0..2 {
+        rpc.reply::<service::SubtreeRoot>("/GetSubtreeRoots", vec![]);
+    }
+    rpc.reply::<service::GetAddressUtxosReply>("/GetAddressUtxosStream", vec![]);
+    Box::pin(wallet.sync_session_setup()).await.unwrap();
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY + 5, 6)]);
+    rpc.reply("/GetBlockRange", vec![empty_range_block(BIRTHDAY + 6, 7, 6)]);
+    Box::pin(wallet.prepare_sync_batch(Some(1), false))
+        .await
+        .unwrap()
+        .expect("one block beyond CDN coverage");
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 6).unwrap(), Some(BlockHash([7; 32])));
+
+    let restored = MemoryWalletDb::decode_new(initial.as_slice(), Network::MainNetwork, 100).unwrap();
+    *wallet.db.write().await = restored;
+    wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(format!("{base_url}/corrupt"), None, None, None).unwrap());
+    let requests_before_corrupt_chunk = rpc.2.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(Box::pin(wallet.prepare_historical_batch(3, false, true, None)).await.unwrap().is_none());
+    assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
+    assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
+
+    if version == 2 {
+        wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(format!("{base_url}/corrupt"), None, None, None).unwrap());
+        Box::pin(wallet.prepare_historical_batch(2, false, true, None))
+            .await
+            .unwrap()
+            .expect("the first batch can commit while prefetching a corrupt successor");
+        assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 1).unwrap(), Some(BlockHash([2; 32])));
+        assert!(Box::pin(wallet.prepare_historical_batch(2, false, true, None)).await.unwrap().is_none());
+        assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 2).unwrap(), None);
+        assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
+    }
+}
+
+#[tokio::test]
+async fn restores_and_scans_from_sapling_activation() {
+    for network in [Network::MainNetwork, Network::TestNetwork] {
+        let activation = network.activation_height(NetworkUpgrade::Sapling).unwrap();
+        let rpc = HistoryRpc::default();
+        let wallet = Wallet::new(MemoryWalletDb::new(network, 100), rpc.clone(), network).unwrap();
+        let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let block = empty_range_block(activation, 2, 1);
+
+        rpc.reply("/GetBlock", vec![block.clone()]);
+        wallet
+            .import_account_ufvk("activation test", &ufvk, Some(activation.into()), AccountPurpose::ViewOnly, None)
+            .await
+            .unwrap();
+        {
+            let mut db = wallet.db.write().await;
+            assert_eq!(db.get_wallet_birthday().unwrap(), Some(activation));
+            db.update_chain_tip(activation).unwrap();
+        }
+
+        rpc.reply("/GetBlock", vec![block.clone()]);
+        rpc.reply("/GetBlockRange", vec![block]);
+        wallet.rescan_range(activation, activation + 1).await.unwrap();
+
+        assert_eq!(wallet.db.read().await.block_fully_scanned().unwrap().unwrap().block_height(), activation);
+        assert!(rpc.0.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn bonsai_status_follows_network_activation_and_pq_service() {
+    check_bonsai_status(Network::MainNetwork, "main").await;
+    check_bonsai_status(Network::TestNetwork, "test").await;
+}
+
+#[cfg(feature = "bonsai")]
+async fn check_bonsai_status(network: Network, chain_name: &str) {
+    use super::BonsaiStatus;
+    use zcash_client_backend::data_api::chain::BlockCache;
+
+    let activation = match network {
+        Network::TestNetwork => BlockHeight::from_u32(4_726_000),
+        Network::MainNetwork => network.activation_height(NetworkUpgrade::Nu7).unwrap() + 100,
+    };
+    let primary = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(network, 100), primary.clone(), network).unwrap();
+    let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    let before = empty_range_block(activation - 1, 2, 1);
+    let after = empty_range_block(activation, 3, 2);
+    primary.reply(
+        "/GetTreeState",
+        vec![service::TreeState {
+            network: chain_name.into(),
+            ..empty_range_anchor(activation - 2, 1)
+        }],
+    );
+    wallet
+        .import_account_ufvk("activation test", &ufvk, Some((activation - 1).into()), AccountPurpose::ViewOnly, None)
+        .await
+        .unwrap();
+    wallet.db.write().await.update_chain_tip(activation - 1).unwrap();
+    let use_backup = matches!(network, Network::MainNetwork);
+    if use_backup {
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+        wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![vec![0], vec![1]]);
+    }
+
+    let info = |height: BlockHeight, branch, pq| service::LightdInfo {
+        chain_name: chain_name.into(),
+        block_height: height.into(),
+        consensus_branch_id: format!("{:08x}", u32::from(branch)),
+        upgrade_name: if branch == BranchId::Nu8 { "" } else { "NU8" }.into(),
+        upgrade_height: activation.into(),
+        pq_transparent_support: pq,
+        ..Default::default()
+    };
+    if use_backup {
+        let scheduled = info(activation - 1, BranchId::Nu7, true);
+        primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
+        primary.reply("/GetLightdInfo", vec![scheduled.clone()]);
+        backup.reply("/GetLightdInfo", vec![scheduled]);
+    }
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Inactive);
+
+    if use_backup {
+        primary.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    }
+
+    {
+        let mut db = wallet.db.write().await;
+        db.update_chain_tip(activation).unwrap();
+        let cache = super::MemBlockCache::new();
+        cache.insert(vec![before, after.clone()]).await.unwrap();
+        let anchor = ChainState::empty(activation - 2, BlockHash([1; 32]));
+        zcash_client_backend::data_api::chain::scan_cached_blocks(&network, &cache, &mut *db, activation - 1, &anchor, 2).unwrap();
+    }
+    if !use_backup {
+        let mut wrong_network = info(activation, BranchId::Nu8, true);
+        wrong_network.chain_name = "main".into();
+        primary.reply("/GetLightdInfo", vec![wrong_network]);
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+        primary.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    }
+    let queue_unverified_tip = || {
+        let ahead = info(activation + 1, BranchId::Nu8, true);
+        primary.reply("/GetLightdInfo", vec![ahead.clone()]);
+        primary.reply("/GetBlock", vec![after.clone()]);
+        primary.reply("/GetLightdInfo", vec![ahead.clone()]);
+        backup.reply("/GetLightdInfo", vec![ahead]);
+    };
+    if use_backup {
+        queue_unverified_tip();
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    }
+
+    for (lead, pq, matches, expected) in [
+        (if use_backup { 0 } else { 5 }, true, true, BonsaiStatus::Ready(activation)),
+        (0, false, true, BonsaiStatus::PqUnavailable),
+        (0, true, false, BonsaiStatus::Unknown),
+        (1, true, true, BonsaiStatus::Ready(activation)),
+        (1, true, false, BonsaiStatus::Unknown),
+        (1, false, true, BonsaiStatus::PqUnavailable),
+    ] {
+        let primary_info = info(activation + lead, BranchId::Nu8, pq);
+        primary.reply("/GetLightdInfo", vec![primary_info.clone()]);
+        let checkpoint = if matches { after.clone() } else { empty_range_block(activation, 99, 2) };
+        if use_backup {
+            primary.reply("/GetBlock", vec![after.clone()]);
+            primary.reply("/GetLightdInfo", vec![primary_info]);
+            primary.reply("/GetBlock", vec![after.clone()]);
+            backup.reply("/GetLightdInfo", vec![info(activation + lead, BranchId::Nu8, true)]);
+            backup.reply("/GetBlock", vec![checkpoint]);
+        } else {
+            primary.reply("/GetBlock", vec![checkpoint]);
+        }
+        if matches && pq {
+            primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+            primary.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
+        }
+        assert_eq!(wallet.bonsai_status().await, expected);
+    }
+    if use_backup {
+        primary.reply("/GetLightdInfo", vec![info(activation + 2, BranchId::Nu8, true)]);
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+        wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![vec![0], vec![1]]);
+        queue_unverified_tip();
+        assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+    }
+    assert!(primary.0.lock().unwrap().is_empty());
+    assert!(backup.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -758,9 +1725,15 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
     let empty = MemoryWalletDb::<Network>::new(Network::MainNetwork, 100);
     let no_birthday = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(empty)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: Network::MainNetwork,
@@ -793,9 +1766,15 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         .unwrap();
     let no_tip = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(unsynced)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network,
@@ -913,6 +1892,11 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
             })
             .expect("the fixture has unread address history")
     };
+    assert_eq!(
+        Some(pending_address),
+        tx.transparent_bundle().unwrap().vout()[0].recipient_address(),
+        "spentness checks for known funds should start ahead of discovery-only requests"
+    );
     // A build that would spend transparent inputs is refused rather than producing a transaction
     // the network would reject.
     {
@@ -944,9 +1928,15 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
     let restored_db = MemoryWalletDb::<Network>::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
     let restored = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(restored_db)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: wallet.network,
@@ -1200,9 +2190,15 @@ async fn snapshot_restore_keeps_pending_requests_retryable() {
     let restored_db = MemoryWalletDb::<Network>::decode_new(snapshot.as_slice(), wallet.network, 100).unwrap();
     wallet = Wallet {
         db: Arc::new(tokio::sync::RwLock::new(restored_db)),
+        sync_lock: Default::default(),
         client: super::CompactTxStreamerClient::new(HistoryRpc::default()),
         lightwalletd_fallback: None,
+        #[cfg(feature = "bonsai")]
+        bonsai_checkpoint: Default::default(),
         lightwalletd_timeouts: None,
+        transparent_history_concurrency: crate::wallet::DEFAULT_TRANSPARENT_HISTORY_CONCURRENCY,
+        transparent_history_mode: Default::default(),
+        transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
         network: wallet.network,
@@ -1277,10 +2273,10 @@ async fn queue_enhancement_for_fixture(wallet: &mut Wallet<MemoryWalletDb<Networ
     let account_id = db.get_account_ids().unwrap()[0];
     let output = zcash_client_backend::wallet::WalletTransparentOutput::from_parts(
         OutPoint::new(tx.txid().into(), 0),
-        tx.transparent_bundle().unwrap().vout[0].clone(),
+        tx.transparent_bundle().unwrap().vout()[0].clone(),
         mined_height,
         Some(account_id),
-        Some(transparent::keys::TransparentKeyScope::INTERNAL),
+        Some(zcash_keys::keys::transparent::TransparentKeyScope::INTERNAL),
         None,
     )
     .unwrap();

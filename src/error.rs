@@ -70,6 +70,8 @@ pub enum Error {
     AccountNotFound(u32),
     #[error("Account with given name not found")]
     AccountNameNotFound,
+    #[error("Account requires an Orchard or Sapling receiver")]
+    MissingShieldedReceiver,
     #[error("Account with name '{0}' already exists")]
     AccountExists(String),
     #[error("Transaction with given txid not found: {0}")]
@@ -88,6 +90,20 @@ pub enum Error {
     SpendabilityMetadataIncomplete { account_id: u32, note_count: usize, value_zats: u64 },
     #[error("{0}")]
     InsufficientTransferFunds(String),
+    #[error("Network fee changed. Review the transaction again.")]
+    TransferFeeChanged,
+    #[error("The transfer proposal changed. Request a new quote.")]
+    TransferQuoteChanged,
+    #[error("Bonsai payment changed. Request a new quote.")]
+    BonsaiQuoteChanged,
+    #[error("NU8 is not active on the synced chain.")]
+    BonsaiInactive,
+    #[error("Unable to confirm NU8 activation on the synced chain.")]
+    BonsaiActivationUnknown,
+    #[error("The selected Lightwalletd cannot serve Bonsai queries.")]
+    BonsaiPqUnavailable,
+    #[error("The Bonsai discovery checkpoint is no longer on the indexed chain. Restart discovery.")]
+    BonsaiDiscoveryReorg,
     #[error("Failed to prove Pczt: {0}")]
     PcztProve(String),
     #[error("Failed to send Pczt: {0}")]
@@ -121,6 +137,14 @@ fn javascript_error_name(error: &Error) -> Option<&'static str> {
         Error::TransactionSubmissionUnknown { .. } => Some("TransactionSubmissionUnknown"),
         Error::TransactionNotFound(_) => Some("TransactionNotFound"),
         Error::TransparentHistoryIncomplete => Some("TransparentHistoryIncomplete"),
+        Error::TransferFeeChanged => Some("TransferFeeChanged"),
+        Error::TransferQuoteChanged => Some("TransferQuoteChanged"),
+        Error::InsufficientTransferFunds(_) => Some("InsufficientTransferFunds"),
+        Error::BonsaiQuoteChanged => Some("BonsaiQuoteChanged"),
+        Error::BonsaiInactive => Some("BonsaiInactive"),
+        Error::BonsaiActivationUnknown => Some("BonsaiActivationUnknown"),
+        Error::BonsaiPqUnavailable => Some("BonsaiPqUnavailable"),
+        Error::BonsaiDiscoveryReorg => Some("BonsaiDiscoveryReorg"),
         _ => None,
     }
 }
@@ -179,6 +203,7 @@ mod tests {
             javascript_error_name(&Error::TransactionNotFound(zcash_primitives::transaction::TxId::from_bytes([7; 32]))),
             Some("TransactionNotFound")
         );
+        assert_eq!(javascript_error_name(&Error::TransferFeeChanged), Some("TransferFeeChanged"));
         assert_eq!(javascript_error_name(&Error::Generic("boom".into())), None);
     }
 }

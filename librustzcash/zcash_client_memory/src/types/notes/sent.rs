@@ -253,7 +253,7 @@ mod serialization {
     impl From<OutPoint> for proto::OutPoint {
         fn from(outpoint: OutPoint) -> Self {
             Self {
-                hash: outpoint.txid().as_ref().to_vec(),
+                hash: outpoint.hash().as_ref().to_vec(),
                 n: outpoint.n(),
             }
         }

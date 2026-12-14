@@ -535,6 +535,17 @@ pub struct Account {
     pub internal_address_discovery: ::prost::alloc::vec::Vec<
         InternalAddressDiscoveryRecord,
     >,
+    #[prost(message, repeated, tag = "14")]
+    pub bonsai_receivers: ::prost::alloc::vec::Vec<BonsaiReceiver>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BonsaiReceiver {
+    /// ZIP 333 index
+    #[prost(uint32, tag = "1")]
+    pub index: u32,
+    /// testnet receiver encoding
+    #[prost(string, tag = "2")]
+    pub address: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AccountBirthday {
@@ -665,6 +676,8 @@ pub struct TransactionEntry {
     pub target_height: ::core::option::Option<u32>,
     #[prost(uint32, optional, tag = "8")]
     pub mined_height: ::core::option::Option<u32>,
+    #[prost(bool, tag = "9")]
+    pub pq_submission_rejected: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransactionDataRequest {
@@ -789,6 +802,8 @@ pub enum ScanPriority {
     /// / A previously scanned range that must be verified to check it is still in the
     /// / main chain, has highest priority.
     Verify = 6,
+    /// / Block ranges needed to establish a requested witness anchor.
+    Anchor = 7,
 }
 impl ScanPriority {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -804,6 +819,7 @@ impl ScanPriority {
             Self::FoundNote => "FoundNote",
             Self::ChainTip => "ChainTip",
             Self::Verify => "Verify",
+            Self::Anchor => "Anchor",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -816,6 +832,7 @@ impl ScanPriority {
             "FoundNote" => Some(Self::FoundNote),
             "ChainTip" => Some(Self::ChainTip),
             "Verify" => Some(Self::Verify),
+            "Anchor" => Some(Self::Anchor),
             _ => None,
         }
     }

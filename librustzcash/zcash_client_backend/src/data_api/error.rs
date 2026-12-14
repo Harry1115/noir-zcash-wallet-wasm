@@ -71,8 +71,14 @@ pub enum Error<DataSourceError, CommitmentTreeError, SelectionError, FeeError, C
         required: Zatoshis,
     },
 
-    /// The wallet must first perform a scan of the blockchain before other
-    /// operations can be performed.
+    /// The wallet must scan more of the chain before it can perform the operation.
+    ///
+    /// A proposal returns this error when the wallet has no anchor for the transaction, that is,
+    /// when [`WalletRead::get_target_and_anchor_heights`] returns `None`. This occurs when the
+    /// chain tip is unknown, and while the wallet scans the blocks it missed when it was offline
+    /// for `min_confirmations` blocks or more.
+    ///
+    /// [`WalletRead::get_target_and_anchor_heights`]: crate::data_api::WalletRead::get_target_and_anchor_heights
     ScanRequired,
 
     /// An error occurred building a new transaction.
@@ -220,6 +226,28 @@ pub enum PcztError {
 
     /// PCZT parsing resulted in an invalid condition.
     Invalid(String),
+
+    /// The PCZT has no transparent inputs, but the operation requires at least one.
+    #[cfg(feature = "zip-48")]
+    NoTransparentInputs,
+
+    /// The transparent input at the given index does not spend from a P2PKH or P2SH address.
+    #[cfg(feature = "zip-48")]
+    UnrecognizedTransparentInput(usize),
+
+    /// The BIP 32 derivation of a key of a ZIP 48 cosigner cannot be computed for an input or
+    /// output of the PCZT.
+    #[cfg(feature = "zip-48")]
+    Zip48CosignerDerivation(zcash_keys::keys::transparent::zip48::CosignerDerivationError),
+
+    /// The transparent output at the given index is not to an address of the account, but
+    /// carries a BIP 32 derivation from the seed of the participant that verifies it. A Signer
+    /// that holds that seed might then treat the output as an output of the account.
+    #[cfg(feature = "zip-48")]
+    ForeignOutputDerivation {
+        /// The index of the transparent output.
+        output_index: usize,
+    },
 }
 
 /// The ways in which a ZIP 316 Revision 2 recipient address's expiry metadata can
@@ -460,6 +488,23 @@ impl fmt::Display for PcztError {
             PcztError::Invalid(e) => {
                 write!(f, "PCZT parsing resulted in an invalid condition: {e}.")
             }
+            #[cfg(feature = "zip-48")]
+            PcztError::NoTransparentInputs => write!(f, "The PCZT has no transparent inputs."),
+            #[cfg(feature = "zip-48")]
+            PcztError::UnrecognizedTransparentInput(index) => write!(
+                f,
+                "Transparent input {index} does not spend from a P2PKH or P2SH address."
+            ),
+            #[cfg(feature = "zip-48")]
+            PcztError::Zip48CosignerDerivation(e) => write!(
+                f,
+                "The derivation of a key of the ZIP 48 cosigner cannot be computed: {e}."
+            ),
+            #[cfg(feature = "zip-48")]
+            PcztError::ForeignOutputDerivation { output_index } => write!(
+                f,
+                "Transparent output {output_index} is not to an address of the account, but carries a derivation from the seed of this participant."
+            ),
         }
     }
 }

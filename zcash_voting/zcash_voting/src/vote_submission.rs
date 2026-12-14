@@ -1165,16 +1165,19 @@ fn parse_strict_confirmation(
     } else {
         &["vote_round_id", "leaf_index"]
     };
-    if event.attributes.len() != expected_keys.len() {
-        return Err(invalid());
-    }
     let mut values = std::collections::BTreeMap::new();
     for TxEventAttribute { key, value } in &event.attributes {
-        if !expected_keys.contains(&key.as_str())
-            || values.insert(key.as_str(), value.as_str()).is_some()
-        {
+        if key != "msg_index" && !expected_keys.contains(&key.as_str()) {
             return Err(invalid());
         }
+        if values.insert(key.as_str(), value.as_str()).is_some() {
+            return Err(invalid());
+        }
+    }
+    if values.remove("msg_index").is_some_and(|index| index != "0")
+        || values.len() != expected_keys.len()
+    {
+        return Err(invalid());
     }
     if values.get("vote_round_id").copied() != Some(canonical.round_id.as_str()) {
         return Err(invalid());

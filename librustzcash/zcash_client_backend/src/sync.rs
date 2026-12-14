@@ -37,7 +37,10 @@ use {
     },
     tracing::{debug, info},
     zcash_primitives::{block::BlockHash, merkle_tree::HashSer},
-    zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters},
+    zcash_protocol::{
+        ShieldedPool,
+        consensus::{BlockHeight, NetworkUpgrade, Parameters},
+    },
 };
 
 #[cfg(all(feature = "sync", feature = "orchard"))]
@@ -698,6 +701,7 @@ where
 async fn download_subtree_roots<ChT, H>(
     client: &mut CompactTxStreamerClient<ChT>,
     protocol: service::ShieldedProtocol,
+    start_index: u32,
 ) -> Result<Vec<CommitmentTreeRoot<H>>, tonic::Status>
 where
     ChT: GrpcService<TonicBody>,
@@ -706,7 +710,10 @@ where
     <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
     H: HashSer,
 {
-    let mut request = service::GetSubtreeRootsArg::default();
+    let mut request = service::GetSubtreeRootsArg {
+        start_index,
+        ..Default::default()
+    };
     request.set_shielded_protocol(protocol);
 
     client
@@ -740,31 +747,42 @@ where
     DbT: WalletCommitmentTrees,
     <DbT as WalletCommitmentTrees>::Error: std::error::Error + Send + Sync + 'static,
 {
+    let sapling_start = db_data
+        .subtree_root_start_index(ShieldedPool::Sapling, tip_height)
+        .map_err(Error::WalletTrees)?;
     let sapling_roots: Vec<CommitmentTreeRoot<sapling::Node>> =
-        download_subtree_roots(client, service::ShieldedProtocol::Sapling).await?;
+        download_subtree_roots(client, service::ShieldedProtocol::Sapling, sapling_start).await?;
 
-    info!("Sapling tree has {} subtrees", sapling_roots.len());
+    info!("Fetched {} Sapling subtree roots from index {sapling_start}", sapling_roots.len());
     db_data
-        .put_sapling_subtree_roots(0, &sapling_roots)
+        .put_sapling_subtree_roots(u64::from(sapling_start), &sapling_roots)
         .map_err(Error::WalletTrees)?;
 
     #[cfg(feature = "orchard")]
     {
+        let orchard_start = db_data
+            .subtree_root_start_index(ShieldedPool::Orchard, tip_height)
+            .map_err(Error::WalletTrees)?;
         let orchard_roots: Vec<CommitmentTreeRoot<MerkleHashOrchard>> =
-            download_subtree_roots(client, service::ShieldedProtocol::Orchard).await?;
+            download_subtree_roots(client, service::ShieldedProtocol::Orchard, orchard_start)
+                .await?;
 
-        info!("Orchard tree has {} subtrees", orchard_roots.len());
+        info!("Fetched {} Orchard subtree roots from index {orchard_start}", orchard_roots.len());
         db_data
-            .put_orchard_subtree_roots(0, &orchard_roots)
+            .put_orchard_subtree_roots(u64::from(orchard_start), &orchard_roots)
             .map_err(Error::WalletTrees)?;
 
         if params.is_nu_active(NetworkUpgrade::Nu6_3, tip_height) {
+            let ironwood_start = db_data
+                .subtree_root_start_index(ShieldedPool::Ironwood, tip_height)
+                .map_err(Error::WalletTrees)?;
             let ironwood_roots: Vec<CommitmentTreeRoot<MerkleHashOrchard>> =
-                download_subtree_roots(client, service::ShieldedProtocol::Ironwood).await?;
+                download_subtree_roots(client, service::ShieldedProtocol::Ironwood, ironwood_start)
+                    .await?;
 
-            info!("Ironwood tree has {} subtrees", ironwood_roots.len());
+            info!("Fetched {} Ironwood subtree roots from index {ironwood_start}", ironwood_roots.len());
             db_data
-                .put_ironwood_subtree_roots(0, &ironwood_roots)
+                .put_ironwood_subtree_roots(u64::from(ironwood_start), &ironwood_roots)
                 .map_err(Error::WalletTrees)?;
         }
     }
@@ -1064,48 +1082,69 @@ where
         max_entries: 0,
     };
 
-    if request.addresses.is_empty() {
-        info!("{:?} has no transparent receivers", account_id);
-    } else {
-        client
-            .get_address_utxos_stream(request)
-            .await?
-            .into_inner()
-            .map_err(Error::Server)
-            .and_then(|reply| async move {
-                WalletTransparentOutput::from_parts(
-                    OutPoint::new(
-                        reply.txid[..]
-                            .try_into()
-                            .map_err(|_| Error::MisbehavingServer)?,
-                        reply
-                            .index
-                            .try_into()
-                            .map_err(|_| Error::MisbehavingServer)?,
-                    ),
-                    TxOut::new(
-                        Zatoshis::from_nonnegative_i64(reply.value_zat)
-                            .map_err(|_| Error::MisbehavingServer)?,
-                        Script(script::Code(reply.script)),
-                    ),
-                    Some(
-                        BlockHeight::try_from(reply.height)
-                            .map_err(|_| Error::MisbehavingServer)?,
-                    ),
-                    Some(account_id),
-                    None,
-                    None,
-                )
-                .ok_or(Error::MisbehavingServer)
-            })
-            .try_for_each(|output| {
-                let res = db_data.put_received_transparent_utxo(&output).map(|_| ());
-                async move { res.map_err(Error::Wallet) }
-            })
-            .await?;
+    let mut outputs = std::pin::pin!(stream_utxos(client, request, account_id).await?);
+    while let Some(output) = outputs.try_next().await? {
+        db_data.put_received_transparent_utxo(&output).map_err(Error::Wallet)?;
     }
-
     Ok(())
+}
+
+/// Fetches the UTXOs for a prepared request so callers can apply each reply
+/// without holding a wallet database lock while awaiting the stream.
+#[cfg(all(feature = "sync", feature = "transparent-inputs"))]
+pub async fn stream_utxos<ChT, AccountId, CaErr, DbErr, TrErr>(
+    client: &mut CompactTxStreamerClient<ChT>,
+    request: service::GetAddressUtxosArg,
+    account_id: AccountId,
+) -> Result<
+    impl futures_util::Stream<Item = Result<WalletTransparentOutput<AccountId>, Error<CaErr, DbErr, TrErr>>>
+    + use<ChT, AccountId, CaErr, DbErr, TrErr>,
+    Error<CaErr, DbErr, TrErr>,
+>
+where
+    ChT: GrpcService<TonicBody>,
+    ChT::Error: Into<StdError>,
+    ChT::ResponseBody: Body<Data = Bytes> + Send + 'static,
+    <ChT::ResponseBody as Body>::Error: Into<StdError> + Send,
+    AccountId: Copy + std::fmt::Debug,
+{
+    use futures_util::StreamExt;
+
+    let response = if request.addresses.is_empty() {
+        info!("{:?} has no transparent receivers", account_id);
+        None
+    } else {
+        Some(client.get_address_utxos_stream(request).await?.into_inner())
+    };
+    Ok(futures_util::stream::iter(response)
+        .flatten()
+        .map_err(Error::Server)
+        .and_then(move |reply| async move {
+            WalletTransparentOutput::from_parts(
+                OutPoint::new(
+                    reply.txid[..]
+                        .try_into()
+                        .map_err(|_| Error::MisbehavingServer)?,
+                    reply
+                        .index
+                        .try_into()
+                        .map_err(|_| Error::MisbehavingServer)?,
+                ),
+                TxOut::new(
+                    Zatoshis::from_nonnegative_i64(reply.value_zat)
+                        .map_err(|_| Error::MisbehavingServer)?,
+                    Script(script::Code(reply.script)),
+                ),
+                Some(
+                    BlockHeight::try_from(reply.height)
+                        .map_err(|_| Error::MisbehavingServer)?,
+                ),
+                Some(account_id),
+                None,
+                None,
+            )
+            .ok_or(Error::MisbehavingServer)
+        }))
 }
 
 /// Errors that can occur while syncing.

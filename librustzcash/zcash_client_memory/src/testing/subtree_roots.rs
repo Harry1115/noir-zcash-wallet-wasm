@@ -5,9 +5,13 @@ use shardtree::{
     store::{ShardStore, memory::MemoryShardStore},
 };
 use zcash_client_backend::data_api::{
-    ORCHARD_SHARD_HEIGHT, SAPLING_SHARD_HEIGHT, WalletCommitmentTrees, chain::CommitmentTreeRoot,
+    ORCHARD_SHARD_HEIGHT, SAPLING_SHARD_HEIGHT, WalletCommitmentTrees, WalletWrite,
+    chain::CommitmentTreeRoot,
 };
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::{
+    ShieldedPool,
+    consensus::{BlockHeight, Network},
+};
 
 use crate::MemoryWalletDb;
 
@@ -43,6 +47,9 @@ fn repeated_roots_survive_restore_and_allow_new_roots() {
 
     let mut restored =
         MemoryWalletDb::decode_new(after.as_slice(), Network::TestNetwork, 100).unwrap();
+    for pool in [ShieldedPool::Sapling, ShieldedPool::Orchard, ShieldedPool::Ironwood] {
+        assert_eq!(restored.subtree_root_start_index(pool, BlockHeight::from_u32(101)).unwrap(), 1);
+    }
     restored
         .put_sapling_subtree_roots(0, &sapling_roots)
         .unwrap();
@@ -77,6 +84,31 @@ fn repeated_roots_survive_restore_and_allow_new_roots() {
         restored.get_ironwood_subtree_root(2).unwrap(),
         Some(orchard)
     );
+}
+
+#[test]
+fn subtree_root_refresh_stops_at_the_first_gap() {
+    let sapling = sapling::Node::empty_root(Level::from(SAPLING_SHARD_HEIGHT));
+    let tip = BlockHeight::from_u32(110);
+    let mut wallet = MemoryWalletDb::new(Network::TestNetwork, 100);
+    assert_eq!(wallet.subtree_root_start_index(ShieldedPool::Sapling, tip).unwrap(), 0);
+
+    wallet
+        .put_sapling_subtree_roots(0, &[root(100, sapling), root(101, sapling)])
+        .unwrap();
+    wallet.put_sapling_subtree_roots(3, &[root(103, sapling)]).unwrap();
+    assert_eq!(wallet.subtree_root_start_index(ShieldedPool::Sapling, tip).unwrap(), 1);
+
+    wallet.put_sapling_subtree_roots(2, &[root(102, sapling)]).unwrap();
+    assert_eq!(wallet.subtree_root_start_index(ShieldedPool::Sapling, tip).unwrap(), 3);
+    assert_eq!(wallet.subtree_root_start_index(ShieldedPool::Sapling, BlockHeight::from_u32(102)).unwrap(), 2);
+
+    // Older snapshots can contain completion heights for shards removed by a rewind.
+    wallet.sapling_tree.store_mut().truncate_shards(2).unwrap();
+    let mut bytes = vec![];
+    wallet.encode(&mut bytes).unwrap();
+    let restored = MemoryWalletDb::decode_new(bytes.as_slice(), Network::TestNetwork, 100).unwrap();
+    assert_eq!(restored.subtree_root_start_index(ShieldedPool::Sapling, tip).unwrap(), 1);
 }
 
 #[test]
@@ -140,6 +172,7 @@ fn restored_cap_conflict_is_not_hidden_by_matching_shards() {
     let roots = [root(100, sapling), root(101, sapling)];
     let mut wallet = MemoryWalletDb::new(Network::TestNetwork, 100);
     wallet.put_sapling_subtree_roots(0, &roots).unwrap();
+    wallet.put_sapling_subtree_roots(0, &roots[..1]).unwrap();
 
     let mut inconsistent = ShardTree::<
         MemoryShardStore<sapling::Node, BlockHeight>,
@@ -157,6 +190,10 @@ fn restored_cap_conflict_is_not_hidden_by_matching_shards() {
         .store_mut()
         .put_cap(inconsistent.store().get_cap().unwrap())
         .unwrap();
+    assert!(matches!(
+        wallet.put_sapling_subtree_roots(0, &roots[..1]),
+        Err(ShardTreeError::Insert(InsertionError::Conflict(_)))
+    ));
 
     let mut bytes = vec![];
     wallet.encode(&mut bytes).unwrap();
@@ -180,22 +217,26 @@ fn a_rewound_shard_accepts_the_replacement_root() {
     let replacement = sapling::Node::empty_root(Level::from(SAPLING_SHARD_HEIGHT - 1));
     let mut wallet = MemoryWalletDb::new(Network::TestNetwork, 100);
     wallet
-        .put_sapling_subtree_roots(0, &[root(100, original)])
+        .put_sapling_subtree_roots(0, &[root(3_000_000, original), root(3_000_001, original)])
         .unwrap();
-    let checkpoint = BlockHeight::from_u32(100);
+    let checkpoint = BlockHeight::from_u32(3_000_001);
     wallet.sapling_tree.checkpoint(checkpoint).unwrap();
+    wallet.orchard_tree.checkpoint(checkpoint).unwrap();
+    wallet.ironwood_tree.checkpoint(checkpoint).unwrap();
+    // The last root has been downloaded before blocks at that height were scanned.
     wallet
-        .put_sapling_subtree_roots(1, &[root(101, original)])
+        .put_sapling_subtree_roots(2, &[root(3_000_002, original)])
         .unwrap();
+    let tip = checkpoint + 2;
+    assert_eq!(wallet.subtree_root_start_index(ShieldedPool::Sapling, tip).unwrap(), 2);
+    assert_eq!(wallet.truncate_to_height(checkpoint).unwrap(), checkpoint);
+    assert_eq!(wallet.sapling_tip_shard_end_height(), Some(checkpoint));
+    assert_eq!(wallet.subtree_root_start_index(ShieldedPool::Sapling, tip).unwrap(), 1);
     wallet
-        .sapling_tree
-        .truncate_to_checkpoint(&checkpoint)
-        .unwrap();
-    wallet
-        .put_sapling_subtree_roots(1, &[root(102, replacement)])
+        .put_sapling_subtree_roots(2, &[root(3_000_003, replacement)])
         .unwrap();
     assert_eq!(
-        wallet.get_sapling_subtree_root(1).unwrap(),
+        wallet.get_sapling_subtree_root(2).unwrap(),
         Some(replacement)
     );
 }

@@ -26,6 +26,7 @@ await test('release package initializes shared memory and wallet API', async () 
   assert(!Object.keys(bindings).some((name) => name.startsWith('votingTest')), 'test export found');
 
   await bindings.initThreadPool(2);
+  await Promise.all([bindings.warmVoteProvingCache(), bindings.warmVoteProvingCache()]);
   const fixture = async name => new Uint8Array(await (await fetch(`/fixtures/${name}`)).arrayBuffer());
   const metadata = await (await fetch('/fixtures/metadata.json')).json();
   const wallet = new bindings.WebWallet('test', 'https://example.invalid', await fixture('wallet.bin'));

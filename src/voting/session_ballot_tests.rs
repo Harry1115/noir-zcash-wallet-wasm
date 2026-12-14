@@ -180,6 +180,7 @@ impl BallotFixture {
         } else {
             attributes.push(serde_json::json!({"key":"leaf_index","value":"50,51"}));
         }
+        attributes.push(serde_json::json!({"key":"msg_index","value":"0"}));
         let confirmation = serde_json::to_vec(&serde_json::json!({
             "height":"1", "code":0, "log":"", "events":[{
                 "type": if batch { "cast_vote_batch" } else { "cast_vote" }, "attributes":attributes

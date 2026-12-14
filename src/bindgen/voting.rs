@@ -46,6 +46,17 @@ fn value(value: &impl serde::Serialize) -> Result<JsValue, JsValue> {
     serde_wasm_bindgen::to_value(value).map_err(|_| VotingApiError::new(VotingErrorCode::RecoveryConflict).into())
 }
 
+#[cfg(feature = "wasm-parallel")]
+#[wasm_bindgen(js_name = warmVoteProvingCache)]
+/// Warms the shared ZKP2 proving cache. Call after `initThreadPool` resolves.
+pub async fn warm_vote_proving_cache() -> Result<(), JsValue> {
+    use zcash_voting::proof_executor::ProofExecutor;
+    crate::voting::proof_executor::RayonProofExecutor
+        .prove((), |()| zcash_voting::warm_zkp2_proving_cache())
+        .await
+        .map_err(|_| VotingApiError::new(VotingErrorCode::ProofFailed).into())
+}
+
 #[wasm_bindgen]
 impl WebVotingSession {
     #[wasm_bindgen(constructor)]
@@ -68,6 +79,14 @@ impl WebVotingSession {
     #[wasm_bindgen(getter, js_name = storageKey)]
     pub fn storage_key(&self) -> String {
         self.inner.storage_key()
+    }
+
+    /// Receives submission progress as `(stage, elapsedMs, completed, total)`.
+    /// A negative `elapsedMs` indicates work is in progress. Proof counters are
+    /// zero for stage-level events. Pass `null` to clear the listener.
+    #[wasm_bindgen(js_name = setProgressListener)]
+    pub fn set_progress_listener(&self, listener: Option<js_sys::Function>) {
+        self.inner.submission_progress.set_listener(listener);
     }
 
     #[wasm_bindgen(js_name = exportState)]

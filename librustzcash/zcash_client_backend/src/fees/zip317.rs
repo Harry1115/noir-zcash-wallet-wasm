@@ -41,16 +41,25 @@ use {super::orchard as orchard_fees, zcash_primitives::transaction::builder::Bun
 /// An extension to the [`FeeRule`] trait that exposes methods required for
 /// ZIP 317 fee calculation.
 pub trait Zip317FeeRule: FeeRule {
-    /// Returns the ZIP 317 marginal fee.
-    fn marginal_fee(&self) -> Zatoshis;
+    /// Returns the ZIP 317 marginal fee in effect for a transaction expected to be mined at
+    /// `target_height`.
+    fn marginal_fee<P: consensus::Parameters>(
+        &self,
+        params: &P,
+        target_height: TargetHeight,
+    ) -> Zatoshis;
 
     /// Returns the ZIP 317 number of grace actions
     fn grace_actions(&self) -> usize;
 }
 
 impl Zip317FeeRule for prim_zip317::FeeRule {
-    fn marginal_fee(&self) -> Zatoshis {
-        self.marginal_fee()
+    fn marginal_fee<P: consensus::Parameters>(
+        &self,
+        params: &P,
+        target_height: TargetHeight,
+    ) -> Zatoshis {
+        prim_zip317::FeeRule::marginal_fee(self, params, target_height.into())
     }
 
     fn grace_actions(&self) -> usize {
@@ -59,8 +68,12 @@ impl Zip317FeeRule for prim_zip317::FeeRule {
 }
 
 impl Zip317FeeRule for StandardFeeRule {
-    fn marginal_fee(&self) -> Zatoshis {
-        prim_zip317::FeeRule::standard().marginal_fee()
+    fn marginal_fee<P: consensus::Parameters>(
+        &self,
+        params: &P,
+        target_height: TargetHeight,
+    ) -> Zatoshis {
+        prim_zip317::marginal_fee(params, target_height.into())
     }
 
     fn grace_actions(&self) -> usize {
@@ -106,11 +119,10 @@ impl<R, I> SingleOutputChangeStrategy<R, I> {
     }
 
     /// Sets the [`TransparentChangePolicy`] to be used by this change strategy, determining
-    /// whether change may be returned to the transparent pool when the flows of the transaction
-    /// under construction are fully transparent.
+    /// whether change may be returned to the transparent pool. Each variant of
+    /// [`TransparentChangePolicy`] states the transactions to which it applies.
     ///
-    /// The default is [`TransparentChangePolicy::ShieldChange`]. This policy has no effect on
-    /// transactions that involve any shielded flows.
+    /// The default is [`TransparentChangePolicy::ShieldChange`].
     #[cfg(feature = "transparent-inputs")]
     pub fn with_transparent_change_policy(
         mut self,
@@ -136,8 +148,9 @@ where
         &self.fee_rule
     }
 
-    fn fetch_wallet_meta(
+    fn fetch_wallet_meta<P: consensus::Parameters>(
         &self,
+        _params: &P,
         meta_source: &Self::MetaSource,
         account: <Self::MetaSource as MetaSource>::AccountId,
         _target_height: TargetHeight,
@@ -161,16 +174,17 @@ where
         wallet_meta: &Self::AccountMetaT,
     ) -> Result<TransactionBalance, ChangeError<Self::Error, NoteRefT>> {
         let split_policy = SplitPolicy::single_output();
+        let marginal_fee = self.fee_rule.marginal_fee(params, target_height);
         let cfg = SinglePoolBalanceConfig::new(
             params,
             &self.fee_rule,
             &self.dust_output_policy,
-            self.fee_rule.marginal_fee(),
+            marginal_fee,
             &split_policy,
             self.fallback_change_pool,
             #[cfg(feature = "transparent-inputs")]
             self.transparent_change_policy,
-            self.fee_rule.marginal_fee(),
+            marginal_fee,
             self.fee_rule.grace_actions(),
         );
 
@@ -244,13 +258,12 @@ impl<R, I> MultiOutputChangeStrategy<R, I> {
     }
 
     /// Sets the [`TransparentChangePolicy`] to be used by this change strategy, determining
-    /// whether change may be returned to the transparent pool when the flows of the transaction
-    /// under construction are fully transparent.
+    /// whether change may be returned to the transparent pool. Each variant of
+    /// [`TransparentChangePolicy`] states the transactions to which it applies.
     ///
-    /// The default is [`TransparentChangePolicy::ShieldChange`]. This policy has no effect on
-    /// transactions that involve any shielded flows. When transparent change is produced, it is
-    /// always emitted as a single output; the [`SplitPolicy`] configured for this strategy applies
-    /// only to shielded change.
+    /// The default is [`TransparentChangePolicy::ShieldChange`]. When transparent change is
+    /// produced, it is always emitted as a single output; the [`SplitPolicy`] configured for
+    /// this strategy applies only to shielded change.
     #[cfg(feature = "transparent-inputs")]
     pub fn with_transparent_change_policy(
         mut self,
@@ -276,8 +289,9 @@ where
         &self.fee_rule
     }
 
-    fn fetch_wallet_meta(
+    fn fetch_wallet_meta<P: consensus::Parameters>(
         &self,
+        params: &P,
         meta_source: &Self::MetaSource,
         account: <Self::MetaSource as InputSource>::AccountId,
         target_height: TargetHeight,
@@ -286,7 +300,7 @@ where
         let note_selector = NoteFilter::ExceedsMinValue(
             self.split_policy
                 .min_split_output_value()
-                .unwrap_or(SplitPolicy::MIN_NOTE_VALUE),
+                .unwrap_or_else(|| SplitPolicy::min_note_value(params, target_height)),
         );
 
         // Account metadata feeds change-splitting decisions, which reason about the
@@ -315,16 +329,17 @@ where
         ephemeral_balance: Option<EphemeralBalance>,
         wallet_meta: &Self::AccountMetaT,
     ) -> Result<TransactionBalance, ChangeError<Self::Error, NoteRefT>> {
+        let marginal_fee = self.fee_rule.marginal_fee(params, target_height);
         let cfg = SinglePoolBalanceConfig::new(
             params,
             &self.fee_rule,
             &self.dust_output_policy,
-            self.fee_rule.marginal_fee(),
+            marginal_fee,
             &self.split_policy,
             self.fallback_change_pool,
             #[cfg(feature = "transparent-inputs")]
             self.transparent_change_policy,
-            self.fee_rule.marginal_fee(),
+            marginal_fee,
             self.fee_rule.grace_actions(),
         );
 
@@ -355,6 +370,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    // Fixtures are pre-Revision-2 (no NU7 activation), where the fee is the 5000-zatoshi constant.
+    #![allow(deprecated)]
+
     use crate::fees::tests::all_change_receivers;
     // `sapling_fees` is named by both the orchard and the transparent-inputs tests.
     #[cfg(any(feature = "orchard", feature = "transparent-inputs"))]
@@ -368,13 +386,14 @@ mod tests {
         },
         ::transparent::{address::TransparentAddress, bundle::OutPoint},
         zcash_primitives::transaction::fees::zip317::MINIMUM_FEE,
+        zcash_protocol::memo::MemoBytes,
     };
 
     #[cfg(feature = "orchard")]
     use {
         crate::{
             data_api::wallet::{TargetHeight, input_selection::OrchardPayment},
-            fees::{orchard as orchard_fees, tests::TestOrchardInput},
+            fees::{canonical_crossing_fee, orchard as orchard_fees, tests::TestOrchardInput},
         },
         zcash_protocol::zip318::{AnchorBucketInterval, MAX_RESIDUAL_VALUE},
     };
@@ -383,11 +402,13 @@ mod tests {
         data_api::{
             AccountMeta, ChangeReceivers, PoolMeta,
             anchor_retention::{AnchorRetentionInterval, PoolMigrationParams},
-            testing::MockWalletDb,
+            testing::{MockWalletDb, pool::nu7_activating_network},
             wallet::input_selection::SaplingPayment,
         },
         fees::{
             ChangeError, ChangeStrategy, ChangeValue, DustAction, DustOutputPolicy, SplitPolicy,
+            TransactionBalance,
+            common::DUST_TO_FEE_CAP_MINIMUM_FEES,
             tests::{TestSaplingInput, TestTransparentInput},
             zip317::MultiOutputChangeStrategy,
         },
@@ -396,11 +417,14 @@ mod tests {
     use zcash_protocol::{
         PoolType, ShieldedPool,
         consensus::{BlockHeight, Network, NetworkUpgrade, Parameters},
+        local_consensus::LocalNetwork,
         value::Zatoshis,
     };
 
     use ::transparent::{address::Script, bundle::TxOut};
-    use zcash_primitives::transaction::fees::zip317::FeeRule as Zip317FeeRule;
+    use zcash_primitives::transaction::fees::zip317::{
+        FeeError as Zip317FeeError, FeeRule as Zip317FeeRule, marginal_fee, minimum_fee,
+    };
 
     use super::SingleOutputChangeStrategy;
 
@@ -426,7 +450,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[TestSaplingInput {
@@ -479,7 +503,7 @@ mod tests {
                         AnchorRetentionInterval::ZIP_318,
                     ),
                     &[] as &[TestTransparentInput],
-                    &[] as &[TxOut],
+                    &[] as &[TxOut<Zatoshis>],
                     &(
                         sapling::builder::BundleType::DEFAULT,
                         &[TestSaplingInput {
@@ -542,7 +566,7 @@ mod tests {
                     AnchorRetentionInterval::ZIP_318,
                 ),
                 &[] as &[TestTransparentInput],
-                &[] as &[TxOut],
+                &[] as &[TxOut<Zatoshis>],
                 &(
                     sapling::builder::BundleType::DEFAULT,
                     &[TestSaplingInput {
@@ -592,7 +616,7 @@ mod tests {
                     AnchorRetentionInterval::ZIP_318,
                 ),
                 &[] as &[TestTransparentInput],
-                &[] as &[TxOut],
+                &[] as &[TxOut<Zatoshis>],
                 &(
                     sapling::builder::BundleType::DEFAULT,
                     &[TestSaplingInput {
@@ -637,7 +661,7 @@ mod tests {
                     AnchorRetentionInterval::ZIP_318,
                 ),
                 &[] as &[TestTransparentInput],
-                &[] as &[TxOut],
+                &[] as &[TxOut<Zatoshis>],
                 &(
                     sapling::builder::BundleType::DEFAULT,
                     &[TestSaplingInput {
@@ -687,7 +711,7 @@ mod tests {
                     AnchorRetentionInterval::ZIP_318,
                 ),
                 &[] as &[TestTransparentInput],
-                &[] as &[TxOut],
+                &[] as &[TxOut<Zatoshis>],
                 &(
                     sapling::builder::BundleType::DEFAULT,
                     &[TestSaplingInput {
@@ -745,7 +769,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[TestSaplingInput {
@@ -798,7 +822,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &sapling_fees::EmptyBundleView,
             &(
                 ::orchard::bundle::BundleVersion::orchard_v3(),
@@ -1006,7 +1030,7 @@ mod tests {
                     anchor,
                     &zip318,
                     &[] as &[TestTransparentInput],
-                    &[] as &[TxOut],
+                    &[] as &[TxOut<Zatoshis>],
                     &sapling_view,
                     &orchard_view,
                     &ironwood_view,
@@ -1024,6 +1048,93 @@ mod tests {
             recorded_for((MAX_RESIDUAL_VALUE + Zatoshis::const_from_u64(1)).unwrap()),
             1
         );
+    }
+
+    /// A canonical crossing whose note leaves dust over the canonical fee in effect at the target
+    /// height keeps the canonical shape and fee under `AllowDustChange`, with the dust as its one
+    /// Orchard change output; the default policy rejects that change.
+    #[test]
+    #[cfg(feature = "orchard")]
+    fn canonical_crossing_keeps_dust_change_under_allow_dust_change() {
+        /// Change below the marginal fee on both sides of the fee reduction.
+        const DUST_CHANGE: Zatoshis = Zatoshis::const_from_u64(500);
+
+        let net = nu7_activating_network();
+        let reduction_height = fee_reduction_height(&net);
+        let zip318 = PoolMigrationParams::new(
+            zcash_protocol::zip318::BlockSpacing::UNIFORM,
+            AnchorRetentionInterval::ZIP_318,
+        );
+        let sapling_view = (
+            sapling::builder::BundleType::DEFAULT,
+            &[] as &[Infallible],
+            &[] as &[Infallible],
+        );
+        let ironwood_outputs = [OrchardPayment::new(MAX_RESIDUAL_VALUE)];
+        let ironwood_view = (
+            ::orchard::bundle::BundleVersion::ironwood_v3(),
+            &[] as &[Infallible],
+            &ironwood_outputs[..],
+        );
+        let strategy = |dust_output_policy| {
+            SingleOutputChangeStrategy::<_, MockWalletDb>::new(
+                Zip317FeeRule::standard(),
+                None,
+                ShieldedPool::Orchard,
+                dust_output_policy,
+            )
+        };
+
+        for target_height in [reduction_height - 1, reduction_height] {
+            assert!(DUST_CHANGE < marginal_fee(&net, target_height));
+            let canonical_fee = canonical_crossing_fee(&net, target_height)
+                .expect("the canonical shape is a valid input to the ZIP 317 rule");
+            let anchor = zcash_protocol::zip318::AnchorGrid::new(
+                AnchorBucketInterval::ZIP_318,
+                zcash_protocol::zip318::BlockSpacing::UNIFORM,
+            )
+            .boundary_at_or_below(target_height - 1);
+            let orchard_inputs = [TestOrchardInput {
+                note_id: 0,
+                value: (MAX_RESIDUAL_VALUE + canonical_fee)
+                    .and_then(|v| v + DUST_CHANGE)
+                    .unwrap(),
+            }];
+            let orchard_view = (
+                ::orchard::bundle::BundleVersion::orchard_v3(),
+                &orchard_inputs[..],
+                &[] as &[Infallible],
+            );
+            let balance_under = |dust_output_policy| {
+                strategy(dust_output_policy).compute_balance::<_, u32>(
+                    &net,
+                    target_height.into(),
+                    anchor,
+                    &zip318,
+                    &[] as &[TestTransparentInput],
+                    &[] as &[TxOut<Zatoshis>],
+                    &sapling_view,
+                    &orchard_view,
+                    &ironwood_view,
+                    None,
+                    &all_change_receivers(),
+                )
+            };
+
+            assert_matches!(
+                balance_under(DustOutputPolicy::default()),
+                Err(ChangeError::InsufficientFunds { .. }),
+                "change of {DUST_CHANGE:?} at {target_height:?} should be dust",
+            );
+            assert_matches!(
+                balance_under(DustOutputPolicy::new(DustAction::AllowDustChange, None)),
+                Ok(balance) if
+                    balance.proposed_change() == [ChangeValue::orchard(DUST_CHANGE, None)] &&
+                    balance.fee_required() == canonical_fee &&
+                    balance.dummy_outputs().is_some_and(|d| d.ironwood() == 0),
+                "at {target_height:?} the crossing should stay canonical with dust change",
+            );
+        }
     }
 
     #[test]
@@ -1070,7 +1181,7 @@ mod tests {
                     AnchorRetentionInterval::ZIP_318,
                 ),
                 &[] as &[TestTransparentInput],
-                &[] as &[TxOut],
+                &[] as &[TxOut<Zatoshis>],
                 &sapling_view,
                 &orchard_view,
                 &orchard_fees::EmptyBundleView,
@@ -1089,7 +1200,7 @@ mod tests {
                     AnchorRetentionInterval::ZIP_318,
                 ),
                 &[] as &[TestTransparentInput],
-                &[] as &[TxOut],
+                &[] as &[TxOut<Zatoshis>],
                 &sapling_view,
                 &orchard_view,
                 &(
@@ -1336,6 +1447,85 @@ mod tests {
 
     #[test]
     #[cfg(feature = "transparent-inputs")]
+    fn transparent_change_from_transparent_inputs() {
+        let input_value = Zatoshis::const_from_u64(63000);
+        let payment_value = Zatoshis::const_from_u64(40000);
+        let compute_balance = |change_memo: Option<MemoBytes>,
+                               sapling_inputs: &[TestSaplingInput]| {
+            SingleOutputChangeStrategy::<_, MockWalletDb>::new(
+                Zip317FeeRule::standard(),
+                change_memo,
+                ShieldedPool::Sapling,
+                DustOutputPolicy::default(),
+            )
+            .with_transparent_change_policy(
+                TransparentChangePolicy::TransparentChangeFromTransparentInputs,
+            )
+            .compute_balance(
+                &Network::TestNetwork,
+                Network::TestNetwork
+                    .activation_height(NetworkUpgrade::Nu5)
+                    .unwrap()
+                    .into(),
+                BlockHeight::from_u32(1),
+                &PoolMigrationParams::new(
+                    zcash_protocol::zip318::BlockSpacing::UNIFORM,
+                    AnchorRetentionInterval::ZIP_318,
+                ),
+                &[TestTransparentInput {
+                    outpoint: OutPoint::fake(),
+                    coin: TxOut::new(
+                        input_value,
+                        TransparentAddress::PublicKeyHash([0u8; 20]).script().into(),
+                    ),
+                }],
+                &[] as &[TxOut<Zatoshis>],
+                &(
+                    sapling::builder::BundleType::DEFAULT,
+                    sapling_inputs,
+                    &[SaplingPayment::new(payment_value)][..],
+                ),
+                #[cfg(feature = "orchard")]
+                &orchard_fees::EmptyBundleView,
+                #[cfg(feature = "orchard")]
+                &orchard_fees::EmptyBundleView,
+                None,
+                &all_change_receivers(),
+            )
+        };
+
+        // Paying a shielded recipient from transparent inputs returns the change to the
+        // transparent pool.
+        assert_matches!(
+            compute_balance(None, &[]),
+            Ok(balance) if balance.proposed_change() == [ChangeValue::transparent(
+                ((input_value - payment_value).unwrap() - balance.fee_required()).unwrap()
+            )]
+        );
+
+        // A shielded input, or a change memo, requires shielded change.
+        let sapling_input = TestSaplingInput {
+            note_id: 0,
+            value: Zatoshis::const_from_u64(55000),
+        };
+        assert_matches!(
+            compute_balance(None, &[sapling_input]),
+            Ok(balance) if matches!(
+                balance.proposed_change(),
+                [change] if change.output_pool() == PoolType::SAPLING
+            )
+        );
+        assert_matches!(
+            compute_balance(Some(MemoBytes::empty()), &[]),
+            Ok(balance) if matches!(
+                balance.proposed_change(),
+                [change] if change.output_pool() == PoolType::SAPLING
+            )
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-inputs")]
     fn change_fully_transparent_with_transparent_change() {
         let change_strategy = SingleOutputChangeStrategy::<_, MockWalletDb>::new(
             Zip317FeeRule::standard(),
@@ -1465,7 +1655,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[TestSaplingInput {
@@ -1752,7 +1942,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[
@@ -1806,7 +1996,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[
@@ -1841,6 +2031,245 @@ mod tests {
         );
     }
 
+    /// Returns the height at which the fee reduction of ZIP 2009 takes effect on `network`: on
+    /// a regtest network, the NU7 activation height.
+    fn fee_reduction_height(network: &LocalNetwork) -> BlockHeight {
+        network
+            .activation_height(NetworkUpgrade::Nu7)
+            .expect("the test network activates NU7")
+    }
+
+    /// Computes the balance of a Sapling-only transaction under `change_strategy` at
+    /// `target_height` on `network`: `inputs` are the values of the notes spent, numbered in
+    /// order, and `payment` the single Sapling payment.
+    fn sapling_balance_at(
+        change_strategy: &SingleOutputChangeStrategy<Zip317FeeRule, MockWalletDb>,
+        network: &LocalNetwork,
+        target_height: BlockHeight,
+        inputs: &[Zatoshis],
+        payment: Zatoshis,
+    ) -> Result<TransactionBalance, ChangeError<Zip317FeeError, u32>> {
+        /// Sapling-only flows do not consult the anchor, so any height serves.
+        const ANCHOR_HEIGHT: BlockHeight = BlockHeight::from_u32(1);
+
+        let inputs: Vec<_> = inputs
+            .iter()
+            .enumerate()
+            .map(|(note_id, value)| TestSaplingInput {
+                note_id: u32::try_from(note_id).expect("a handful of notes"),
+                value: *value,
+            })
+            .collect();
+        change_strategy.compute_balance(
+            network,
+            target_height.into(),
+            ANCHOR_HEIGHT,
+            &PoolMigrationParams::new(
+                zcash_protocol::zip318::BlockSpacing::UNIFORM,
+                AnchorRetentionInterval::ZIP_318,
+            ),
+            &[] as &[TestTransparentInput],
+            &[] as &[TxOut<Zatoshis>],
+            &(
+                sapling::builder::BundleType::DEFAULT,
+                &inputs[..],
+                &[SaplingPayment::new(payment)][..],
+            ),
+            #[cfg(feature = "orchard")]
+            &orchard_fees::EmptyBundleView,
+            #[cfg(feature = "orchard")]
+            &orchard_fees::EmptyBundleView,
+            None,
+            &all_change_receivers(),
+        )
+    }
+
+    /// An input is uneconomic if and only if its value is at most the marginal fee in effect at the target
+    /// height, and change is dust if and only if it is below that fee; both boundaries follow the ZIP 317
+    /// schedule across the fee reduction of ZIP 2009.
+    #[test]
+    fn uneconomic_inputs_and_dust_follow_marginal_fee_at_target_height() {
+        /// Two notes that are never dust and together cover `FUNDED_PAYMENT`, so a third note
+        /// is spent only if it is free to add.
+        const FUNDING_NOTES: [Zatoshis; 2] = [
+            Zatoshis::const_from_u64(29_000),
+            Zatoshis::const_from_u64(20_000),
+        ];
+        /// The payment made from `FUNDING_NOTES` plus a candidate note.
+        const FUNDED_PAYMENT: Zatoshis = Zatoshis::const_from_u64(30_000);
+        /// The payment made from a single note when probing the change dust boundary.
+        const SINGLE_NOTE_PAYMENT: Zatoshis = Zatoshis::const_from_u64(40_000);
+        /// The index of the candidate note in `FUNDING_NOTES ++ [candidate]`.
+        const CANDIDATE_NOTE_ID: u32 = 2;
+        /// Logical actions in the single-note case: one spend, and a payment plus a change
+        /// output; equal to the grace allowance, so the fee is the minimum fee.
+        const SINGLE_NOTE_ACTIONS: usize = 2;
+        /// Logical actions when the candidate note is spent alongside `FUNDING_NOTES`: three
+        /// spends against two outputs.
+        const THREE_NOTE_ACTIONS: usize = 3;
+
+        let change_strategy = SingleOutputChangeStrategy::<_, MockWalletDb>::new(
+            Zip317FeeRule::standard(),
+            None,
+            ShieldedPool::Sapling,
+            DustOutputPolicy::default(),
+        );
+        let net = nu7_activating_network();
+        let reduction_height = fee_reduction_height(&net);
+
+        // The schedule itself is pinned by `zip317_rule_charges_fee_in_effect_at_target_height`.
+        for target_height in [reduction_height - 1, reduction_height] {
+            let marginal = marginal_fee(&net, target_height);
+            let one_above = (marginal + Zatoshis::const_from_u64(1)).unwrap();
+            let one_below = (marginal - Zatoshis::const_from_u64(1)).unwrap();
+
+            // A third note worth exactly the marginal fee is uneconomic: spending it adds a
+            // logical action that costs more than the note is worth.
+            let funding_plus = |candidate| [FUNDING_NOTES[0], FUNDING_NOTES[1], candidate];
+            assert_matches!(
+                sapling_balance_at(
+                    &change_strategy,
+                    &net,
+                    target_height,
+                    &funding_plus(marginal),
+                    FUNDED_PAYMENT,
+                ),
+                Err(ChangeError::DustInputs { sapling, .. }) if sapling == vec![CANDIDATE_NOTE_ID],
+                "input of {marginal:?} at {target_height:?} should be uneconomic",
+            );
+
+            // One zatoshi more and it is spent, paying the marginal fee for its action.
+            let three_note_fee = (marginal * THREE_NOTE_ACTIONS).unwrap();
+            let three_note_in = (FUNDING_NOTES[0] + FUNDING_NOTES[1])
+                .and_then(|v| v + one_above)
+                .unwrap();
+            let three_note_change = (three_note_in - FUNDED_PAYMENT)
+                .and_then(|v| v - three_note_fee)
+                .unwrap();
+            assert_matches!(
+                sapling_balance_at(
+                    &change_strategy,
+                    &net,
+                    target_height,
+                    &funding_plus(one_above),
+                    FUNDED_PAYMENT,
+                ),
+                Ok(balance) if
+                    balance.proposed_change() == [ChangeValue::sapling(three_note_change, None)] &&
+                    balance.fee_required() == three_note_fee,
+                "input of {one_above:?} at {target_height:?} should be economic",
+            );
+
+            // Change one zatoshi below the marginal fee is dust and rejected under the default
+            // policy; change of exactly the marginal fee is kept.
+            let single_note_fee = (marginal * SINGLE_NOTE_ACTIONS).unwrap();
+            assert_eq!(single_note_fee, minimum_fee(&net, target_height));
+            let note_leaving = |change| {
+                (SINGLE_NOTE_PAYMENT + single_note_fee)
+                    .and_then(|v| v + change)
+                    .unwrap()
+            };
+            assert_matches!(
+                sapling_balance_at(
+                    &change_strategy,
+                    &net,
+                    target_height,
+                    &[note_leaving(one_below)],
+                    SINGLE_NOTE_PAYMENT,
+                ),
+                Err(ChangeError::InsufficientFunds { available, required })
+                    if available == note_leaving(one_below) && required == note_leaving(marginal),
+                "change of {one_below:?} at {target_height:?} should be dust",
+            );
+            assert_matches!(
+                sapling_balance_at(
+                    &change_strategy,
+                    &net,
+                    target_height,
+                    &[note_leaving(marginal)],
+                    SINGLE_NOTE_PAYMENT,
+                ),
+                Ok(balance) if
+                    balance.proposed_change() == [ChangeValue::sapling(marginal, None)] &&
+                    balance.fee_required() == single_note_fee,
+                "change of {marginal:?} at {target_height:?} should be kept",
+            );
+        }
+    }
+
+    /// Under `DustAction::AddDustToFee`, dust is folded into the fee only up to ten times the
+    /// minimum fee in effect at the target height; above that it is kept as a change output.
+    #[test]
+    fn add_dust_to_fee_cap_follows_minimum_fee() {
+        /// The payment made from a single note.
+        const PAYMENT: Zatoshis = Zatoshis::const_from_u64(40_000);
+        /// A dust threshold above every change value probed, so that the cap alone decides.
+        const DUST_THRESHOLD: Zatoshis = Zatoshis::const_from_u64(30_000);
+
+        let change_strategy = SingleOutputChangeStrategy::<_, MockWalletDb>::new(
+            Zip317FeeRule::standard(),
+            None,
+            ShieldedPool::Sapling,
+            DustOutputPolicy::new(DustAction::AddDustToFee, Some(DUST_THRESHOLD)),
+        );
+        let net = nu7_activating_network();
+        let target_height = fee_reduction_height(&net);
+        // One spend, a payment and a change output: the grace allowance, so the minimum fee.
+        let fee = minimum_fee(&net, target_height);
+        let cap = (fee * DUST_TO_FEE_CAP_MINIMUM_FEES).unwrap();
+        assert_eq!(u64::from(cap), 20_000);
+        let one_above_cap = (cap + Zatoshis::const_from_u64(1)).unwrap();
+        let note_leaving = |change| (PAYMENT + fee).and_then(|v| v + change).unwrap();
+
+        // Dust of exactly the cap is folded into the fee.
+        assert_matches!(
+            sapling_balance_at(
+                &change_strategy,
+                &net,
+                target_height,
+                &[note_leaving(cap)],
+                PAYMENT,
+            ),
+            Ok(balance) if
+                balance.proposed_change().is_empty() &&
+                balance.fee_required() == (fee + cap).unwrap()
+        );
+
+        // One zatoshi more and it is returned as change instead.
+        assert_matches!(
+            sapling_balance_at(
+                &change_strategy,
+                &net,
+                target_height,
+                &[note_leaving(one_above_cap)],
+                PAYMENT,
+            ),
+            Ok(balance) if
+                balance.proposed_change() == [ChangeValue::sapling(one_above_cap, None)] &&
+                balance.fee_required() == fee
+        );
+
+        // Before the fee reduction the cap is 100 000, so the same dust is still folded.
+        let before = target_height - 1;
+        let fee_before = minimum_fee(&net, before);
+        assert_eq!(
+            u64::from((fee_before * DUST_TO_FEE_CAP_MINIMUM_FEES).unwrap()),
+            100_000
+        );
+        assert_matches!(
+            sapling_balance_at(
+                &change_strategy,
+                &net,
+                before,
+                &[(PAYMENT + fee_before).and_then(|v| v + one_above_cap).unwrap()],
+                PAYMENT,
+            ),
+            Ok(balance) if
+                balance.proposed_change().is_empty() &&
+                balance.fee_required() == (fee_before + one_above_cap).unwrap()
+        );
+    }
+
     #[test]
     #[cfg(feature = "orchard")]
     fn sapling_only_account_paying_orchard_gets_sapling_change() {
@@ -1865,7 +2294,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[TestSaplingInput {
@@ -1919,7 +2348,7 @@ mod tests {
                 AnchorRetentionInterval::ZIP_318,
             ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[TestSaplingInput {
@@ -2185,7 +2614,7 @@ mod tests {
                         TransparentAddress::PublicKeyHash([0u8; 20]).script().into(),
                     ),
                 }],
-                &[] as &[TxOut],
+                &[] as &[TxOut<Zatoshis>],
                 &sapling_fees::EmptyBundleView,
                 #[cfg(feature = "orchard")]
                 &orchard_fees::EmptyBundleView,

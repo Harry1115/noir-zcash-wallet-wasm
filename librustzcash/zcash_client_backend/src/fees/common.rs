@@ -4,7 +4,8 @@ use std::num::{NonZeroU64, NonZeroUsize};
 #[cfg(feature = "orchard")]
 use zcash_primitives::transaction::builder::BundlePadding;
 use zcash_primitives::transaction::fees::{
-    FeeRule, transparent, zip317::MINIMUM_FEE, zip317::P2PKH_STANDARD_OUTPUT_SIZE,
+    FeeRule, transparent,
+    zip317::{P2PKH_STANDARD_OUTPUT_SIZE, minimum_fee},
 };
 #[cfg(feature = "orchard")]
 use zcash_protocol::zip318::PoolMigrationConstants;
@@ -28,6 +29,11 @@ use super::{
 use super::orchard::{self as orchard_fees, OutputView as _};
 #[cfg(feature = "transparent-inputs")]
 use {super::TransparentChangePolicy, crate::data_api::TransparentChangeKind};
+
+/// The most dust [`DustAction::AddDustToFee`] folds into the fee, as a multiple of the ZIP 317
+/// minimum fee in effect at the target height; change above this cap is kept as a change output
+/// so that a mis-set dust threshold cannot burn more than this as fee.
+pub(crate) const DUST_TO_FEE_CAP_MINIMUM_FEES: u64 = 10;
 
 pub(crate) struct NetFlows {
     t_in: Zatoshis,
@@ -56,12 +62,16 @@ impl NetFlows {
     }
     /// Returns true iff the flows excluding change are fully transparent.
     fn is_transparent(&self) -> bool {
-        !(self.sapling_in.is_positive()
+        !(self.has_shielded_inputs()
             || self.sapling_out.is_positive()
-            || self.orchard_in.is_positive()
             || self.orchard_out.is_positive()
-            || self.ironwood_in.is_positive()
             || self.ironwood_out.is_positive())
+    }
+    /// Returns true iff any value flows in from a shielded pool.
+    fn has_shielded_inputs(&self) -> bool {
+        self.sapling_in.is_positive()
+            || self.orchard_in.is_positive()
+            || self.ironwood_in.is_positive()
     }
 }
 
@@ -392,12 +402,21 @@ where
     let fully_transparent = net_flows.is_transparent() && change_memo.is_none();
 
     // Whether change should be returned to the transparent pool instead of being shielded.
-    // Transparent change is only ever produced when the flows of the transaction are fully
-    // transparent, so that shielded flows never leak change information to the transparent
-    // pool.
+    // Transparent change is never produced for a transaction with shielded inputs, so that
+    // shielded value never flows to the transparent pool as change, nor when a change memo is
+    // given, which only a shielded output can carry.
+    //
+    // `TransparentChangeFromTransparentInputs` exists for ZIP 48 multisig accounts. Such an
+    // account has no shielded keys, so it cannot receive shielded change, and without this
+    // policy it cannot pay a shielded recipient.
     #[cfg(feature = "transparent-inputs")]
-    let wants_transparent_change = fully_transparent
-        && cfg.transparent_change_policy == TransparentChangePolicy::TransparentChangeAllowed;
+    let wants_transparent_change = match (cfg.transparent_change_policy, change_memo) {
+        (TransparentChangePolicy::ShieldChange, _) | (_, Some(_)) => false,
+        (TransparentChangePolicy::TransparentChangeAllowed, None) => fully_transparent,
+        (TransparentChangePolicy::TransparentChangeFromTransparentInputs, None) => {
+            !net_flows.has_shielded_inputs()
+        }
+    };
     #[cfg(not(feature = "transparent-inputs"))]
     let wants_transparent_change = false;
 
@@ -638,6 +657,7 @@ where
         let possible_change = {
             // These are the situations where we might not have a change output.
             if fully_transparent
+                || wants_transparent_change
                 || (cfg.dust_output_policy.action() == DustAction::AddDustToFee
                     && change_memo.is_none())
             {
@@ -678,9 +698,11 @@ where
                 required: total_out_with_min_fee,
             });
         }
-        Ordering::Equal if fully_transparent => {
-            // Case 2 for a tx with all transparent flows and no change memo
-            // (e.g. the second transaction of a ZIP 320 pair).
+        Ordering::Equal if fully_transparent || wants_transparent_change => {
+            // Case 2 for a tx with all transparent flows and no change memo, such as the
+            // second transaction of a ZIP 320 pair, or whose change would be transparent
+            // (a ZIP 48 account paying a shielded recipient): omitting a zero-valued
+            // transparent output reveals nothing.
             (vec![], min_fee)
         }
         _ => {
@@ -832,8 +854,10 @@ where
                         // no change memo is given, we might omit the change output instead.
                         let fee_with_dust = (total_change + total_fee).ok_or_else(overflow)?;
 
-                        let reasonable_fee =
-                            (total_fee + (MINIMUM_FEE * 10u64).unwrap()).ok_or_else(overflow)?;
+                        let dust_cap = (minimum_fee(cfg.params, target_height.into())
+                            * DUST_TO_FEE_CAP_MINIMUM_FEES)
+                            .ok_or_else(overflow)?;
+                        let reasonable_fee = (total_fee + dust_cap).ok_or_else(overflow)?;
 
                         if fee_with_dust > reasonable_fee {
                             // Defend against losing money by using AddDustToFee with a too-high

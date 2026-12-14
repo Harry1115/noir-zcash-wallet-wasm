@@ -12,13 +12,17 @@ readme = "README.md"
 default = ["zakura"]
 lrz = [
     "dep:zcash_client_sqlite",
+    "dep:zcash_client_backend",
+    "dep:zcash_keys",
+    "dep:zcash_primitives",
+    "dep:pczt",
+    "dep:orchard",
     "voting-crypto-deps/lrz",
     "voting-circuits/lrz",
     "pir-client/upstream",
     "pir-types/upstream",
     "vote-commitment-tree/lrz",
     "vote-commitment-tree-client/lrz",
-    "zakura-wallet-lib/lrz",
     "dep:lrz_zcash_protocol",
 ]
 zakura = [
@@ -79,9 +83,9 @@ lrz_zcash_protocol = { workspace = true, optional = true }
 uuid = "1.23.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-zakura-wallet-lib = { version = "=0.1.0-rc9.2", default-features = false }
+zakura-wallet-lib = { version = "=0.1.0-rc9.2", default-features = false, optional = true }
 # Keep SQLite's cfg-gated WalletRead contract aligned with wallet integrations.
-zcash_client_sqlite = { version = "0.23.0-pre.2", optional = true, default-features = false, features = ["transparent-inputs"] }
+zcash_client_sqlite = { version = "0.23.0", optional = true, default-features = false, features = ["orchard", "transparent-inputs"] }
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "webpki-roots"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "tokio"] }
@@ -91,6 +95,35 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "channel", "tls-webpki-roots", "tls-ring"] }
 rusqlite = { version = "=0.37.0", features = ["bundled", "serialize", "backup"] }
 
+[dependencies.zcash_client_backend]
+version = "0.25.0"
+default-features = false
+features = ["orchard", "lightwalletd-tonic"]
+optional = true
+
+[dependencies.zcash_keys]
+version = "=0.18.0-pre.0"
+default-features = false
+features = ["orchard"]
+optional = true
+
+[dependencies.zcash_primitives]
+version = "=0.32.0-pre.0"
+default-features = false
+optional = true
+
+[dependencies.pczt]
+version = "0.10.0"
+default-features = false
+features = ["orchard", "io-finalizer", "signer", "zcp-builder"]
+optional = true
+
+[dependencies.orchard]
+version = "=0.17.0-pre.0"
+default-features = false
+features = ["circuit", "unstable-voting-circuits"]
+optional = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1", default-features = false, features = ["sync", "macros"] }
 js-sys = "0.3"
@@ -99,11 +132,6 @@ getrandom = { version = "0.2", features = ["js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 rusqlite-browser = { package = "rusqlite", path = "../browser-deps/rusqlite", version = "=0.40.2", default-features = false, features = ["cache", "ffi-sqlite-wasm-rs", "serialize", "fallible_uint"] }
 sqlite-wasm-rs = { version = "=0.5.5", default-features = false }
-zcash_client_backend = { version = "0.25.0", default-features = false, features = ["orchard", "lightwalletd-tonic"] }
-zcash_keys = { version = "0.17.0", default-features = false, features = ["orchard"] }
-zcash_primitives = { version = "0.31.0", default-features = false }
-pczt = { version = "0.10.0", default-features = false, features = ["orchard", "io-finalizer", "signer", "zcp-builder"] }
-orchard = { version = "0.16", default-features = false, features = ["circuit", "unstable-voting-circuits"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"

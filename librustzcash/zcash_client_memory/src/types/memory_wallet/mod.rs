@@ -8,10 +8,11 @@ use std::{
     ops::{Range, RangeInclusive},
     sync::Arc,
 };
+use crate::wallet_commitment_trees::ValidatedSubtreeRoots;
 
 use ::transparent::bundle::OutPoint;
 #[cfg(feature = "transparent-inputs")]
-use ::transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 use incrementalmerkletree::{Address, Level, Marking, Position, Retention};
 use scanning::ScanQueue;
 use shardtree::{
@@ -110,6 +111,7 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     >,
     /// Stores the block height corresponding to the last note commitment in a shard
     pub(crate) sapling_tree_shard_end_heights: BTreeMap<Address, BlockHeight>,
+    pub(crate) sapling_validated_subtree_roots: Option<Arc<ValidatedSubtreeRoots<sapling::Node>>>,
     /// Orchard commitment tree
     #[cfg(feature = "orchard")]
     pub(crate) orchard_tree: ShardTree<
@@ -120,6 +122,8 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     #[cfg(feature = "orchard")]
     /// Stores the block height corresponding to the last note commitment in a shard
     pub(crate) orchard_tree_shard_end_heights: BTreeMap<Address, BlockHeight>,
+    #[cfg(feature = "orchard")]
+    pub(crate) orchard_validated_subtree_roots: Option<Arc<ValidatedSubtreeRoots<orchard::tree::MerkleHashOrchard>>>,
     /// Ironwood commitment tree.
     #[cfg(feature = "orchard")]
     pub(crate) ironwood_tree: ShardTree<
@@ -130,6 +134,8 @@ pub struct MemoryWalletDb<P: consensus::Parameters> {
     /// Stores the block height corresponding to the last Ironwood note commitment in a shard.
     #[cfg(feature = "orchard")]
     pub(crate) ironwood_tree_shard_end_heights: BTreeMap<Address, BlockHeight>,
+    #[cfg(feature = "orchard")]
+    pub(crate) ironwood_validated_subtree_roots: Option<Arc<ValidatedSubtreeRoots<orchard::tree::MerkleHashOrchard>>>,
 
     /// Transparent outputs received by the wallet
     pub(crate) transparent_received_outputs: TransparentReceivedOutputs,
@@ -160,14 +166,19 @@ impl<P: consensus::Parameters> Clone for MemoryWalletDb<P> {
             tx_locator: self.tx_locator.clone(),
             sapling_tree: clone_tree(&self.sapling_tree),
             sapling_tree_shard_end_heights: self.sapling_tree_shard_end_heights.clone(),
+            sapling_validated_subtree_roots: self.sapling_validated_subtree_roots.clone(),
             #[cfg(feature = "orchard")]
             orchard_tree: clone_tree(&self.orchard_tree),
             #[cfg(feature = "orchard")]
             orchard_tree_shard_end_heights: self.orchard_tree_shard_end_heights.clone(),
             #[cfg(feature = "orchard")]
+            orchard_validated_subtree_roots: self.orchard_validated_subtree_roots.clone(),
+            #[cfg(feature = "orchard")]
             ironwood_tree: clone_tree(&self.ironwood_tree),
             #[cfg(feature = "orchard")]
             ironwood_tree_shard_end_heights: self.ironwood_tree_shard_end_heights.clone(),
+            #[cfg(feature = "orchard")]
+            ironwood_validated_subtree_roots: self.ironwood_validated_subtree_roots.clone(),
             transparent_received_outputs: self.transparent_received_outputs.clone(),
             transparent_received_output_spends: self.transparent_received_output_spends.clone(),
             transparent_spend_map: self.transparent_spend_map.clone(),
@@ -317,14 +328,19 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             blocks: BTreeMap::new(),
             sapling_tree: ShardTree::new(MemoryShardStore::empty(), max_checkpoints),
             sapling_tree_shard_end_heights: BTreeMap::new(),
+            sapling_validated_subtree_roots: None,
             #[cfg(feature = "orchard")]
             orchard_tree: ShardTree::new(MemoryShardStore::empty(), max_checkpoints),
             #[cfg(feature = "orchard")]
             orchard_tree_shard_end_heights: BTreeMap::new(),
             #[cfg(feature = "orchard")]
+            orchard_validated_subtree_roots: None,
+            #[cfg(feature = "orchard")]
             ironwood_tree: ShardTree::new(MemoryShardStore::empty(), max_checkpoints),
             #[cfg(feature = "orchard")]
             ironwood_tree_shard_end_heights: BTreeMap::new(),
+            #[cfg(feature = "orchard")]
+            ironwood_validated_subtree_roots: None,
             tx_table: TransactionTable::new(),
             received_notes: ReceivedNoteTable::new(),
             sent_notes: SentNoteTable::new(),
@@ -544,7 +560,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             self.transparent_received_outputs.detect_spending_accounts(
                 tx.transparent_bundle()
                     .iter()
-                    .flat_map(|bundle| bundle.vin.iter().map(|txin| txin.prevout())),
+                    .flat_map(|bundle| bundle.vin().iter().map(|txin| txin.prevout())),
             )?,
         );
 
@@ -1108,6 +1124,105 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         Ok(None)
     }
 
+    /// Returns a recent Ironwood anchor for an output-only transaction.
+    #[cfg(feature = "orchard")]
+    pub fn ironwood_output_anchor(&self, tip: BlockHeight) -> Result<Option<[u8; 32]>, Error> {
+        let Some(scanned) = self.block_max_scanned()? else {
+            return Ok(None);
+        };
+        let height = scanned.block_height();
+        if height > tip {
+            return Ok(None);
+        }
+        Ok(self.ironwood_tree.root_at_checkpoint_id(&height)?.map(|root| root.to_bytes()))
+    }
+
+    /// Returns the public Bonsai receivers provisioned for this account.
+    pub fn bonsai_receivers(&self, account: AccountId) -> Result<&BTreeMap<u32, String>, Error> {
+        Ok(&self.accounts.get(account).ok_or(Error::AccountUnknown(account))?.bonsai_receivers)
+    }
+
+    /// Stores public Bonsai receivers without changing an already-issued index.
+    pub fn put_bonsai_receivers(&mut self, account: AccountId, receivers: BTreeMap<u32, String>) -> Result<(), Error> {
+        let account = self.accounts.get_mut(account).ok_or(Error::AccountUnknown(account))?;
+        if receivers.iter().any(|(index, address)| account.bonsai_receivers.get(index).is_some_and(|stored| stored != address)) {
+            return Err(Error::CorruptedData("Bonsai receiver changed for an issued key index".into()));
+        }
+        account.bonsai_receivers.extend(receivers);
+        Ok(())
+    }
+
+    /// Returns PQ outpoints reserved by locally created transactions at the target height.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn occupied_pq_outpoints(
+        &self,
+        target: BlockHeight,
+    ) -> Result<std::collections::HashSet<OutPoint>, Error> {
+        use zcash_primitives::transaction::{Transaction, TxVersion};
+        use zcash_protocol::consensus::BranchId;
+
+        let mut occupied = std::collections::HashSet::new();
+        for entry in self.tx_table.values().filter(|entry| entry.created_locally()) {
+            if entry.mined_height().is_none()
+                && (entry.pq_submission == PqSubmission::Rejected
+                    || entry.expiry_height().is_some_and(|expiry| expiry < target))
+            {
+                continue;
+            }
+            let Some(raw) = entry.raw() else { continue };
+            // Only v7 transactions can spend these inputs.
+            if TxVersion::read(raw).map_err(Error::Io)? != TxVersion::V7 {
+                continue;
+            }
+            let tx = Transaction::read(raw, BranchId::Nu8).map_err(Error::Io)?;
+            if let Some(bundle) = tx.transparent_bundle() {
+                occupied.extend(bundle.pq_inputs().iter().map(|input| input.prevout().clone()));
+            }
+        }
+        Ok(occupied)
+    }
+
+    /// Checks the persisted transaction table before reusing a Bonsai input.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn ensure_pq_inputs_available(
+        &self,
+        inputs: &std::collections::HashSet<OutPoint>,
+        target: BlockHeight,
+    ) -> Result<(), Error> {
+        if !self.occupied_pq_outpoints(target)?.is_disjoint(inputs) {
+            return Err(Error::Other("Bonsai input is already spent by a wallet transaction".into()));
+        }
+        Ok(())
+    }
+
+    /// Claims a PQ transaction's first submission in this process. A recovered or overlapping
+    /// submission cannot establish that no earlier attempt reached the network.
+    pub fn begin_pq_submission(&mut self, txid: TxId) -> Result<bool, Error> {
+        let entry = self.tx_table._get_mut(&txid).ok_or(Error::TransactionNotFound(txid))?;
+        match entry.pq_submission {
+            PqSubmission::Unattempted => {
+                entry.pq_submission = PqSubmission::FirstInFlight;
+                Ok(true)
+            }
+            PqSubmission::FirstInFlight => {
+                entry.pq_submission = PqSubmission::Retained;
+                Ok(false)
+            }
+            PqSubmission::Retained => Ok(false),
+            PqSubmission::Rejected => Err(Error::Other("The Bonsai transaction was rejected; request a new quote".into())),
+        }
+    }
+
+    /// Records whether the first submission was definitively rejected, provided no other
+    /// submission or positive chain observation superseded it.
+    pub fn finish_pq_submission(&mut self, txid: TxId, rejected: bool) {
+        if let Some(entry) = self.tx_table._get_mut(&txid)
+            && entry.pq_submission == PqSubmission::FirstInFlight
+        {
+            entry.pq_submission = if rejected { PqSubmission::Rejected } else { PqSubmission::Retained };
+        }
+    }
+
     /// Get the unscanned ranges from the scan queue and their corresponding tree indices.
     /// This can be used to determine if a note is in an unscanned range and therefore not spendable
     pub(crate) fn unscanned_ranges(
@@ -1599,7 +1714,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
 
         if known_output {
             self.output_locks.remove(&OutputRef::new(
-                *outpoint.txid(),
+                TxId::from_bytes(*outpoint.hash()),
                 zcash_protocol::PoolType::Transparent,
                 outpoint.n(),
             ));
@@ -2061,7 +2176,7 @@ mod tests {
                 funding_txid,
                 account_id,
                 address,
-                ::transparent::keys::TransparentKeyScope::EXTERNAL,
+                zcash_keys::keys::transparent::TransparentKeyScope::EXTERNAL,
                 txout,
                 BlockHeight::from(999_999),
             ),

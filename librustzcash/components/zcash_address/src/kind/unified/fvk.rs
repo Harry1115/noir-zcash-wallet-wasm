@@ -1,6 +1,8 @@
 use alloc::vec::Vec;
 use core::{convert::TryInto, fmt};
 
+use zcash_protocol::consensus::NetworkType;
+
 use super::{
     Container, DataTypecode, Encoding, P2shItemKind, ParseError, Uitem,
     private::{SealedContainer, SealedItem, validate_p2sh_item},
@@ -75,10 +77,14 @@ impl SealedItem for Fvk {
                 .map_err(ParseError::InvalidP2shItem)?;
             return Ok(Fvk::P2sh(data.to_vec()));
         }
+        if typecode == DataTypecode::PqP2sh {
+            return Err(ParseError::NotPermittedInContainer(typecode));
+        }
         let data = data.to_vec();
         match typecode {
             DataTypecode::P2pkh => data.try_into().map(Fvk::P2pkh),
             DataTypecode::P2sh => unreachable!("handled above"),
+            DataTypecode::PqP2sh => unreachable!("handled above"),
             DataTypecode::Sapling => data.try_into().map(Fvk::Sapling),
             DataTypecode::Orchard => data.try_into().map(Fvk::Orchard),
             DataTypecode::Unknown(tc) => Ok(Fvk::Unknown { typecode: tc, data }),
@@ -183,6 +189,20 @@ impl SealedContainer for Ufvk {
 
     fn from_inner(revision: Revision, items: Vec<Uitem<Fvk>>) -> Self {
         Self { revision, items }
+    }
+
+    fn encoding_hrp(&self, network: &NetworkType) -> &'static str {
+        match self.revision {
+            Revision::R0 => constants::hrp_unified_fvk(*network),
+            Revision::R2 => constants::hrp_unified_fvk_r2(*network),
+        }
+    }
+
+    fn with_decoded_hrp(self, _hrp: &str) -> Result<Self, ParseError> {
+        // A UFVK has one HRP per network and revision. The decoder found the network and
+        // revision of this UFVK from `hrp`, so there is nothing further to check or
+        // record.
+        Ok(self)
     }
 }
 
@@ -619,6 +639,20 @@ mod tests {
     }
 
     #[test]
+    fn r2_construction_rejects_typed_p2sh_item_with_malformed_payload() {
+        // The decoder rejects the encoding of an empty P2SH payload, so construction
+        // rejects the typed item too.
+        let items = vec![
+            Uitem::Data(Fvk::Orchard([0; 96])),
+            Uitem::Data(Fvk::P2sh(vec![])),
+        ];
+        assert_matches!(
+            Ufvk::try_from_items(Revision::R2, items),
+            Err(ParseError::InvalidP2shItem(_))
+        );
+    }
+
+    #[test]
     fn p2sh_fvk_item_parsing() {
         use crate::kind::unified::{P2shItemError, ParseError, private::SealedItem};
 
@@ -714,6 +748,32 @@ mod tests {
                     .iter()
                     .any(|fvk| matches!(fvk, Fvk::P2sh(_)))
             );
+        }
+    }
+
+    #[test]
+    fn ufvk_with_pq_p2sh_item_is_rejected() {
+        let items = vec![
+            Uitem::Data(Fvk::Orchard([0; 96])),
+            Uitem::Data(Fvk::Unknown {
+                typecode: u32::from(DataTypecode::PqP2sh),
+                data: vec![0; 33],
+            }),
+        ];
+        let expected = Err(ParseError::NotPermittedInContainer(DataTypecode::PqP2sh));
+
+        for (revision, hrp) in [
+            (Revision::R0, Ufvk::MAINNET),
+            (Revision::R2, Ufvk::MAINNET_R2),
+        ] {
+            assert_eq!(Ufvk::try_from_items(revision, items.clone()), expected);
+
+            let encoded = Ufvk {
+                revision,
+                items: items.clone(),
+            }
+            .to_jumbled_bytes(hrp);
+            assert_eq!(Ufvk::parse_internal(hrp, &encoded[..], revision), expected);
         }
     }
 }

@@ -344,6 +344,9 @@ impl RusqliteMigration for Migration {
 
 #[cfg(test)]
 mod tests {
+    // Fixtures are pre-Revision-2 (no NU7 activation), where the fee is the 5000-zatoshi constant.
+    #![allow(deprecated)]
+
     use rusqlite::{Connection, named_params};
 
     use super::*;
@@ -935,6 +938,18 @@ mod tests {
         )
         .unwrap();
         tx.commit().unwrap();
+        // Likewise the `orchard_change` column the reader selects, added by the unconditional
+        // descendant `..._transfer_change`, which also recreates `v_migration_transactions`: the
+        // view is created first, as the chain does, since this fixture lacks it.
+        conn.execute_batch(super::super::v_migration_transactions::CREATE_VIEW_SQL)
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        RusqliteMigration::up(
+            &super::super::orchard_ironwood_migration_transfer_change::Migration,
+            &tx,
+        )
+        .unwrap();
+        tx.commit().unwrap();
 
         let store = PoolMigrations::for_account((), (), &conn, AccountUuid::from_uuid(account))
             .expect("the account exists");
@@ -958,7 +973,7 @@ mod tests {
         );
         assert_eq!(
             state.transactions()[0].txid(),
-            derived,
+            Some(derived),
             "and the row itself carries the same id",
         );
     }

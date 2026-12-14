@@ -1,8 +1,8 @@
-use std::{collections::BTreeMap, convert::Infallible, io};
+use std::{collections::BTreeMap, convert::Infallible, io, sync::Arc};
 
 use incrementalmerkletree::{Address, Hashable, Level, Position, Retention};
 use shardtree::{
-    LocatedPrunableTree, LocatedTree, ShardTree,
+    LocatedPrunableTree, LocatedTree, PrunableTree, ShardTree,
     error::{InsertionError, ShardTreeError},
     store::{ShardStore, memory::MemoryShardStore},
 };
@@ -13,7 +13,11 @@ use zcash_client_backend::data_api::{
 };
 use zcash_client_backend::serialization::shardtree::{read_shard, write_shard};
 use zcash_primitives::merkle_tree::HashSer;
-use zcash_protocol::consensus::{self, BlockHeight};
+use zcash_protocol::{
+    ShieldedPool,
+    consensus::{self, BlockHeight},
+};
+use web_time::Instant;
 
 use crate::MemoryWalletDb;
 
@@ -44,18 +48,20 @@ impl<H: HashSer, const SHARD_HEIGHT: u8> HashSer for ShiftedRoot<H, SHARD_HEIGHT
     }
 }
 
-fn validate_cap_roots<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ValidatedSubtreeRoots<H> {
+    cap: PrunableTree<H>,
+    known_roots: BTreeMap<u64, H>,
+}
+
+fn cap_validation_inputs<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
     tree: &ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
     start_index: u64,
     roots: &[CommitmentTreeRoot<H>],
-) -> Result<(), ShardTreeError<Infallible>>
+) -> Result<ValidatedSubtreeRoots<H>, ShardTreeError<Infallible>>
 where
-    H: Hashable + HashSer + Clone + Eq,
+    H: Hashable + Clone + Eq,
 {
-    if roots.is_empty() {
-        return Ok(());
-    }
-
     // Include completed local shards outside the supplied range so that a
     // partial update can still verify cached ancestors spanning both ranges.
     let mut known_roots = BTreeMap::new();
@@ -76,17 +82,24 @@ where
     for (root, index) in roots.iter().zip(start_index..) {
         known_roots.insert(index, root.root_hash().clone());
     }
+    Ok(ValidatedSubtreeRoots {
+        cap: tree.store().get_cap().map_err(ShardTreeError::Storage)?,
+        known_roots,
+    })
+}
 
+fn validate_cap_roots<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    inputs: &ValidatedSubtreeRoots<H>,
+) -> Result<(), ShardTreeError<Infallible>>
+where
+    H: Hashable + HashSer + Clone + Eq,
+{
     // Validate the complete known shard set against cached cap annotations in
     // bulk instead of repeating ancestor hashing for every existing shard.
     let cap_address = Address::from_parts((DEPTH - SHARD_HEIGHT).into(), 0);
     let malformed = || ShardTreeError::Insert(InsertionError::InputMalformed(cap_address));
     let mut cap_bytes = Vec::new();
-    write_shard(
-        &mut cap_bytes,
-        &tree.store().get_cap().map_err(ShardTreeError::Storage)?,
-    )
-    .map_err(|_| malformed())?;
+    write_shard(&mut cap_bytes, &inputs.cap).map_err(|_| malformed())?;
     let mut cap = LocatedTree::from_parts(
         cap_address,
         read_shard::<ShiftedRoot<H, SHARD_HEIGHT>, _>(cap_bytes.as_slice())
@@ -96,13 +109,13 @@ where
     let mut run_start = None;
     let mut previous = None;
     let mut run_roots = Vec::new();
-    for (index, hash) in known_roots {
+    for (&index, hash) in &inputs.known_roots {
         if previous.is_some_and(|last: u64| last.checked_add(1) != Some(index)) {
             cap = merge_cap_roots(cap, run_start.unwrap(), std::mem::take(&mut run_roots))?;
             run_start = None;
         }
         run_start.get_or_insert(index);
-        run_roots.push(ShiftedRoot(hash));
+        run_roots.push(ShiftedRoot(hash.clone()));
         previous = Some(index);
     }
     if let Some(start) = run_start {
@@ -132,14 +145,19 @@ where
 fn put_subtree_roots<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
     tree: &mut ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
     end_heights: &mut BTreeMap<Address, BlockHeight>,
+    validated_roots: &mut Option<Arc<ValidatedSubtreeRoots<H>>>,
+    pool: &'static str,
     start_index: u64,
     roots: &[CommitmentTreeRoot<H>],
 ) -> Result<(), ShardTreeError<Infallible>>
 where
     H: Hashable + HashSer + Clone + Eq,
 {
-    validate_cap_roots(tree, start_index, roots)?;
+    if roots.is_empty() {
+        return Ok(());
+    }
 
+    let started = Instant::now();
     let mut missing = Vec::new();
     for (root, index) in roots.iter().zip(start_index..) {
         let address = Address::from_parts(SHARD_HEIGHT.into(), index);
@@ -154,22 +172,100 @@ where
             None => missing.push((address, root.root_hash().clone())),
         }
     }
+    // Compare all inputs to the cap check. Forward scanning and rewinds can change
+    // either the cap or the roots independently of the slice supplied by the caller.
+    let inputs = cap_validation_inputs(tree, start_index, roots)?;
+    let cached = validated_roots.as_deref() == Some(&inputs);
+    let validation_started = Instant::now();
+    if !cached {
+        validate_cap_roots::<H, DEPTH, SHARD_HEIGHT>(&inputs)?;
+    }
+
+    let insert_started = Instant::now();
+    let inserted = missing.len();
     for (address, hash) in missing {
         tree.insert(address, hash)?;
     }
 
     for (root, index) in roots.iter().zip(start_index..) {
-        end_heights.insert(
-            Address::from_parts(SHARD_HEIGHT.into(), index),
-            root.subtree_end_height(),
-        );
+        let address = Address::from_parts(SHARD_HEIGHT.into(), index);
+        if end_heights.get(&address) != Some(&root.subtree_end_height()) {
+            end_heights.insert(address, root.subtree_end_height());
+        }
     }
+    if !cached {
+        *validated_roots = Some(Arc::new(inputs));
+    }
+    tracing::info!(
+        target: "zcash_sync_timing",
+        pool,
+        start_index,
+        roots = roots.len(),
+        inserted,
+        cached,
+        prepare_us = validation_started.duration_since(started).as_micros() as u64,
+        cap_validate_us = insert_started.duration_since(validation_started).as_micros() as u64,
+        insert_us = insert_started.elapsed().as_micros() as u64,
+        "[SYNC APPLY ROOTS TIMING]"
+    );
     Ok(())
+}
+
+fn subtree_root_start_index<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
+    end_heights: &BTreeMap<Address, BlockHeight>,
+    tip_height: BlockHeight,
+) -> Result<u32, ShardTreeError<Infallible>>
+where
+    H: Hashable + Clone + Eq,
+{
+    let mut next_index = 0u32;
+    for (address, height) in end_heights {
+        let expected = Address::from_parts(SHARD_HEIGHT.into(), u64::from(next_index));
+        if *address != expected || *height > tip_height {
+            break;
+        }
+        // A saved completion height may outlive the shard in older wallet snapshots.
+        let shard = tree.store().get_shard(*address).map_err(ShardTreeError::Storage)?;
+        if !shard.is_some_and(|shard| shard.root_hash(address.position_range_end()).is_ok()) {
+            break;
+        }
+        next_index += 1;
+    }
+    Ok(next_index.saturating_sub(1))
 }
 
 impl<P: consensus::Parameters> WalletCommitmentTrees for MemoryWalletDb<P> {
     type Error = Infallible;
     type SaplingShardStore<'a> = MemoryShardStore<sapling::Node, BlockHeight>;
+
+    fn subtree_root_start_index(
+        &self,
+        pool: ShieldedPool,
+        tip_height: BlockHeight,
+    ) -> Result<u32, ShardTreeError<Self::Error>> {
+        match pool {
+            ShieldedPool::Sapling => subtree_root_start_index(
+                &self.sapling_tree,
+                &self.sapling_tree_shard_end_heights,
+                tip_height,
+            ),
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Orchard => subtree_root_start_index(
+                &self.orchard_tree,
+                &self.orchard_tree_shard_end_heights,
+                tip_height,
+            ),
+            #[cfg(feature = "orchard")]
+            ShieldedPool::Ironwood => subtree_root_start_index(
+                &self.ironwood_tree,
+                &self.ironwood_tree_shard_end_heights,
+                tip_height,
+            ),
+            #[cfg(not(feature = "orchard"))]
+            ShieldedPool::Orchard | ShieldedPool::Ironwood => Ok(0),
+        }
+    }
 
     fn get_sapling_subtree_root(
         &mut self,
@@ -236,6 +332,8 @@ impl<P: consensus::Parameters> WalletCommitmentTrees for MemoryWalletDb<P> {
         put_subtree_roots(
             &mut self.sapling_tree,
             &mut self.sapling_tree_shard_end_heights,
+            &mut self.sapling_validated_subtree_roots,
+            "sapling",
             start_index,
             roots,
         )
@@ -271,6 +369,8 @@ impl<P: consensus::Parameters> WalletCommitmentTrees for MemoryWalletDb<P> {
         put_subtree_roots(
             &mut self.orchard_tree,
             &mut self.orchard_tree_shard_end_heights,
+            &mut self.orchard_validated_subtree_roots,
+            "orchard",
             start_index,
             roots,
         )
@@ -302,6 +402,8 @@ impl<P: consensus::Parameters> WalletCommitmentTrees for MemoryWalletDb<P> {
         put_subtree_roots(
             &mut self.ironwood_tree,
             &mut self.ironwood_tree_shard_end_heights,
+            &mut self.ironwood_validated_subtree_roots,
+            "ironwood",
             start_index,
             roots,
         )

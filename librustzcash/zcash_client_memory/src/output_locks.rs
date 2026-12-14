@@ -176,7 +176,7 @@ mod tests {
                     account_id: account,
                     transaction_id: *output.txid(),
                     address,
-                    key_scope: transparent::keys::TransparentKeyScope::EXTERNAL,
+                    key_scope: zcash_keys::keys::transparent::TransparentKeyScope::EXTERNAL,
                     txout: TxOut::new(Zatoshis::const_from_u64(50_000), address.script().into()),
                     max_observed_unspent_height: None,
                 },

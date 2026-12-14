@@ -28,6 +28,19 @@ cross-origin isolation and `SharedArrayBuffer`, and correctly serve the WASM,
 JavaScript, and worker files. The extension's permissions, Content Security
 Policy, storage, and update mechanism are outside this repository.
 
+## Compact block CDN
+
+Pass `{ baseUrl: "https://cdn.example.com/compact-blocks/v3" }` as the fifth
+argument to `WebWallet`, including when restoring a wallet from serialized
+bytes. Supply the dataset root. WASM appends
+`/{network}/shielded-default/manifest.json`, where `{network}` is `main` or
+`test`.
+
+Use a v3 dataset for multiple chunk sizes. WASM reads the available sizes from
+the manifest and prefers the largest chunk covering the next height. Existing
+v2 datasets remain supported. Keep a lightwalletd endpoint configured for
+heights outside CDN coverage, CDN failures, and other wallet RPCs.
+
 ## Security boundaries
 
 The JavaScript host supplies wallet secrets, serialized wallet state, and

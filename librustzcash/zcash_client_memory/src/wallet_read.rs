@@ -28,7 +28,7 @@ use zcash_client_backend::{
 use zcash_keys::{address::UnifiedAddress, keys::UnifiedIncomingViewingKey};
 use zcash_primitives::{
     block::BlockHash,
-    transaction::{Transaction, TransactionData, TxId, fees::zip317},
+    transaction::{Transaction, TxVersion, TxId, fees::zip317},
 };
 use zcash_protocol::{
     PoolType,
@@ -40,16 +40,195 @@ use zip32::fingerprint::SeedFingerprint;
 #[cfg(feature = "transparent-inputs")]
 use {
     crate::input_source::TransparentOutputStatus,
+    std::collections::BTreeMap,
     transparent::{
         address::TransparentAddress,
         bundle::OutPoint,
-        keys::{NonHardenedChildIndex, TransparentKeyScope},
     },
     zcash_client_backend::wallet::{Exposure, TransparentAddressMetadata},
+    zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope},
     zip32::Scope,
 };
 
 use crate::{Account, AccountId, MemoryWalletBlock, MemoryWalletDb, Nullifier, error::Error};
+
+/// The wallet's current reason for requesting mined history for an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg(feature = "transparent-inputs")]
+pub enum TransparentHistoryRequestKind {
+    /// Discover previously used change addresses.
+    ChangeDiscovery,
+    /// Discover new activity on a change address whose history has already been checked.
+    RecurringChangeDiscovery,
+    /// Check whether a known transparent output was spent.
+    SpendCheck,
+    /// One request covers change discovery and spend checks.
+    ChangeAndSpend,
+}
+
+impl<P: consensus::Parameters> MemoryWalletDb<P> {
+    /// Returns the regular transaction request queue and the reason for each
+    /// automatically generated address history request. An address with only
+    /// an explicitly queued request has no entry in the second result.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn transaction_data_requests_with_history_kinds(
+        &self,
+    ) -> Result<
+        (
+            Vec<TransactionDataRequest>,
+            BTreeMap<TransparentAddress, TransparentHistoryRequestKind>,
+        ),
+        Error,
+    > {
+        let mut kinds = BTreeMap::new();
+        let requests = self.collect_transaction_data_requests(|address, kind| {
+            kinds.insert(address, kind);
+        })?;
+        Ok((requests, kinds))
+    }
+
+    fn collect_transaction_data_requests(
+        &self,
+        #[cfg(feature = "transparent-inputs")] mut record_history_kind: impl FnMut(
+            TransparentAddress,
+            TransparentHistoryRequestKind,
+        ),
+    ) -> Result<Vec<TransactionDataRequest>, Error> {
+        tracing::debug!("transaction_data_requests");
+        let mut requests = self
+            .transaction_data_request_queue
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>();
+        // A status observation for a transaction the wallet has already seen mined needs no
+        // answer: the height came from a block, and the chain data source's view cannot improve on
+        // it. The request itself stays queued so that a rewind, which unmines the transaction,
+        // makes it active again.
+        requests.retain(|request| match request {
+            TransactionDataRequest::GetStatus(txid) => !matches!(
+                self.tx_table.tx_status(txid),
+                Some(TransactionStatus::Mined(_))
+            ),
+            _ => true,
+        });
+
+        // Enhancement requests are queued when a transaction is discovered, so this is only a
+        // backstop: it recovers the request for a transaction row that has no raw data and no
+        // queue entry, which an older snapshot (whose reader derived the request) can contain.
+        // A terminal answer still ends the request, and a transaction whose data has been stored
+        // is not offered.
+        for (txid, entry) in self.tx_table.iter() {
+            if entry.raw().is_none()
+                && !matches!(entry.status(), TransactionStatus::TxidNotRecognized)
+                && !requests.iter().any(
+                    |request| matches!(request, TransactionDataRequest::Enhancement(id) if id == txid),
+                )
+            {
+                requests.push(TransactionDataRequest::Enhancement(*txid));
+            }
+        }
+
+        #[cfg(feature = "transparent-inputs")]
+        if let Some(chain_tip_height) = self.chain_height()? {
+            let mut address_starts = BTreeMap::new();
+            // The UTXO set alone cannot discover already-spent change addresses.
+            // Start every lookahead address at the birthday, and keep querying
+            // new windows until the last mined use is followed by an unused gap.
+            for account in self.accounts.values() {
+                for candidate in account.internal_address_discovery.values() {
+                    let start = candidate
+                        .checked_height
+                        .map_or(account.birthday().height(), |height| height + 1);
+                    if start <= chain_tip_height {
+                        let kind = if start > account.birthday().height() {
+                            TransparentHistoryRequestKind::RecurringChangeDiscovery
+                        } else {
+                            TransparentHistoryRequestKind::ChangeDiscovery
+                        };
+                        address_starts.insert(candidate.address, (start, kind));
+                    }
+                }
+            }
+            for (outpoint, output) in self.transparent_received_outputs.iter() {
+                if self
+                    .transparent_received_output_spends
+                    .contains_key(outpoint)
+                {
+                    continue;
+                }
+
+                // Keep discovery current for addresses with known unspent outputs, including when
+                // their spend-check cursor already covers the current tip.
+                if let Some((_, kind @ TransparentHistoryRequestKind::RecurringChangeDiscovery)) =
+                    address_starts.get_mut(&output.address)
+                {
+                    *kind = TransparentHistoryRequestKind::ChangeDiscovery;
+                }
+
+                let Some(tx_entry) = self.tx_table.get(&output.transaction_id) else {
+                    continue;
+                };
+                // Ephemeral recovery waits for the originating transaction to expire.
+                // Ordinary mined outputs can already have been spent before that point.
+                if output.key_scope == zcash_keys::keys::transparent::TransparentKeyScope::EPHEMERAL
+                    && tx_entry
+                        .expiry_height()
+                        .is_some_and(|expiry_height| expiry_height > chain_tip_height)
+                {
+                    continue;
+                }
+
+                let Some(mined_height) = tx_entry.mined_height() else {
+                    continue;
+                };
+                let block_range_start = output
+                    .max_observed_unspent_height
+                    .map(|height| height + 1)
+                    .unwrap_or(mined_height)
+                    .max(mined_height);
+                if block_range_start > chain_tip_height {
+                    continue;
+                }
+
+                // UTXO refresh cannot discover spent outputs. Query every address scope,
+                // coalescing overlapping ranges so each address is fetched only once.
+                address_starts
+                    .entry(output.address)
+                    .and_modify(|(start, kind)| {
+                        *start = (*start).min(block_range_start);
+                        if *kind == TransparentHistoryRequestKind::ChangeDiscovery {
+                            *kind = TransparentHistoryRequestKind::ChangeAndSpend;
+                        }
+                    })
+                    .or_insert((block_range_start, TransparentHistoryRequestKind::SpendCheck));
+            }
+
+            for (address, (block_range_start, mut kind)) in address_starts {
+                if kind == TransparentHistoryRequestKind::RecurringChangeDiscovery
+                    && self.transaction_data_request_queue.iter().any(|request| {
+                        matches!(request, TransactionDataRequest::TransactionsInvolvingAddress(queued) if queued.address() == address)
+                    })
+                {
+                    kind = TransparentHistoryRequestKind::ChangeDiscovery;
+                }
+                record_history_kind(address, kind);
+                let request = TransactionDataRequest::transactions_involving_address(
+                    address,
+                    block_range_start,
+                    Some(chain_tip_height + 1),
+                    None,
+                    TransactionStatusFilter::Mined,
+                    OutputStatusFilter::All,
+                );
+                if !requests.contains(&request) {
+                    requests.push(request);
+                }
+            }
+        }
+
+        Ok(requests)
+    }
+}
 
 impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
     type Error = Error;
@@ -399,13 +578,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
 
     fn get_block_hash(&self, block_height: BlockHeight) -> Result<Option<BlockHash>, Self::Error> {
         tracing::debug!("get_block_hash: {:?}", block_height);
-        Ok(self.blocks.iter().find_map(|b| {
-            if b.0 == &block_height {
-                Some(b.1.hash)
-            } else {
-                None
-            }
-        }))
+        Ok(self.blocks.get(&block_height).map(|block| block.hash))
     }
 
     fn block_metadata(&self, height: BlockHeight) -> Result<Option<BlockMetadata>, Self::Error> {
@@ -593,37 +766,13 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                     )?);
                 }
 
-                let tx_data = Transaction::read(raw, BranchId::Sprout)
-                    .map_err(Self::Error::from)?
-                    .into_data();
-
-                let expiry_height = tx_data.expiry_height();
-                if expiry_height > BlockHeight::from(0) {
-                    let branch_id = BranchId::for_height(&self.params, expiry_height);
-                    if tx_data.version() == zcash_primitives::transaction::TxVersion::V6 {
-                        Ok(TransactionData::from_parts_v6(
-                            branch_id,
-                            tx_data.lock_time(),
-                            expiry_height,
-                            tx_data.transparent_bundle().cloned(),
-                            tx_data.sapling_bundle().cloned(),
-                            tx_data.orchard_bundle().cloned(),
-                            tx_data.ironwood_bundle().cloned(),
-                        )
-                        .freeze()?)
-                    } else {
-                        Ok(TransactionData::from_parts(
-                            tx_data.version(),
-                            branch_id,
-                            tx_data.lock_time(),
-                            expiry_height,
-                            tx_data.transparent_bundle().cloned(),
-                            tx_data.sprout_bundle().cloned(),
-                            tx_data.sapling_bundle().cloned(),
-                            tx_data.orchard_bundle().cloned(),
-                        )
-                        .freeze()?)
-                    }
+                let tx = Transaction::read(raw, BranchId::Sprout)?;
+                if matches!(tx.version(), TxVersion::V5 | TxVersion::V6 | TxVersion::V7) {
+                    return Ok(tx);
+                }
+                let height = tx.expiry_height();
+                if height > zcash_protocol::consensus::H0 {
+                    Ok(Transaction::read(raw, BranchId::for_height(&self.params, height))?)
                 } else {
                     Err(Self::Error::CorruptedData(
                         "Consensus branch ID not known, cannot parse this transaction until it is mined"
@@ -766,7 +915,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             for address in account
                 .addresses()
                 .values()
-                .filter_map(|ua| ua.transparent())
+                .filter_map(|ua| ua.transparent().and_then(|receiver| receiver.legacy()))
             {
                 receivers
                     .entry(*address)
@@ -831,7 +980,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             .addresses()
             .iter()
             .filter_map(|(diversifier_index, ua)| {
-                ua.transparent().map(|ta| {
+                ua.transparent().and_then(|receiver| receiver.legacy()).map(|ta| {
                     let metadata = TransparentAddressMetadata::derived(
                         Scope::External.into(),
                         NonHardenedChildIndex::from_index((*diversifier_index).try_into().unwrap())
@@ -869,7 +1018,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
         if let Some((diversifier_index, _)) = account
             .addresses()
             .iter()
-            .find(|(_, ua)| ua.transparent() == Some(address))
+            .find(|(_, ua)| ua.transparent().and_then(|receiver| receiver.legacy()) == Some(address))
         {
             return Ok(Some(TransparentAddressMetadata::derived(
                 Scope::External.into(),
@@ -947,7 +1096,7 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
                 if self
                     .active_output_lock(
                         &zcash_client_backend::wallet::OutputRef::new(
-                            *outpoint.txid(),
+                            TxId::from_bytes(*outpoint.hash()),
                             PoolType::Transparent,
                             outpoint.n(),
                         ),
@@ -974,113 +1123,10 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
     }
 
     fn transaction_data_requests(&self) -> Result<Vec<TransactionDataRequest>, Self::Error> {
-        tracing::debug!("transaction_data_requests");
-        let mut requests = self
-            .transaction_data_request_queue
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        // A status observation for a transaction the wallet has already seen mined needs no
-        // answer: the height came from a block, and the chain data source's view cannot improve on
-        // it. The request itself stays queued so that a rewind, which unmines the transaction,
-        // makes it active again.
-        requests.retain(|request| match request {
-            TransactionDataRequest::GetStatus(txid) => !matches!(
-                self.tx_table.tx_status(txid),
-                Some(TransactionStatus::Mined(_))
-            ),
-            _ => true,
-        });
-
-        // Enhancement requests are queued when a transaction is discovered, so this is only a
-        // backstop: it recovers the request for a transaction row that has no raw data and no
-        // queue entry, which an older snapshot (whose reader derived the request) can contain.
-        // A terminal answer still ends the request, and a transaction whose data has been stored
-        // is not offered.
-        for (txid, entry) in self.tx_table.iter() {
-            if entry.raw().is_none()
-                && !matches!(entry.status(), TransactionStatus::TxidNotRecognized)
-                && !requests.iter().any(
-                    |request| matches!(request, TransactionDataRequest::Enhancement(id) if id == txid),
-                )
-            {
-                requests.push(TransactionDataRequest::Enhancement(*txid));
-            }
-        }
-
-        #[cfg(feature = "transparent-inputs")]
-        if let Some(chain_tip_height) = self.chain_height()? {
-            let mut address_starts = std::collections::BTreeMap::<_, BlockHeight>::new();
-            // The UTXO set alone cannot discover already-spent change addresses.
-            // Start every lookahead address at the birthday, and keep querying
-            // new windows until the last mined use is followed by an unused gap.
-            for account in self.accounts.values() {
-                for candidate in account.internal_address_discovery.values() {
-                    let start = candidate
-                        .checked_height
-                        .map_or(account.birthday().height(), |height| height + 1);
-                    if start <= chain_tip_height {
-                        address_starts.insert(candidate.address, start);
-                    }
-                }
-            }
-            for (outpoint, output) in self.transparent_received_outputs.iter() {
-                if self
-                    .transparent_received_output_spends
-                    .contains_key(outpoint)
-                {
-                    continue;
-                }
-
-                let Some(tx_entry) = self.tx_table.get(&output.transaction_id) else {
-                    continue;
-                };
-                // Ephemeral recovery waits for the originating transaction to expire.
-                // Ordinary mined outputs can already have been spent before that point.
-                if output.key_scope == transparent::keys::TransparentKeyScope::EPHEMERAL
-                    && tx_entry
-                        .expiry_height()
-                        .is_some_and(|expiry_height| expiry_height > chain_tip_height)
-                {
-                    continue;
-                }
-
-                let Some(mined_height) = tx_entry.mined_height() else {
-                    continue;
-                };
-                let block_range_start = output
-                    .max_observed_unspent_height
-                    .map(|height| height + 1)
-                    .unwrap_or(mined_height)
-                    .max(mined_height);
-                if block_range_start > chain_tip_height {
-                    continue;
-                }
-
-                // UTXO refresh cannot discover spent outputs. Query every address scope,
-                // coalescing overlapping ranges so each address is fetched only once.
-                address_starts
-                    .entry(output.address)
-                    .and_modify(|start| *start = (*start).min(block_range_start))
-                    .or_insert(block_range_start);
-            }
-
-            for (address, block_range_start) in address_starts {
-                let request = TransactionDataRequest::transactions_involving_address(
-                    address,
-                    block_range_start,
-                    Some(chain_tip_height + 1),
-                    None,
-                    TransactionStatusFilter::Mined,
-                    OutputStatusFilter::All,
-                );
-                if !requests.contains(&request) {
-                    requests.push(request);
-                }
-            }
-        }
-
-        Ok(requests)
+        self.collect_transaction_data_requests(
+            #[cfg(feature = "transparent-inputs")]
+            |_, _| {},
+        )
     }
 
     fn list_addresses(&self, account: Self::AccountId) -> Result<Vec<AddressInfo>, Self::Error> {
@@ -1144,10 +1190,10 @@ impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
             };
             let matches_p2pkh = match requirements.p2pkh() {
                 ReceiverRequirement::Require => {
-                    matches!(ua.transparent(), Some(TransparentAddress::PublicKeyHash(_)))
+                    matches!(ua.transparent().and_then(|receiver| receiver.legacy()), Some(TransparentAddress::PublicKeyHash(_)))
                 }
                 ReceiverRequirement::Allow => true,
-                ReceiverRequirement::Omit => ua.transparent().is_none(),
+                ReceiverRequirement::Omit => ua.transparent().and_then(|receiver| receiver.legacy()).is_none(),
             };
 
             (matches_orchard && matches_sapling && matches_p2pkh).then_some(ua.clone())
