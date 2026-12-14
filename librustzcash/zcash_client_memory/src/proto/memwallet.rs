@@ -537,6 +537,8 @@ pub struct Account {
     >,
     #[prost(message, repeated, tag = "14")]
     pub bonsai_receivers: ::prost::alloc::vec::Vec<BonsaiReceiver>,
+    #[prost(uint32, repeated, tag = "15")]
+    pub history_batch_ends: ::prost::alloc::vec::Vec<u32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BonsaiReceiver {
@@ -657,6 +659,10 @@ pub struct WalletBlock {
     /// the number of Ironwood actions in this block
     #[prost(uint32, optional, tag = "11")]
     pub ironwood_action_count: ::core::option::Option<u32>,
+    #[prost(uint32, repeated, tag = "12")]
+    pub history_index_accounts: ::prost::alloc::vec::Vec<u32>,
+    #[prost(bytes = "vec", optional, tag = "13")]
+    pub history_prev_hash: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TransactionEntry {

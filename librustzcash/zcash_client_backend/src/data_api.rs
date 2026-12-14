@@ -2183,6 +2183,11 @@ pub trait WalletRead {
     /// Returns a vector with the IDs of all accounts known to this wallet.
     fn get_account_ids(&self) -> Result<Vec<Self::AccountId>, Self::Error>;
 
+    /// Whether this store requires full viewing-scope scans to certify recoverable history.
+    fn requires_complete_history_index(&self) -> bool {
+        false
+    }
+
     /// Returns the account corresponding to the given ID, if any.
     fn get_account(
         &self,
@@ -3090,6 +3095,8 @@ pub struct ScannedBlockCommitments {
 ///
 /// [`CompactBlock`]: crate::proto::compact_formats::CompactBlock
 pub struct ScannedBlock<AccountId> {
+    pub(crate) history_index_accounts: std::sync::Arc<[AccountId]>,
+    pub(crate) history_prev_hash: Option<BlockHash>,
     block_height: BlockHeight,
     block_hash: BlockHash,
     block_time: u32,
@@ -3127,6 +3134,8 @@ impl<AccountId> ScannedBlock<AccountId> {
         )>,
     ) -> Self {
         Self {
+            history_index_accounts: Default::default(),
+            history_prev_hash: None,
             block_height,
             block_hash,
             block_time,
@@ -3139,6 +3148,16 @@ impl<AccountId> ScannedBlock<AccountId> {
             #[cfg(feature = "transparent-inputs")]
             transparent_spend_map,
         }
+    }
+
+    /// Accounts whose complete viewing scopes were scanned with compact block metadata.
+    pub fn history_index_accounts(&self) -> &[AccountId] {
+        &self.history_index_accounts
+    }
+
+    /// Returns the parent hash of a block scanned for the complete history index.
+    pub fn history_prev_hash(&self) -> Option<BlockHash> {
+        self.history_prev_hash
     }
 
     /// Returns the height of the block that was scanned.

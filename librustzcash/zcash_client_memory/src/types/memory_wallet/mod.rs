@@ -12,7 +12,7 @@ use crate::wallet_commitment_trees::ValidatedSubtreeRoots;
 
 use ::transparent::bundle::OutPoint;
 #[cfg(feature = "transparent-inputs")]
-use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
+use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
 use incrementalmerkletree::{Address, Level, Marking, Position, Retention};
 use scanning::ScanQueue;
 use shardtree::{
@@ -369,6 +369,177 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         self.chain_state_revision.clone()
     }
 
+    /// Returns half-open ranges with a complete spend index and both shielded viewing scopes for
+    /// this account. An older snapshot may have recorded scans without this evidence.
+    pub fn account_history_coverage(
+        &self,
+        account: AccountId,
+    ) -> Result<Vec<Range<BlockHeight>>, Error> {
+        let start = self.get_account_birthday(account)?;
+        let mut ranges: Vec<Range<BlockHeight>> = Vec::new();
+        let mut queue: Vec<_> = self.scan_queue.iter().collect();
+        queue.sort_unstable_by_key(|(start, _, _)| *start);
+        let mut previous_hash = None;
+        for &(range_start, range_end, priority) in queue {
+            let start = start.max(range_start);
+            if start >= range_end || priority != ScanPriority::Scanned {
+                continue;
+            }
+            for (&height, block) in self.blocks.range(start..range_end)
+                .filter(|(_, block)| block.history_prev_hash.is_some() && block.history_index_accounts.contains(&account))
+            {
+                if let Some(last) = ranges.last_mut().filter(|last| last.end == height && block.history_prev_hash == previous_hash) {
+                    last.end = height + 1;
+                } else {
+                    ranges.push(height..height + 1);
+                }
+                previous_hash = Some(block.hash);
+            }
+        }
+        Ok(ranges)
+    }
+
+    /// Checks whether the first indexed block extends the stored account checkpoint.
+    pub fn account_history_checkpoint_matches(&self, account: AccountId) -> Result<bool, Error> {
+        let checkpoint = self.account_history_checkpoint(account)?;
+        Ok(self.blocks.get(&(checkpoint.block_height() + 1)).is_some_and(|block| {
+            block.history_prev_hash == Some(checkpoint.block_hash())
+                && block.history_index_accounts.contains(&account)
+        }))
+    }
+
+    /// Returns the chain state immediately preceding the account's current recovery birthday.
+    pub fn account_history_checkpoint(&self, account: AccountId) -> Result<&zcash_client_backend::data_api::chain::ChainState, Error> {
+        Ok(self.accounts.get(account).ok_or(Error::AccountUnknown(account))?.birthday().prior_chain_state())
+    }
+
+    /// Returns the local receivers and known outpoints needed to rule out transparent prefix activity.
+    /// Returns `None` for unsupported keys or if the receiver search would exceed `limit`.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn transparent_history_targets(
+        &self,
+        account_id: AccountId,
+        limit: usize,
+    ) -> Option<(BTreeSet<TransparentAddress>, BTreeSet<OutPoint>)> {
+        const EXTERNAL_GAP_LIMIT: u32 = 20;
+        let account = self.accounts.get(account_id)?;
+        let key = account.ufvk()?.p2pkh()?;
+        let mut receivers = BTreeSet::new();
+        let mut outpoints = BTreeSet::new();
+        let mut external_next = 0;
+        for (index, address) in account.addresses() {
+            if let Some(address) = address.transparent() {
+                receivers.insert(*address.legacy()?);
+                external_next = external_next.max(u32::try_from(*index).ok()?.checked_add(1)?);
+            }
+        }
+        let internal_next = account.internal_addresses.keys().next_back().map_or(0, |index| index + 1);
+        let internal_end = internal_next.max(self.first_internal_gap_index(account_id).ok()?)
+            .checked_add(account::INTERNAL_GAP_LIMIT)?
+            .max(account.internal_address_discovery.keys().next_back().map_or(0, |index| index + 1));
+        let ephemeral_next = account.ephemeral_addresses.keys().next_back().map_or(0, |index| index + 1);
+        let ephemeral_end = ephemeral_next.checked_add(account::EPHEMERAL_GAP_LIMIT)?;
+        let external_end = external_next.checked_add(EXTERNAL_GAP_LIMIT)?;
+        let derivation_count = external_end.checked_add(internal_end)?.checked_add(ephemeral_end)?;
+        if usize::try_from(derivation_count).ok()? > limit {
+            return None;
+        }
+
+        let external = key.derive_external_ivk().ok()?;
+        let internal = key.derive_internal_ivk().ok()?;
+        let ephemeral = key.derive_ephemeral_ivk().ok()?;
+        for index in 0..external_end {
+            receivers.insert(external.derive_address(NonHardenedChildIndex::from_index(index)?).ok()?);
+        }
+        for index in 0..internal_end {
+            receivers.insert(internal.derive_address(NonHardenedChildIndex::from_index(index)?).ok()?);
+        }
+        for index in 0..ephemeral_end {
+            receivers.insert(ephemeral.derive_ephemeral_address(NonHardenedChildIndex::from_index(index)?).ok()?);
+        }
+        receivers.extend(account.internal_addresses.values().map(|entry| entry.address));
+        receivers.extend(account.internal_address_discovery.values().map(|entry| entry.address));
+        receivers.extend(account.ephemeral_addresses.values().map(|entry| entry.address));
+        for (outpoint, output) in self.transparent_received_outputs.iter() {
+            if output.account_id == account_id {
+                receivers.insert(output.address);
+                outpoints.insert(outpoint.clone());
+            }
+        }
+        (receivers.len() <= limit).then_some((receivers, outpoints))
+    }
+
+    /// Returns whether these exact bounds were previously committed as a history batch.
+    pub fn recorded_history_batch(&self, account: AccountId, range: &Range<BlockHeight>) -> Result<bool, Error> {
+        Ok(self.accounts.get(account).ok_or(Error::AccountUnknown(account))?.recorded_history_batch(range))
+    }
+
+    /// Returns whether every block in the range is recorded as scanned.
+    pub fn has_contiguous_scanned_range(&self, range: Range<BlockHeight>) -> bool {
+        !range.is_empty() && self.contiguous_scan_end(range.start) >= range.end
+    }
+
+    /// Records an earlier recovery birthday after a verified shielded prefix scan. Callers must
+    /// stage the scan and this change together, and establish any required transparent history
+    /// before committing. On error this method makes no changes.
+    pub fn record_account_history_extension(
+        &mut self,
+        account_id: AccountId,
+        prior_state: zcash_client_backend::data_api::chain::ChainState,
+        end: BlockHeight,
+    ) -> Result<(), Error> {
+        let birthday = self
+            .accounts
+            .get(account_id)
+            .ok_or(Error::AccountUnknown(account_id))?
+            .birthday();
+        let start = prior_state.block_height() + 1;
+        if start >= end || end != birthday.height()
+            || !self.has_account_index_for(account_id, start..end)
+        {
+            return Err(Error::InvalidScanRange(
+                start,
+                end,
+                "Account history extension is not fully scanned".into(),
+            ));
+        }
+        let birthday = AccountBirthday::from_parts(prior_state, birthday.recover_until());
+        self.accounts
+            .get_mut(account_id)
+            .ok_or(Error::AccountUnknown(account_id))?
+            .extend_history(birthday);
+        self.chain_state_revision = ChainStateRevision::new();
+        Ok(())
+    }
+
+    fn has_account_index_for(&self, account: AccountId, range: Range<BlockHeight>) -> bool {
+        self.has_contiguous_scanned_range(range.clone()) && self.blocks.range(range)
+            .all(|(_, block)| block.history_index_accounts.contains(&account))
+    }
+
+    fn contiguous_scan_end(&self, start: BlockHeight) -> BlockHeight {
+        let mut ranges: Vec<_> = self.scan_queue.iter().collect();
+        ranges.sort_unstable_by_key(|(start, _, _)| *start);
+        let mut end = start;
+        for &(range_start, range_end, priority) in ranges {
+            if range_end <= end {
+                continue;
+            }
+            if range_start > end || priority != ScanPriority::Scanned {
+                break;
+            }
+            end = range_end;
+        }
+        let mut expected = start;
+        for (&height, _) in self.blocks.range(start..end) {
+            if height != expected {
+                break;
+            }
+            expected = height + 1;
+        }
+        expected
+    }
+
     pub(crate) fn add_account(
         &mut self,
         account_name: &str,
@@ -643,6 +814,11 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         note: &ReceivedNote,
         target_height: TargetHeight,
     ) -> Result<bool, Error> {
+        if let Some((height, _)) = note.nullifier().and_then(|nf| self.nullifiers.get(nf))
+            && self.blocks.get(height).is_some_and(|block| !block.history_index_accounts.is_empty())
+        {
+            return Ok(true);
+        }
         let spend = self.received_note_spends.get(&note.note_id());
 
         let spent = match spend {
@@ -918,6 +1094,27 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             })
             .max())
     }
+    pub(crate) fn reconcile_indexed_spend(
+        &mut self,
+        nullifier: Option<Nullifier>,
+        account: &AccountId,
+    ) -> Result<Option<TxId>, Error> {
+        let Some(&(height, index)) = nullifier.as_ref().and_then(|nf| self.nullifiers.get(nf)) else {
+            return Ok(None);
+        };
+        let txid = *self.tx_locator.get(height, index).ok_or_else(|| Error::CorruptedData("Missing indexed shielded spend transaction".into()))?;
+        self.tx_table.put_mined(txid, height, index);
+        if self.tx_table.get_transaction(&txid).is_some_and(|entry| entry.raw().is_none()) {
+            self.transaction_data_request_queue.queue_enhancement(&txid);
+        }
+        for note in &mut self.received_notes.notes {
+            if note.txid == txid && note.account_id == *account {
+                note.is_change = true;
+            }
+        }
+        Ok(Some(txid))
+    }
+
     pub(crate) fn insert_received_sapling_note(
         &mut self,
         note_id: NoteId,

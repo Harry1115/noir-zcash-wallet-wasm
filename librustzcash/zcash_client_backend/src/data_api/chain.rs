@@ -170,11 +170,11 @@ use zcash_protocol::consensus::{self, BlockHeight};
 use zip32::Scope;
 
 use crate::{
-    data_api::{BlockMetadata, ScannedBlock, WalletWrite},
+    data_api::{BlockMetadata, NullifierQuery, ScannedBlock, WalletWrite},
     proto::compact_formats::CompactBlock,
     scan::TrialDecryptionTiming,
     scanning::{
-        ScanBlockError, ScanningKeys, SpendIdentifiers,
+        Nullifiers, ScanBlockError, ScanningKeys, SpendIdentifiers,
         compact::{BatchRunners, scan_block_with_runners},
     },
 };
@@ -723,6 +723,8 @@ where
 /// The wallet data needed to scan a batch without accessing the database.
 pub struct ScanInputs<AccountId> {
     from_height: BlockHeight,
+    history_account: Option<AccountId>,
+    complete_history: bool,
     account_ufvks: HashMap<AccountId, UnifiedFullViewingKey>,
     prior_block_metadata: Option<BlockMetadata>,
     spend_ids: SpendIdentifiers<AccountId>,
@@ -740,6 +742,8 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScanInputs<AccountId> {
     ) -> Result<Self, DbT::Error> {
         Ok(Self {
             from_height,
+            history_account: None,
+            complete_history: db.requires_complete_history_index(),
             account_ufvks: db.get_unified_full_viewing_keys()?,
             prior_block_metadata: if from_height > BlockHeight::from_u32(0) {
                 db.block_metadata(from_height - 1)?
@@ -747,10 +751,42 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScanInputs<AccountId> {
                 None
             },
             spend_ids: SpendIdentifiers::unspent(db)?,
-            is_contiguous: optimized
+            is_contiguous: optimized && !db.requires_complete_history_index()
                 && db.block_fully_scanned()?.is_some_and(|meta| from_height == meta.block_height() + 1),
             #[cfg(feature = "transparent-inputs")]
             transparent_receivers: db.get_transparent_receiver_accounts()?,
+        })
+    }
+
+    /// Captures both shielded viewing scopes and known spent nullifiers for one account.
+    pub fn read_for_account<DbT: WalletRead<AccountId = AccountId>>(
+        db: &DbT,
+        from_height: BlockHeight,
+        account: AccountId,
+    ) -> Result<Self, DbT::Error> {
+        let mut account_ufvks = db.get_unified_full_viewing_keys()?;
+        account_ufvks.retain(|id, _| *id == account);
+        let nullifiers = Nullifiers::new(
+            db.get_sapling_nullifiers(NullifierQuery::All)?.into_iter().filter(|(id, _)| *id == account).collect(),
+            #[cfg(feature = "orchard")]
+            db.get_orchard_nullifiers(NullifierQuery::All)?.into_iter().filter(|(id, _)| *id == account).collect(),
+            #[cfg(feature = "orchard")]
+            db.get_ironwood_nullifiers(NullifierQuery::All)?.into_iter().filter(|(id, _)| *id == account).collect(),
+        );
+        Ok(Self {
+            from_height,
+            history_account: Some(account),
+            complete_history: true,
+            account_ufvks,
+            prior_block_metadata: if from_height > BlockHeight::from_u32(0) { db.block_metadata(from_height - 1)? } else { None },
+            spend_ids: SpendIdentifiers::new(
+                nullifiers,
+                #[cfg(feature = "transparent-inputs")]
+                Default::default(),
+            ),
+            is_contiguous: false,
+            #[cfg(feature = "transparent-inputs")]
+            transparent_receivers: Default::default(),
         })
     }
 
@@ -761,12 +797,16 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScanInputs<AccountId> {
         db: &DbT,
         params: &impl consensus::Parameters,
     ) -> Result<bool, DbT::Error> {
-        let current = Self::read(db, self.from_height, self.is_contiguous)?;
+        let current = match self.history_account {
+            Some(account) => Self::read_for_account(db, self.from_height, account)?,
+            None => Self::read(db, self.from_height, self.is_contiguous)?,
+        };
         #[cfg(feature = "transparent-inputs")]
         if self.transparent_receivers != current.transparent_receivers {
             return Ok(false);
         }
-        Ok(self.prior_block_metadata == current.prior_block_metadata
+        Ok(self.complete_history == current.complete_history
+            && self.prior_block_metadata == current.prior_block_metadata
             && self.is_contiguous == current.is_contiguous
             && self.spend_ids == current.spend_ids
             && self.account_ufvks.len() == current.account_ufvks.len()
@@ -791,6 +831,53 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScannedBatch<AccountId> {
     /// The heights covered by the batch.
     pub fn scanned_range(&self) -> Range<BlockHeight> {
         self.summary.scanned_range()
+    }
+
+    /// Verifies that this complete scan connects to the retained chain checkpoint before applying it.
+    pub fn verify_history_checkpoint(
+        &self,
+        from_state: &ChainState,
+        expected: &ChainState,
+    ) -> Result<(), crate::scanning::ScanError> {
+        let mut sapling = from_state.final_sapling_tree().clone();
+        #[cfg(feature = "orchard")]
+        let mut orchard = from_state.final_orchard_tree().clone();
+        #[cfg(feature = "orchard")]
+        let mut ironwood = from_state.final_ironwood_tree().clone();
+        let invalid = || crate::scanning::ScanError::HistoryCheckpointMismatch { at_height: expected.block_height() };
+        for block in &self.blocks {
+            if block.history_index_accounts().is_empty() {
+                return Err(invalid());
+            }
+            for (node, _) in block.sapling().commitments() {
+                if !sapling.append(*node) {
+                    return Err(invalid());
+                }
+            }
+            #[cfg(feature = "orchard")]
+            for (node, _) in block.orchard().commitments() {
+                if !orchard.append(*node) {
+                    return Err(invalid());
+                }
+            }
+            #[cfg(feature = "orchard")]
+            for (node, _) in block.ironwood().commitments() {
+                if !ironwood.append(*node) {
+                    return Err(invalid());
+                }
+            }
+        }
+        if self.blocks.last().is_none_or(|block| {
+            block.height() != expected.block_height() || block.block_hash() != expected.block_hash()
+        }) || &sapling != expected.final_sapling_tree()
+        {
+            return Err(invalid());
+        }
+        #[cfg(feature = "orchard")]
+        if &orchard != expected.final_orchard_tree() || &ironwood != expected.final_ironwood_tree() {
+            return Err(invalid());
+        }
+        Ok(())
     }
 
     /// Applies this batch to the wallet using the chain state it was scanned against.
@@ -830,9 +917,24 @@ where
 {
     let from_height = inputs.from_height;
     assert_eq!(from_height, from_state.block_height + 1);
-    let mut prior_block_metadata = inputs.prior_block_metadata;
+    let mut prior_block_metadata = inputs.prior_block_metadata.or_else(|| inputs.complete_history.then(|| {
+        BlockMetadata::from_parts(
+            from_state.block_height(),
+            from_state.block_hash(),
+            from_state.final_sapling_tree().tree_size().try_into().ok(),
+            #[cfg(feature = "orchard")]
+            from_state.final_orchard_tree().tree_size().try_into().ok(),
+            #[cfg(feature = "orchard")]
+            from_state.final_ironwood_tree().tree_size().try_into().ok(),
+        )
+    }));
     let mut spend_ids = inputs.spend_ids.clone();
     let account_ufvks = || inputs.account_ufvks.iter().map(|(id, ufvk)| (*id, ufvk.clone()));
+    let indexed_accounts: Arc<[_]> = if inputs.complete_history {
+        inputs.account_ufvks.keys().copied().collect()
+    } else {
+        Arc::default()
+    };
     let timing = ScanTiming::start();
     let scanning_keys = if inputs.is_contiguous {
         ScanningKeys::from_account_ufvks_with_scopes(
@@ -867,7 +969,8 @@ where
         Some(limit),
         |block: CompactBlock| {
             scan_summary.scanned_range.end = block.height() + 1;
-            let scanned_block = scan_block_with_runners::<_, _, _, (), (), (), _>(
+            let history_prev_hash = (!indexed_accounts.is_empty() && block.chain_metadata.is_some()).then(|| block.prev_hash());
+            let mut scanned_block = scan_block_with_runners::<_, _, _, (), (), (), _>(
                 params,
                 block,
                 &scanning_keys,
@@ -884,6 +987,10 @@ where
                 ScanBlockError::Scan(e) => Error::Scan(e),
                 ScanBlockError::AddressLookup(e) => Error::Wallet(e),
             })?;
+            if let Some(prev_hash) = history_prev_hash {
+                scanned_block.history_index_accounts = indexed_accounts.clone();
+                scanned_block.history_prev_hash = Some(prev_hash);
+            }
 
             for wtx in &scanned_block.transactions {
                 scan_summary.spent_sapling_note_count += wtx.sapling_spends().len();

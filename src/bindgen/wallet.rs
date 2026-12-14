@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::bindgen::sign::pczt_sign_inner;
 use crate::bindgen::{Pczt as WasmPczt, ProofGenerationKey, SeedFingerprint};
 use crate::compact_block_source::{CompactBlockCdnConfig, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT};
-use crate::wallet::{DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, TransferFundingSource, TransparentHistoryMode};
+use crate::wallet::{AccountHistoryEvidenceRequest, DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, MAX_ACCOUNT_HISTORY_EVIDENCE_BYTES, TransferFundingSource, TransparentHistoryMode};
 use crate::{Error, Network, PRUNING_DEPTH, Wallet};
 
 use nonempty::NonEmpty;
@@ -109,6 +109,25 @@ fn bonsai_requote_if_insufficient(error: Error) -> Error {
         Error::InsufficientTransferFunds(_) => Error::BonsaiQuoteChanged,
         other => other,
     }
+}
+
+fn history_uint32(value: f64) -> Result<u32, Error> {
+    if !(0.0..=f64::from(u32::MAX)).contains(&value) || value.fract() != 0.0 {
+        return Err(Error::Generic("Account history heights and IDs must be unsigned 32-bit integers".into()));
+    }
+    Ok(value as u32)
+}
+
+async fn load_account_history_evidence(loader: &js_sys::Function, request: AccountHistoryEvidenceRequest) -> Result<Option<Vec<u8>>, Error> {
+    let argument = serde_wasm_bindgen::to_value(&request)?;
+    let retry = |_| Error::Generic("Transparent history evidence download failed. Retry this batch.".into());
+    let result = loader.call1(&JsValue::UNDEFINED, &argument).map_err(retry)?;
+    let result = wasm_bindgen_futures::JsFuture::from(js_sys::Promise::resolve(&result)).await.map_err(retry)?;
+    if result.is_null() {
+        return Ok(None);
+    }
+    let bytes = result.dyn_into::<js_sys::Uint8Array>().map_err(retry)?;
+    Ok((bytes.length() as usize <= MAX_ACCOUNT_HISTORY_EVIDENCE_BYTES).then(|| bytes.to_vec()))
 }
 
 #[derive(Deserialize)]
@@ -339,6 +358,31 @@ pub struct WebWallet {
     #[cfg(target_arch = "wasm32")]
     applied_sync_journal: Rc<RefCell<VecDeque<AppliedSyncJournal>>>,
 }
+
+#[wasm_bindgen(typescript_custom_section)]
+const ACCOUNT_HISTORY_TYPES: &str = r#"
+export interface AccountHistoryRange {
+    startHeight: number;
+    endHeightExclusive: number;
+}
+
+export type AccountHistoryEvidenceRequest =
+    | { kind: "block"; height: number }
+    | { kind: "transaction"; txId: string };
+
+/** Resolve null when evidence is definitively unavailable. Reject transient failures to allow retry. */
+export type AccountHistoryEvidenceLoader = (request: AccountHistoryEvidenceRequest) => Promise<Uint8Array | null>;
+
+export interface AccountHistoryCoverage {
+    birthdayHeight: number;
+    /** Beginning of contiguous verified shielded coverage, when present. */
+    startHeight: number | null;
+    endHeightExclusive: number | null;
+    compatibility: "compatible" | "needsSync" | "unverifiedSpendIndex" | "unverifiedTransparentHistory";
+    /** Verified shielded ranges. Check compatibility before attempting history extension. */
+    ranges: AccountHistoryRange[];
+}
+"#;
 
 impl WebWallet {
     #[cfg(feature = "bonsai")]
@@ -1016,6 +1060,43 @@ impl WebWallet {
                 zcash_protocol::consensus::BlockHeight::from_u32(end_height),
             )
             .await
+    }
+
+    /// Returns half-open, account-specific shielded coverage and eligibility to extend it.
+    #[wasm_bindgen(unchecked_return_type = "AccountHistoryCoverage")]
+    pub async fn get_account_history_coverage(&self, account_id: f64) -> Result<JsValue, Error> {
+        let coverage = self.inner.get_account_history_coverage(AccountId::from(history_uint32(account_id)?)).await?;
+        serde::Serialize::serialize(&coverage, &serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true))
+            .map_err(|error| Error::Generic(error.to_string()))
+    }
+
+    /// Prepends a half-open batch of at most 500 blocks, ending at the account's current birthday.
+    /// Transparent accounts need raw blocks and parent transactions from a public chain-data source.
+    /// If the transparent prefix cannot be proven empty, returns `unverifiedTransparentHistory`
+    /// with the original coverage. The loader must not call wallet methods during the batch.
+    /// Persist the resulting wallet snapshot before requesting the next adjacent batch.
+    #[wasm_bindgen(unchecked_return_type = "AccountHistoryCoverage")]
+    pub async fn extend_account_history_batch(
+        &self,
+        account_id: f64,
+        start_height: f64,
+        end_exclusive: f64,
+        #[wasm_bindgen(unchecked_optional_param_type = "AccountHistoryEvidenceLoader")] load_evidence: Option<js_sys::Function>,
+    ) -> Result<JsValue, Error> {
+        use zcash_protocol::consensus::BlockHeight;
+        let account = AccountId::from(history_uint32(account_id)?);
+        let start = BlockHeight::from_u32(history_uint32(start_height)?);
+        let end = BlockHeight::from_u32(history_uint32(end_exclusive)?);
+        let coverage = if let Some(loader) = load_evidence {
+            self.inner.extend_account_history_batch_with_evidence(
+                account, start, end,
+                Some(async |request| load_account_history_evidence(&loader, request).await),
+            ).await?
+        } else {
+            self.inner.extend_account_history_batch(account, start, end).await?
+        };
+        serde::Serialize::serialize(&coverage, &serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true))
+            .map_err(|error| Error::Generic(error.to_string()))
     }
 
     /// Find the block height closest to a given Unix timestamp

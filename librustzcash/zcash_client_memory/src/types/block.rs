@@ -1,11 +1,13 @@
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
 };
 
 use zcash_client_backend::wallet::NoteId;
 use zcash_primitives::{block::BlockHash, transaction::TxId};
 use zcash_protocol::{consensus::BlockHeight, memo::MemoBytes};
+
+use super::AccountId;
 
 /// Internal wallet representation of a Block.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,6 +15,8 @@ pub(crate) struct MemoryWalletBlock {
     pub(crate) height: BlockHeight,
     pub(crate) hash: BlockHash,
     pub(crate) block_time: u32,
+    pub(crate) history_index_accounts: BTreeSet<AccountId>,
+    pub(crate) history_prev_hash: Option<BlockHash>,
     // Just the transactions that involve an account in this wallet
     pub(crate) _transactions: HashSet<TxId>,
     pub(crate) _memos: HashMap<NoteId, MemoBytes>,
@@ -54,6 +58,8 @@ mod serialization {
                 height: block.height.into(),
                 hash: block.hash.0.to_vec(),
                 block_time: block.block_time,
+                history_index_accounts: block.history_index_accounts.into_iter().map(|id| *id).collect(),
+                history_prev_hash: block.history_prev_hash.map(|hash| hash.0.to_vec()),
                 transactions: block
                     ._transactions
                     .into_iter()
@@ -96,6 +102,8 @@ mod serialization {
                 height: block.height.into(),
                 hash: BlockHash(block.hash.try_into()?),
                 block_time: block.block_time,
+                history_index_accounts: block.history_index_accounts.into_iter().map(AccountId::from).collect(),
+                history_prev_hash: block.history_prev_hash.map(|hash| hash.try_into().map(BlockHash)).transpose()?,
                 _transactions: block
                     .transactions
                     .into_iter()
@@ -155,6 +163,8 @@ mod serialization {
                 height: 1.into(),
                 hash: BlockHash([0; 32]),
                 block_time: 2,
+                history_index_accounts: [AccountId::from(1)].into(),
+                history_prev_hash: Some(BlockHash([7; 32])),
                 _transactions: HashSet::new(),
                 _memos: HashMap::new(),
                 sapling_commitment_tree_size: Some(3),

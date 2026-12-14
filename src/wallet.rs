@@ -142,6 +142,11 @@ pub(crate) use nu8::{group_lightwalletd_endpoints, nu8_activation_height};
 
 #[cfg(feature = "bonsai")]
 pub(crate) use fund_core::validate_expiry_delta_blocks;
+
+mod account_history;
+
+pub use account_history::{AccountHistoryCoverage, AccountHistoryEvidenceRequest};
+pub(crate) use account_history::MAX_EVIDENCE_BYTES as MAX_ACCOUNT_HISTORY_EVIDENCE_BYTES;
 use fund_core::*;
 
 impl Clock for WalletClock {
@@ -1553,14 +1558,17 @@ where
     }
 
     fn block_source(&self) -> CdnFallbackBlockSource {
+        CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone(), self.block_download_options())
+    }
+
+    fn block_download_options(&self) -> BlockDownloadOptions {
         let idle_timeout = self
             .lightwalletd_timeouts
             .map_or(DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT, |timeouts| timeouts.stream_idle);
-        let options = BlockDownloadOptions {
+        BlockDownloadOptions {
             idle_timeout,
             failover: self.lightwalletd_fallback.is_some(),
-        };
-        CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone(), options)
+        }
     }
 
     fn lightwalletd_candidates(&self, preferred: usize) -> impl Iterator<Item = (usize, CompactTxStreamerClient<T>)> {
@@ -2946,7 +2954,7 @@ where
                 let anchor_height = chunk_start - 1;
                 let expected_successor = successor_hash.filter(|_| chunk_end == range.end);
                 let download_end = chunk_end + u32::from(expected_successor.is_some());
-                let historical = self.download_historical_rescan(chunk_start, download_end, chain_tip).await?;
+                let historical = self.download_historical_rescan(chunk_start, download_end, chain_tip, true).await?;
                 let (chain_state, mut blocks, roots) = if let Some((state, blocks, roots)) = historical {
                     (state, blocks, Some(roots))
                 } else {
@@ -3038,6 +3046,7 @@ where
         start: BlockHeight,
         end: BlockHeight,
         tip: BlockHeight,
+        advance_predecessor: bool,
     ) -> Result<
         Option<(
             zcash_client_backend::data_api::chain::ChainState,
@@ -3050,7 +3059,9 @@ where
             return Ok(None);
         };
         let mut session = SyncLockWait::new("cdn_session", "mutex", "download_historical_rescan").acquired(history.lock().await);
-        session.prefetch = None;
+        if advance_predecessor {
+            session.prefetch = None;
+        }
         if !self.load_historical_source(config, &mut session).await {
             return Ok(None);
         }
@@ -3065,11 +3076,13 @@ where
                 .map_err(historical_data_error)?;
             let (tree, blocks, _) = source.download(start..end, None).await.map_err(historical_data_error)?;
             let state = tree.to_chain_state()?;
-            source.set_predecessor(
-                FrontierUpdate::new(&tree, &blocks)
-                    .and_then(FrontierUpdate::finish)
-                    .map_err(historical_data_error)?,
-            );
+            if advance_predecessor {
+                source.set_predecessor(
+                    FrontierUpdate::new(&tree, &blocks)
+                        .and_then(FrontierUpdate::finish)
+                        .map_err(historical_data_error)?,
+                );
+            }
             Ok::<_, Error>((state, blocks, roots))
         }
         .await;
@@ -3077,7 +3090,9 @@ where
             Ok(batch) => Ok(Some(batch)),
             Err(error) => {
                 tracing::warn!("Ending historical CDN range download: {error}");
-                session.disabled = true;
+                if advance_predecessor {
+                    session.disabled = true;
+                }
                 Ok(None)
             }
         }

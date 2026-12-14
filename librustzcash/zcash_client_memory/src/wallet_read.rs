@@ -231,6 +231,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
 }
 
 impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
+    fn requires_complete_history_index(&self) -> bool {
+        true
+    }
     type Error = Error;
     type AccountId = AccountId;
     type Account = Account;

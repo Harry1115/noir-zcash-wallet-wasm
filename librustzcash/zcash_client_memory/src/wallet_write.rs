@@ -167,6 +167,8 @@ fn apply_scanned_tree<H: Hashable + Clone + PartialEq, const DEPTH: u8, const SH
 /// earlier pass associated with the block is kept unless the new pass provides a better answer.
 fn merge_block_associations(existing: &MemoryWalletBlock, mut refreshed: MemoryWalletBlock) -> MemoryWalletBlock {
     if existing.hash == refreshed.hash {
+        refreshed.history_index_accounts.clone_from(&existing.history_index_accounts);
+        refreshed.history_prev_hash = existing.history_prev_hash;
         refreshed._transactions.extend(existing._transactions.iter().copied());
         for (note_id, memo) in &existing._memos {
             refreshed._memos.entry(*note_id).or_insert_with(|| memo.clone());
@@ -278,7 +280,11 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         #[cfg(feature = "orchard")]
         let mut ironwood_checkpoints = BTreeMap::new();
         let mut note_positions = vec![];
+        let mut history_index = vec![];
         for block in blocks.into_iter() {
+            if let Some(parent) = block.history_prev_hash() {
+                history_index.push((block.height(), parent, block.history_index_accounts().to_vec()));
+            }
             let mut transactions = HashMap::new();
             let mut memos = HashMap::new();
             if last_scanned_height
@@ -287,6 +293,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             {
                 return Err(Error::NonSequentialBlocks);
             }
+
+            self.insert_sapling_nullifier_map(block.height(), block.sapling().nullifier_map())?;
+            #[cfg(feature = "orchard")]
+            self.insert_orchard_nullifier_map(block.height(), block.orchard().nullifier_map())?;
+            #[cfg(feature = "orchard")]
+            self.insert_ironwood_nullifier_map(block.height(), block.ironwood().nullifier_map())?;
 
             for transaction in block.transactions().iter() {
                 let txid = transaction.txid();
@@ -307,16 +319,19 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                         txid
                     );
                     self.mark_sapling_note_spent(*spend.nf(), txid)?;
+                    self.nullifiers.insert(block.height(), u32::from(transaction.block_index()), Nullifier::Sapling(*spend.nf()));
                 }
 
                 // Mark the Orchard nullifiers of the spent notes as spent in the `orchard_spends` map.
                 #[cfg(feature = "orchard")]
                 for spend in transaction.orchard_spends() {
                     self.mark_orchard_note_spent(*spend.nf(), txid)?;
+                    self.nullifiers.insert(block.height(), u32::from(transaction.block_index()), Nullifier::Orchard(*spend.nf()));
                 }
                 #[cfg(feature = "orchard")]
                 for spend in transaction.ironwood_spends() {
                     self.mark_ironwood_note_spent(*spend.nf(), txid)?;
+                    self.nullifiers.insert(block.height(), u32::from(transaction.block_index()), Nullifier::Ironwood(*spend.nf()));
                 }
 
                 for output in transaction.sapling_outputs() {
@@ -332,11 +347,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     }
                     // Check whether this note was spent in a later block range that
                     // we previously scanned.
-                    let spent_in = output
-                        .nf()
-                        .and_then(|nf| self.nullifiers.get(&Nullifier::Sapling(*nf)))
-                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
-                        .copied();
+                    let spent_in = self.reconcile_indexed_spend(output.nf().copied().map(Nullifier::Sapling), output.account_id())?;
 
                     self.insert_received_sapling_note(note_id, output, spent_in);
                 }
@@ -355,11 +366,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     }
                     // Check whether this note was spent in a later block range that
                     // we previously scanned.
-                    let spent_in = output
-                        .nf()
-                        .and_then(|nf| self.nullifiers.get(&Nullifier::Orchard(*nf)))
-                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
-                        .copied();
+                    let spent_in = self.reconcile_indexed_spend(output.nf().copied().map(Nullifier::Orchard), output.account_id())?;
 
                     self.insert_received_orchard_note(note_id, output, spent_in)
                 }
@@ -375,11 +382,7 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                     if let Some(memo) = self.get_stored_memo(note_id) {
                         memos.insert(note_id, memo);
                     }
-                    let spent_in = output
-                        .nf()
-                        .and_then(|nf| self.nullifiers.get(&Nullifier::Ironwood(*nf)))
-                        .and_then(|(height, tx_idx)| self.tx_locator.get(*height, *tx_idx))
-                        .copied();
+                    let spent_in = self.reconcile_indexed_spend(output.nf().copied().map(Nullifier::Ironwood), output.account_id())?;
 
                     self.insert_received_ironwood_note(note_id, output, spent_in)
                 }
@@ -387,12 +390,6 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 transactions.insert(txid, transaction.clone());
             }
 
-            // Insert the new nullifiers from this block into the nullifier map
-            self.insert_sapling_nullifier_map(block.height(), block.sapling().nullifier_map())?;
-            #[cfg(feature = "orchard")]
-            self.insert_orchard_nullifier_map(block.height(), block.orchard().nullifier_map())?;
-            #[cfg(feature = "orchard")]
-            self.insert_ironwood_nullifier_map(block.height(), block.ironwood().nullifier_map())?;
             note_positions.extend(block.transactions().iter().flat_map(|wtx| {
                 let iter = wtx
                     .sapling_outputs()
@@ -415,6 +412,8 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             }));
 
             let memory_block = MemoryWalletBlock {
+                history_index_accounts: Default::default(),
+                history_prev_hash: None,
                 height: block.height(),
                 hash: block.block_hash(),
                 block_time: block.block_time(),
@@ -535,6 +534,11 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 },
                 &note_positions,
             )?;
+            for (height, parent, accounts) in history_index {
+                let block = self.blocks.get_mut(&height).expect("block inserted during scan");
+                block.history_prev_hash = Some(parent);
+                block.history_index_accounts.extend(accounts);
+            }
             merge_span.record("complete", true);
             drop(merge_scope);
 
@@ -2081,6 +2085,8 @@ mod tests {
 
     fn empty_block(height: BlockHeight) -> MemoryWalletBlock {
         MemoryWalletBlock {
+            history_index_accounts: Default::default(),
+            history_prev_hash: None,
             height,
             hash: BlockHash([0; 32]),
             block_time: 0,
@@ -2195,6 +2201,8 @@ mod tests {
 
         let height = BlockHeight::from_u32(10);
         let block = |transactions: Vec<TxId>, memos: Vec<(NoteId, MemoBytes)>| MemoryWalletBlock {
+            history_index_accounts: Default::default(),
+            history_prev_hash: None,
             height,
             hash: zcash_primitives::block::BlockHash([1; 32]),
             block_time: 0,

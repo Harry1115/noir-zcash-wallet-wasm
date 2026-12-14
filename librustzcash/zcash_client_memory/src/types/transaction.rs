@@ -53,10 +53,10 @@ pub(crate) struct TransactionEntry {
     pub(crate) pq_submission: PqSubmission,
 }
 impl TransactionEntry {
-    pub fn new_from_tx_meta(tx_meta: WalletTx<AccountId>, height: BlockHeight) -> Self {
+    fn new_mined(height: BlockHeight, index: u32) -> Self {
         Self {
             tx_status: TransactionStatus::Mined(height),
-            tx_index: Some(u32::from(tx_meta.block_index())),
+            tx_index: Some(index),
             block: Some(height),
             expiry_height: None,
             raw: None,
@@ -136,14 +136,20 @@ impl TransactionTable {
     /// Inserts information about a MINED transaction that was observed to
     /// contain a note related to this wallet
     pub(crate) fn put_tx_meta(&mut self, tx_meta: WalletTx<AccountId>, height: BlockHeight) {
-        match self.0.entry(tx_meta.txid()) {
+        self.put_mined(tx_meta.txid(), height, u32::from(tx_meta.block_index()));
+    }
+
+    pub(crate) fn put_mined(&mut self, txid: TxId, height: BlockHeight, index: u32) {
+        match self.0.entry(txid) {
             Entry::Occupied(mut entry) => {
-                entry.get_mut().tx_index = Some(u32::from(tx_meta.block_index()));
-                entry.get_mut().tx_status = TransactionStatus::Mined(height);
-                entry.get_mut().pq_submission = PqSubmission::Retained;
+                let entry = entry.get_mut();
+                entry.block = Some(height);
+                entry.tx_index = Some(index);
+                entry.tx_status = TransactionStatus::Mined(height);
+                entry.pq_submission = PqSubmission::Retained;
             }
             Entry::Vacant(entry) => {
-                entry.insert(TransactionEntry::new_from_tx_meta(tx_meta, height));
+                entry.insert(TransactionEntry::new_mined(height, index));
             }
         }
     }

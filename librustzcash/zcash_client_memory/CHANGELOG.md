@@ -5,6 +5,7 @@
 ### Added
 
 - `zcash_client_memory::MemoryWalletDb::is_local_pq_change`.
+- `MemoryWalletDb::{account_history_coverage, has_contiguous_scanned_range, record_account_history_extension}`.
 - `zcash_client_memory::voting::{VotingSnapshotNote, VotingSnapshotNotes, VotingSnapshot}`.
 - `MemoryWalletDb::{voting_snapshot_notes, voting_snapshot}` with the `orchard` feature.
 - `MemoryWalletDb::transaction_data_requests_with_history_kinds` identifies the

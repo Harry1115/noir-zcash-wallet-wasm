@@ -91,6 +91,7 @@ message Account {
   repeated InternalAddressRecord internal_addresses = 12; // map from internal child index to transparent change address
   repeated InternalAddressDiscoveryRecord internal_address_discovery = 13; // recovery lookahead and successful history-query cursors; not address reservations
   repeated BonsaiReceiver bonsai_receivers = 14;
+  repeated uint32 history_batch_ends = 15;
 }
 
 message BonsaiReceiver {
@@ -169,6 +170,8 @@ message WalletBlock {
   optional uint32 orchard_action_count = 9; // the number of Orchard actions in this block
   optional uint32 ironwood_commitment_tree_size = 10; // the size of the Ironwood note commitment tree as of the end of this block
   optional uint32 ironwood_action_count = 11; // the number of Ironwood actions in this block
+  repeated uint32 history_index_accounts = 12;
+  optional bytes history_prev_hash = 13;
 }
 
 message TransactionEntry {

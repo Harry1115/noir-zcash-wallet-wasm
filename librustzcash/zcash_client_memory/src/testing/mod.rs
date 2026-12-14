@@ -36,6 +36,9 @@ pub mod pool;
 #[cfg(all(test, feature = "orchard"))]
 mod account;
 
+#[cfg(feature = "unstable")]
+mod account_history;
+
 #[cfg(all(test, feature = "orchard"))]
 mod subtree_roots;
 

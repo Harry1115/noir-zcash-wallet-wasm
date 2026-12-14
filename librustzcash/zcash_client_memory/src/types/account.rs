@@ -266,6 +266,7 @@ pub struct Account {
     kind: AccountSource,
     viewing_key: UnifiedFullViewingKey,
     birthday: AccountBirthday,
+    history_batch_ends: Vec<BlockHeight>,
     /// Stores diversified Unified Addresses that have been generated from accounts in the wallet.
     addresses: BTreeMap<DiversifierIndex, UnifiedAddress>,
     pub(crate) ephemeral_addresses: BTreeMap<u32, EphemeralAddress>, // NonHardenedChildIndex (< 1 << 31)
@@ -287,6 +288,7 @@ impl PartialEq for Account {
                     .viewing_key
                     .encode(&zcash_protocol::consensus::MainNetwork)
             && self.birthday == other.birthday
+            && self.history_batch_ends == other.history_batch_ends
             && self.addresses == other.addresses
             && self.ephemeral_addresses == other.ephemeral_addresses
             && self.internal_addresses == other.internal_addresses
@@ -314,6 +316,7 @@ impl Account {
             kind,
             viewing_key,
             birthday,
+            history_batch_ends: Vec::new(),
             ephemeral_addresses: BTreeMap::new(),
             internal_addresses: BTreeMap::new(),
             internal_address_discovery: BTreeMap::new(),
@@ -375,6 +378,18 @@ impl Account {
 
     pub(crate) fn birthday(&self) -> &AccountBirthday {
         &self.birthday
+    }
+
+    pub(crate) fn extend_history(&mut self, birthday: AccountBirthday) {
+        self.history_batch_ends.push(self.birthday.height());
+        self.birthday = birthday;
+    }
+
+    pub(crate) fn recorded_history_batch(&self, range: &std::ops::Range<BlockHeight>) -> bool {
+        std::iter::once(self.birthday.height())
+            .chain(self.history_batch_ends.iter().rev().copied())
+            .zip(self.history_batch_ends.iter().rev().copied())
+            .any(|(start, end)| (start..end) == *range)
     }
 
     pub(crate) fn current_address(&self) -> Result<(UnifiedAddress, DiversifierIndex), Error> {
@@ -908,6 +923,7 @@ mod serialization {
                     .encode(&EncodingParams)
                     .expect("wallet account UFVK must be encodable"),
                 birthday: Some(acc.birthday().clone().try_into().unwrap()),
+                history_batch_ends: acc.history_batch_ends.iter().copied().map(Into::into).collect(),
                 addresses: acc
                     .addresses()
                     .iter()
@@ -1010,6 +1026,7 @@ mod serialization {
                 },
                 viewing_key,
                 birthday: read_optional!(acc, birthday)?.try_into()?,
+                history_batch_ends: acc.history_batch_ends.into_iter().map(BlockHeight::from).collect(),
                 addresses: acc
                     .addresses
                     .into_iter()

@@ -14,15 +14,16 @@ use prost::Message;
 use tonic::{
     body::Body,
     codec::{EncodeBody, EncodeBuf, Encoder},
-    codegen::{BoxFuture, http},
+    codegen::{Body as HttpBody, BoxFuture, http},
 };
 use transparent::{
     address::Script,
     bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
 };
+use zcash_address::unified::{Container, Encoding, Fvk, Ufvk, Uitem};
 use zcash_client_backend::{
     data_api::{
-        AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletWrite,
+        Account, AccountBirthday, AccountPurpose, TransactionDataRequest, WalletCommitmentTrees, WalletRead, WalletWrite,
         chain::{ChainState, CommitmentTreeRoot},
         scanning::ScanPriority,
     },
@@ -32,9 +33,9 @@ use zcash_client_backend::{
     },
 };
 use zcash_client_memory::MemoryWalletDb;
-use zcash_keys::keys::{UnifiedSpendingKey, transparent::{IncomingViewingKey, NonHardenedChildIndex}};
+use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey, transparent::{IncomingViewingKey, NonHardenedChildIndex}};
 use zcash_primitives::{
-    block::BlockHash,
+    block::{BlockHash, BlockHeaderData},
     transaction::{Transaction, TransactionData, TxVersion},
 };
 use zcash_protocol::{
@@ -42,7 +43,7 @@ use zcash_protocol::{
     value::Zatoshis,
 };
 
-use super::{TransparentHistoryMode, TransparentHistoryState, Wallet};
+use super::{AccountHistoryEvidenceRequest, TransparentHistoryMode, TransparentHistoryState, Wallet};
 use crate::Network;
 
 const BIRTHDAY: BlockHeight = BlockHeight::from_u32(3_000_000);
@@ -59,7 +60,7 @@ impl<M: Message + Send + 'static> Encoder for MessageEncoder<M> {
     }
 }
 
-type Replies = Arc<Mutex<VecDeque<(&'static str, Body)>>>;
+type Replies = Arc<Mutex<VecDeque<(&'static str, Body, Option<service::BlockRange>)>>>;
 
 #[derive(Clone, Default)]
 pub(super) struct HistoryRpc(Replies, Arc<Mutex<Vec<service::GetSubtreeRootsArg>>>, Arc<std::sync::atomic::AtomicUsize>);
@@ -71,12 +72,22 @@ fn response_body<M: Message + Send + 'static>(stream: impl futures_util::Stream<
 impl HistoryRpc {
     pub(super) fn reply<M: Message + Send + 'static>(&self, path: &'static str, messages: Vec<M>) {
         let body = response_body(futures_util::stream::iter(messages.into_iter().map(Ok)));
-        self.0.lock().unwrap().push_back((path, body));
+        self.0.lock().unwrap().push_back((path, body, None));
+    }
+
+    fn reply_exact_block_range(&self, start: BlockHeight, end_exclusive: BlockHeight, blocks: Vec<CompactBlock>) {
+        let range = service::BlockRange {
+            start: Some(service::BlockId { height: start.into(), hash: vec![] }),
+            end: Some(service::BlockId { height: (end_exclusive - 1).into(), hash: vec![] }),
+            pool_types: vec![],
+        };
+        let body = response_body(futures_util::stream::iter(blocks.into_iter().map(Ok)));
+        self.0.lock().unwrap().push_back(("/GetBlockRange", body, Some(range)));
     }
 
     fn fail<M: Message + Send + 'static>(&self, path: &'static str, status: tonic::Status) {
         let body = response_body(futures_util::stream::iter([Err::<M, _>(status)]));
-        self.0.lock().unwrap().push_back((path, body));
+        self.0.lock().unwrap().push_back((path, body, None));
     }
 
     fn pending(&self, path: &'static str) -> tokio::sync::mpsc::Sender<Result<service::RawTransaction, tonic::Status>> {
@@ -88,7 +99,7 @@ impl HistoryRpc {
         self.0
             .lock()
             .unwrap()
-            .push_back((path, response_body(tonic::codegen::tokio_stream::wrappers::ReceiverStream::new(receiver))));
+            .push_back((path, response_body(tonic::codegen::tokio_stream::wrappers::ReceiverStream::new(receiver)), None));
         sender
     }
 }
@@ -104,12 +115,12 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
 
     fn call(&mut self, request: http::Request<Body>) -> Self::Future {
         self.2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (path, body) = self
+        let (path, body, expected_range) = self
             .0
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| ("/GetTaddressTxids", response_body::<service::RawTransaction>(futures_util::stream::empty())));
+            .unwrap_or_else(|| ("/GetTaddressTxids", response_body::<service::RawTransaction>(futures_util::stream::empty()), None));
         assert!(request.uri().path().ends_with(path), "unexpected RPC: {}", request.uri());
         let subtree_requests = Arc::clone(&self.1);
         Box::pin(async move {
@@ -124,6 +135,13 @@ impl tonic::client::GrpcService<Body> for HistoryRpc {
                 // A single uncompressed unary request follows the five-byte gRPC header.
                 let args = service::GetSubtreeRootsArg::decode(&message[5..]).unwrap();
                 subtree_requests.lock().unwrap().push(args);
+            } else if let Some(expected_range) = expected_range {
+                let mut body = std::pin::pin!(request.into_body());
+                let frame = std::future::poll_fn(|context| body.as_mut().poll_frame(context)).await
+                    .unwrap().unwrap().into_data().unwrap();
+                assert_eq!(frame[0], 0);
+                assert_eq!(u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize, frame.len() - 5);
+                assert_eq!(service::BlockRange::decode(&frame[5..]).unwrap(), expected_range);
             }
             Ok(http::Response::builder().header("content-type", "application/grpc").body(body).unwrap())
         })
@@ -1327,6 +1345,7 @@ fn cdn_history_scans_and_replays_then_syncs_the_rpc_tail() {
                     for version in [2, 3] {
                         check_cdn_history_and_rpc_tail(version).await;
                     }
+                    check_account_history_cdn_v3_and_fallback().await;
                 });
         })
         .unwrap()
@@ -1502,6 +1521,347 @@ async fn check_cdn_history_and_rpc_tail(version: u8) {
         assert!(Box::pin(wallet.prepare_historical_batch(2, false, true, None)).await.unwrap().is_none());
         assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 2).unwrap(), None);
         assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
+    }
+}
+
+fn shielded_history_key(network: &Network, seed_byte: u8) -> UnifiedFullViewingKey {
+    let key = UnifiedSpendingKey::from_seed(network, &[seed_byte; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    let (network_type, revision, key) = Ufvk::decode(&key.encode(network).unwrap()).unwrap();
+    let shielded_items = key.items().into_iter()
+        .filter(|item| matches!(item, Fvk::Sapling(_) | Fvk::Orchard(_)))
+        .map(Uitem::Data)
+        .collect();
+    let encoded = Ufvk::try_from_items(revision, shielded_items).unwrap().encode(&network_type);
+    UnifiedFullViewingKey::decode(network, &encoded).unwrap()
+}
+
+fn import_shielded_history_account(db: &mut MemoryWalletDb<Network>, network: &Network, seed_byte: u8) -> <MemoryWalletDb<Network> as WalletRead>::AccountId {
+    db.import_account_ufvk(
+        "synthetic shielded history test",
+        &shielded_history_key(network, seed_byte),
+        &AccountBirthday::from_parts(ChainState::empty(BIRTHDAY - 1, BlockHash([0; 32])), None),
+        AccountPurpose::ViewOnly,
+        None,
+    ).unwrap().id()
+}
+
+async fn shielded_history_fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, <MemoryWalletDb<Network> as WalletRead>::AccountId) {
+    let (wallet, _, _) = fixture();
+    let mut db = MemoryWalletDb::new(wallet.network, 100);
+    let account = import_shielded_history_account(&mut db, &wallet.network, 42);
+    db.update_chain_tip(TIP).unwrap();
+    *wallet.db.write().await = db;
+    (wallet, account)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn check_account_history_cdn_v3_and_fallback() {
+    use crate::compact_block_source::CompactBlockCdnConfig;
+
+    for corrupt in [false, true] {
+        let (mut wallet, _, _) = fixture();
+        let rpc = HistoryRpc::default();
+        wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+        let birthday = BIRTHDAY + 4;
+        let checkpoint = birthday - 1;
+        let anchor_for = |height: BlockHeight| empty_range_anchor(height, (height - BIRTHDAY + 1) as u8);
+        let blocks_for = |range: std::ops::Range<u32>| range.map(|offset| empty_range_block(BIRTHDAY + offset, offset as u8 + 1, offset as u8)).collect();
+        let mut db = MemoryWalletDb::new(wallet.network, 100);
+        let account = db.import_account_ufvk(
+            "synthetic checkpoint account",
+            &shielded_history_key(&wallet.network, 42),
+            &AccountBirthday::from_parts(ChainState::empty(checkpoint, BlockHash([4; 32])), None),
+            AccountPurpose::ViewOnly,
+            None,
+        ).unwrap().id();
+        db.update_chain_tip(TIP).unwrap();
+        *wallet.db.write().await = db;
+        rpc.reply("/GetTreeState", vec![anchor_for(checkpoint)]);
+        rpc.reply("/GetBlockRange", blocks_for(4..TIP - BIRTHDAY + 1));
+        wallet.rescan_range(birthday, TIP + 1).await.unwrap();
+
+        let dataset = if corrupt { "v3/corrupt" } else { "v3" };
+        wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(
+            format!("https://history.fixture.invalid/compact-blocks/{dataset}"), None, None, None,
+        ).unwrap());
+        if corrupt {
+            rpc.reply("/GetTreeState", vec![anchor_for(BIRTHDAY)]);
+            rpc.reply_exact_block_range(BIRTHDAY + 1, birthday, blocks_for(1..4));
+        }
+        let requests = rpc.2.load(std::sync::atomic::Ordering::Relaxed);
+        let result = wallet.extend_account_history_batch(account, BIRTHDAY + 1, birthday).await.unwrap();
+        assert_eq!(result.start_height, Some((BIRTHDAY + 1).into()));
+        assert_eq!(result.end_height_exclusive, Some((TIP + 1).into()));
+        assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed) - requests, if corrupt { 2 } else { 0 });
+        assert!(rpc.0.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn account_history_batches_preserve_other_accounts_and_commit_only_verified_prefixes() {
+    use super::account_history::AccountHistoryCompatibility::{Compatible, NeedsSync};
+
+    let (mut wallet, selected) = shielded_history_fixture().await;
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let other = import_shielded_history_account(&mut *wallet.db.write().await, &wallet.network, 43);
+    let receivers = std::collections::BTreeMap::from([(7, String::from("bonsai-fixture"))]);
+    wallet.db.write().await.put_bonsai_receivers(selected, receivers.clone()).unwrap();
+    assert_eq!(wallet.get_account_history_coverage(selected).await.unwrap().compatibility, NeedsSync);
+    assert!(wallet.extend_account_history_batch(selected, BIRTHDAY - 2, BIRTHDAY).await.is_err());
+
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    let suffix = (0..=(TIP - BIRTHDAY)).map(|offset| {
+        let parent = u8::try_from(offset).unwrap();
+        empty_range_block(BIRTHDAY + offset, parent + 1, parent)
+    }).collect();
+    rpc.reply("/GetBlockRange", suffix);
+    wallet.rescan_range(BIRTHDAY, TIP + 1).await.unwrap();
+    let other_coverage = wallet.get_account_history_coverage(other).await.unwrap();
+    assert_eq!(other_coverage.compatibility, Compatible);
+    assert!(wallet.extend_account_history_batch(selected, BIRTHDAY - 2, BIRTHDAY - 1).await.is_err());
+
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 3, 20)]);
+    rpc.reply_exact_block_range(BIRTHDAY - 2, BIRTHDAY, vec![empty_range_block(BIRTHDAY - 2, 21, 20), empty_range_block(BIRTHDAY - 1, 0, 21)]);
+    let first = wallet.extend_account_history_batch(selected, BIRTHDAY - 2, BIRTHDAY).await.unwrap();
+    assert_eq!(first.start_height, Some((BIRTHDAY - 2).into()));
+    assert_eq!(first.end_height_exclusive, Some((TIP + 1).into()));
+
+    let before = wallet.db_to_bytes().await.unwrap();
+    let earlier_block = empty_range_block(BIRTHDAY - 4, 18, 17);
+    let mut invalid = empty_range_block(BIRTHDAY - 3, 20, 18);
+    invalid.chain_metadata.as_mut().unwrap().sapling_commitment_tree_size = 1;
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 5, 17)]);
+    rpc.reply_exact_block_range(BIRTHDAY - 4, BIRTHDAY - 2, vec![earlier_block.clone(), invalid]);
+    assert!(wallet.extend_account_history_batch(selected, BIRTHDAY - 4, BIRTHDAY - 2).await.is_err());
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
+
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 5, 17)]);
+    rpc.reply_exact_block_range(BIRTHDAY - 4, BIRTHDAY - 2, vec![earlier_block, empty_range_block(BIRTHDAY - 3, 20, 18)]);
+    let second = wallet.extend_account_history_batch(selected, BIRTHDAY - 4, BIRTHDAY - 2).await.unwrap();
+    assert_eq!(second.start_height, Some((BIRTHDAY - 4).into()));
+    assert_eq!(wallet.get_account_history_coverage(other).await.unwrap(), other_coverage);
+    assert!(rpc.0.lock().unwrap().is_empty());
+
+    let bytes = wallet.db_to_bytes().await.unwrap();
+    *wallet.db.write().await = MemoryWalletDb::decode_new(bytes.as_slice(), wallet.network, 100).unwrap();
+    assert_eq!(wallet.get_account_history_coverage(selected).await.unwrap(), second);
+    assert_eq!(wallet.db.read().await.bonsai_receivers(selected).unwrap(), &receivers);
+    assert_eq!(wallet.extend_account_history_batch(selected, BIRTHDAY - 2, BIRTHDAY).await.unwrap(), second);
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn account_history_rejects_snapshots_without_spend_index_evidence() {
+    use super::account_history::AccountHistoryCompatibility::UnverifiedSpendIndex;
+
+    let (mut wallet, account) = shielded_history_fixture().await;
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let suffix = (0..=(TIP - BIRTHDAY))
+        .map(|offset| {
+            let parent = u8::try_from(offset).unwrap();
+            let mut block = empty_range_block(BIRTHDAY + offset, parent + 1, parent);
+            block.chain_metadata = None;
+            block
+        })
+        .collect();
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 0)]);
+    rpc.reply("/GetBlockRange", suffix);
+    wallet.rescan_range(BIRTHDAY, TIP + 1).await.unwrap();
+    assert!(wallet.db.read().await.suggest_scan_ranges().unwrap().is_empty());
+
+    let bytes = wallet.db_to_bytes().await.unwrap();
+    *wallet.db.write().await = MemoryWalletDb::decode_new(bytes.as_slice(), wallet.network, 100).unwrap();
+    let coverage = wallet.get_account_history_coverage(account).await.unwrap();
+    assert_eq!(coverage.compatibility, UnverifiedSpendIndex);
+    assert_eq!(coverage.start_height, None);
+    assert!(coverage.ranges.is_empty());
+    let error = wallet.extend_account_history_batch(account, BIRTHDAY - 1, BIRTHDAY).await.unwrap_err();
+    assert!(error.to_string().contains("verified spend index"));
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), bytes);
+}
+
+const HISTORY_SEED_PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+fn history_evidence_transaction(input: OutPoint, script_sig: Script, recipient: transparent::address::TransparentAddress) -> Transaction {
+    TransactionData::from_parts(
+        TxVersion::V5,
+        BranchId::for_height(&Network::MainNetwork, BIRTHDAY - 1),
+        0,
+        BIRTHDAY - 1,
+        Some(Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(input, script_sig, u32::MAX)],
+            vec![TxOut::new(Zatoshis::const_from_u64(70_000), recipient.script().into())],
+            Authorized,
+        )),
+        None, None, None,
+    ).unwrap().freeze().unwrap()
+}
+
+fn history_evidence_block(recipient: transparent::address::TransparentAddress, spend: Option<Transaction>, parent: u8) -> (CompactBlock, Vec<u8>) {
+    use sha2::{Digest, Sha256};
+
+    let height = BIRTHDAY - 1;
+    let mut script = vec![3];
+    script.extend_from_slice(&u32::from(height).to_le_bytes()[..3]);
+    let coinbase = history_evidence_transaction(OutPoint::NULL, Script(zcash_script::script::Code(script)), recipient);
+    let merkle_root = if let Some(spend) = &spend {
+        let leaf_pair = [coinbase.txid().as_ref().as_slice(), spend.txid().as_ref().as_slice()].concat();
+        Sha256::digest(Sha256::digest(leaf_pair)).into()
+    } else {
+        *coinbase.txid().as_ref()
+    };
+    let header = BlockHeaderData {
+        version: 4,
+        prev_block: BlockHash([parent; 32]),
+        merkle_root,
+        final_sapling_root: [0; 32],
+        time: 0,
+        bits: 0,
+        nonce: [0; 32],
+        solution: vec![],
+    }.freeze().unwrap();
+    let mut raw = Vec::new();
+    header.write(&mut raw).unwrap();
+    raw.push(if spend.is_some() { 2 } else { 1 });
+    coinbase.write(&mut raw).unwrap();
+    if let Some(spend) = spend {
+        spend.write(&mut raw).unwrap();
+    }
+    let mut compact = empty_range_block(height, 0, 20);
+    compact.hash = header.hash().0.to_vec();
+    (compact, raw)
+}
+
+async fn unified_history_suffix(prefix: &CompactBlock) -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, HistoryRpc, <MemoryWalletDb<Network> as WalletRead>::AccountId) {
+    let (mut wallet, _, _) = fixture();
+    *wallet.db.write().await = MemoryWalletDb::new(wallet.network, 100);
+    let rpc = HistoryRpc::default();
+    wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
+    let mut anchor = empty_range_anchor(BIRTHDAY - 1, 0);
+    anchor.hash = prefix.hash().to_string();
+    rpc.reply("/GetTreeState", vec![anchor.clone()]);
+    let account = wallet.create_account("synthetic unified history", HISTORY_SEED_PHRASE, "", 0, Some(BIRTHDAY.into()), None).await.unwrap();
+    wallet.db.write().await.update_chain_tip(TIP).unwrap();
+    let suffix = (0..=(TIP - BIRTHDAY)).map(|offset| {
+        let parent = u8::try_from(offset).unwrap();
+        let mut block = empty_range_block(BIRTHDAY + offset, parent + 1, parent);
+        if offset == 0 {
+            block.prev_hash = prefix.hash.clone();
+        }
+        block
+    }).collect();
+    rpc.reply("/GetTreeState", vec![anchor]);
+    rpc.reply("/GetBlockRange", suffix);
+    wallet.rescan_range(BIRTHDAY, TIP + 1).await.unwrap();
+    (wallet, rpc, account)
+}
+
+fn unified_prefix_reply(rpc: &HistoryRpc, prefix: &CompactBlock) {
+    rpc.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 2, 20)]);
+    rpc.reply_exact_block_range(BIRTHDAY - 1, BIRTHDAY, vec![prefix.clone()]);
+}
+
+#[tokio::test]
+async fn account_history_accepts_seed_derived_unified_account_with_verified_empty_transparent_prefix() {
+    use super::account_history::AccountHistoryCompatibility::{Compatible, UnverifiedTransparentHistory};
+
+    let unrelated = transparent::address::TransparentAddress::PublicKeyHash([91; 20]);
+    let (prefix, raw) = history_evidence_block(unrelated, None, 20);
+    let (wallet, rpc, account) = unified_history_suffix(&prefix).await;
+    let before = wallet.db_to_bytes().await.unwrap();
+    assert_eq!(wallet.get_account_history_coverage(account).await.unwrap().compatibility, Compatible);
+    let refusal = wallet.extend_account_history_batch(account, BIRTHDAY - 1, BIRTHDAY).await.unwrap();
+    assert_eq!(refusal.compatibility, UnverifiedTransparentHistory);
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
+
+    unified_prefix_reply(&rpc, &prefix);
+    let transient = wallet.extend_account_history_batch_with_evidence(account, BIRTHDAY - 1, BIRTHDAY,
+        Some(async |_| Err(crate::Error::Grpc(tonic::Status::unavailable("synthetic outage"))))).await;
+    assert!(matches!(transient, Err(crate::Error::Grpc(status)) if status.code() == tonic::Code::Unavailable));
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
+
+    unified_prefix_reply(&rpc, &prefix);
+    let absent = wallet.extend_account_history_batch_with_evidence(account, BIRTHDAY - 1, BIRTHDAY, Some(async |_| Ok(None))).await.unwrap();
+    assert_eq!(absent, refusal);
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
+
+    unified_prefix_reply(&rpc, &prefix);
+    let result = wallet.extend_account_history_batch_with_evidence(account, BIRTHDAY - 1, BIRTHDAY, Some(async |request| {
+        assert_eq!(request, AccountHistoryEvidenceRequest::Block { height: (BIRTHDAY - 1).into() });
+        Ok(Some(raw.clone()))
+    })).await.unwrap();
+    assert_eq!(result.compatibility, Compatible);
+    assert_eq!(result.birthday_height, u32::from(BIRTHDAY - 1));
+    assert_eq!(result.end_height_exclusive, Some((TIP + 1).into()));
+    assert_eq!(wallet.extend_account_history_batch(account, BIRTHDAY - 1, BIRTHDAY).await.unwrap(), result);
+    assert!(rpc.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn account_history_rejects_staged_scan_when_chain_or_transparent_receivers_change() {
+    for rewind in [false, true] {
+        let unrelated = transparent::address::TransparentAddress::PublicKeyHash([91; 20]);
+        let (prefix, raw) = history_evidence_block(unrelated, None, 20);
+        let (wallet, rpc, account) = unified_history_suffix(&prefix).await;
+        unified_prefix_reply(&rpc, &prefix);
+
+        let evidence = tokio::sync::Notify::new();
+        let mut batch = Box::pin(wallet.extend_account_history_batch_with_evidence(account, BIRTHDAY - 1, BIRTHDAY, Some(async |request| {
+            assert_eq!(request, AccountHistoryEvidenceRequest::Block { height: (BIRTHDAY - 1).into() });
+            evidence.notified().await;
+            Ok(Some(raw.clone()))
+        })));
+        assert!(poll!(&mut batch).is_pending());
+        assert!(rpc.0.lock().unwrap().is_empty());
+        let expected = {
+            let mut db = wallet.db.try_write().expect("pending evidence must release the wallet database");
+            if rewind {
+                rewind_and_restore_tip(&mut db);
+            } else {
+                db.get_next_available_address(account, zcash_keys::keys::UnifiedAddressRequest::ALLOW_ALL).unwrap().unwrap();
+            }
+            bytes(&db)
+        };
+        evidence.notify_one();
+        assert!(matches!(batch.await, Err(crate::Error::HistoryQueryStale)));
+        assert_eq!(wallet.db_to_bytes().await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn account_history_refuses_discovery_receipts_and_spends_of_outpoints_before_the_prefix() {
+    use super::account_history::AccountHistoryCompatibility::UnverifiedTransparentHistory;
+    let (key, _) = super::fund_core::usk_from_seed_str(HISTORY_SEED_PHRASE, "", 0, &Network::MainNetwork).unwrap();
+    let key = key.to_unified_full_viewing_key();
+    let gap_receiver = key.p2pkh().unwrap().derive_internal_ivk().unwrap().derive_address(NonHardenedChildIndex::from_index(4).unwrap()).unwrap();
+    let unrelated = transparent::address::TransparentAddress::PublicKeyHash([91; 20]);
+    let parent = history_evidence_transaction(OutPoint::new([7; 32], 0), Script::default(), gap_receiver);
+    let mut parent_bytes = Vec::new();
+    parent.write(&mut parent_bytes).unwrap();
+    let spend = history_evidence_transaction(OutPoint::new(*parent.txid().as_ref(), 0), Script::default(), unrelated);
+    for (prefix, raw) in [history_evidence_block(gap_receiver, None, 20), history_evidence_block(unrelated, Some(spend), 20)] {
+        let (wallet, rpc, account) = unified_history_suffix(&prefix).await;
+        let before = wallet.db_to_bytes().await.unwrap();
+        unified_prefix_reply(&rpc, &prefix);
+        let result = wallet.extend_account_history_batch_with_evidence(account, BIRTHDAY - 1, BIRTHDAY, Some(async |request| {
+            match request {
+                AccountHistoryEvidenceRequest::Block { height } => {
+                    assert_eq!(height, u32::from(BIRTHDAY - 1));
+                    Ok(Some(raw.clone()))
+                }
+                AccountHistoryEvidenceRequest::Transaction { tx_id } => {
+                    assert_eq!(tx_id, parent.txid().as_hex());
+                    Ok(Some(parent_bytes.clone()))
+                }
+            }
+        })).await.unwrap();
+        assert_eq!(result.compatibility, UnverifiedTransparentHistory);
+        assert_eq!(result.birthday_height, u32::from(BIRTHDAY));
+        assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
     }
 }
 
@@ -1787,6 +2147,22 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
     secondary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
     assert_eq!(read().await.unwrap(), u32::from(activation));
     assert!(secondary.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn account_history_refuses_raw_parent_hash_inconsistent_with_compact_anchor() {
+    let unrelated = transparent::address::TransparentAddress::PublicKeyHash([91; 20]);
+    let (prefix, raw) = history_evidence_block(unrelated, None, 21);
+    let (wallet, rpc, account) = unified_history_suffix(&prefix).await;
+    let before = wallet.db_to_bytes().await.unwrap();
+    unified_prefix_reply(&rpc, &prefix);
+    let result = wallet.extend_account_history_batch_with_evidence(account, BIRTHDAY - 1, BIRTHDAY, Some(async |request| {
+        assert_eq!(request, AccountHistoryEvidenceRequest::Block { height: (BIRTHDAY - 1).into() });
+        Ok(Some(raw.clone()))
+    })).await.unwrap();
+    assert_eq!(result.compatibility, super::account_history::AccountHistoryCompatibility::UnverifiedTransparentHistory);
+    assert_eq!(result.birthday_height, u32::from(BIRTHDAY));
+    assert_eq!(wallet.db_to_bytes().await.unwrap(), before);
 }
 
 #[tokio::test]
