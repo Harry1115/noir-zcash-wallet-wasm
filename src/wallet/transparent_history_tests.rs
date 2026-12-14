@@ -1575,6 +1575,7 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
     let use_backup = matches!(network, Network::MainNetwork);
     if use_backup {
         assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
+        assert!(matches!(wallet.bonsai_receive_height(0).await, Err(super::Error::BonsaiActivationUnknown)));
         wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![vec![0], vec![1]]);
     }
 
@@ -1594,6 +1595,46 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         backup.reply("/GetLightdInfo", vec![scheduled]);
     }
     assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Inactive);
+
+    // The account exists but no blocks have been scanned yet.
+    primary.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
+    if use_backup {
+        primary.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
+        backup.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
+    }
+    assert!(matches!(wallet.bonsai_receive_height(0).await, Err(super::Error::BonsaiInactive)));
+    for (pq, matches) in [(true, false), (false, true), (true, true)] {
+        let active = info(activation, BranchId::Nu8, pq);
+        primary.reply("/GetLightdInfo", vec![active.clone()]);
+        primary.reply("/GetBlock", vec![after.clone()]);
+        let checkpoint = if matches { after.clone() } else { empty_range_block(activation, 99, 2) };
+        if use_backup {
+            primary.reply("/GetLightdInfo", vec![active.clone()]);
+            primary.reply("/GetBlock", vec![after.clone()]);
+            backup.reply("/GetLightdInfo", vec![active]);
+            backup.reply("/GetBlock", vec![checkpoint.clone()]);
+        }
+        if !use_backup || matches {
+            if pq {
+                primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+                primary.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
+            }
+            primary.reply("/GetBlock", vec![checkpoint]);
+        }
+        let result = wallet.bonsai_receive_height(0).await;
+        if !matches {
+            assert!(matches!(result, Err(super::Error::BonsaiActivationUnknown)));
+        } else if !pq {
+            assert!(matches!(result, Err(super::Error::BonsaiPqUnavailable)));
+        } else {
+            assert_eq!(result.unwrap(), activation);
+        }
+    }
+    assert!(wallet.bonsai_checkpoint.lock().unwrap().is_none());
+    if use_backup {
+        primary.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);
+    }
+    assert!(wallet.bonsai_receive_height(1).await.is_err());
 
     if use_backup {
         primary.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);

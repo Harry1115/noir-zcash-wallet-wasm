@@ -1319,11 +1319,12 @@ impl WebWallet {
     }
 
     /// Derive and record a Bonsai receiver for a software account on an activated NU8 network.
+    /// Index zero can be verified against RPC checkpoints while historical scanning is in progress.
     #[cfg(feature = "bonsai")]
     pub async fn bonsai_receive_address(&self, account_id: u32, phrase: &str, passphrase: &str, receiver_index: u32) -> Result<String, Error> {
         use crate::bindgen::bonsai;
 
-        let (_, height) = self.bonsai_client().await?;
+        let height = u32::from(self.inner.bonsai_receive_height(receiver_index).await?);
         let (seed, hd_index) = self.bonsai_account_seed(account_id, phrase, passphrase).await?;
         let address = bonsai::receive_address(self.inner.network, &seed, hd_index, receiver_index, height)?;
         self.inner

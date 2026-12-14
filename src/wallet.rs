@@ -1249,6 +1249,13 @@ struct LightwalletdFallback<T> {
 #[cfg(feature = "bonsai")]
 type BonsaiCheckpoint = (BlockHeight, [u8; 32]);
 
+#[cfg(feature = "bonsai")]
+#[derive(Clone, Copy)]
+enum BonsaiAnchor {
+    Scanned(BlockHeight),
+    FirstReceiver,
+}
+
 pub struct Wallet<W, T> {
     /// Internal database used to maintain wallet data (e.g. accounts, transactions, cached blocks)
     pub(crate) db: Arc<RwLock<W>>,
@@ -1630,6 +1637,10 @@ where
         if tip.zip(nu7_height).is_none_or(|(tip, nu7)| tip < nu7) {
             return Ok(Nu8Consensus::default());
         }
+        Ok(self.collect_nu8_reports().await)
+    }
+
+    async fn collect_nu8_reports(&self) -> Nu8Consensus {
         let groups = self.nu8_rpc_clients();
         let reports = futures_util::future::join_all(groups.iter().map(|group| async {
             let requests = group.iter().cloned().map(|client| {
@@ -1644,16 +1655,18 @@ where
             futures_util::future::select_ok(requests).await.ok().map(|(report, _)| report)
         }))
         .await;
-        Ok(Nu8Consensus {
+        Nu8Consensus {
             reports: reports.into_iter().flatten().collect(),
             operator_count: groups.len(),
-        })
+        }
     }
 
     #[cfg(feature = "bonsai")]
-    async fn verified_bonsai_checkpoint(&self, mut client: CompactTxStreamerClient<T>, height: BlockHeight) -> Result<[u8; 32], ()> {
-        let local = self.db.read().await.block_metadata(height).ok().flatten().ok_or(())?;
-        let hash = local.block_hash().0;
+    async fn bonsai_checkpoint_hash(&self, mut client: CompactTxStreamerClient<T>, height: BlockHeight, anchor: BonsaiAnchor) -> Result<[u8; 32], ()> {
+        let local = self.db.read().await.block_metadata(height).map_err(|_| ())?;
+        if matches!(anchor, BonsaiAnchor::Scanned(_)) && local.is_none() {
+            return Err(());
+        }
         let request = service::BlockId {
             height: u64::from(u32::from(height)),
             hash: vec![],
@@ -1663,7 +1676,8 @@ where
             .map_err(|_| ())?
             .map_err(|_| ())?
             .into_inner();
-        if block.hash.as_slice() != hash || block.height != u64::from(u32::from(height)) {
+        let hash: [u8; 32] = block.hash.try_into().map_err(|_| ())?;
+        if hash == [0; 32] || local.is_some_and(|b| b.block_hash().0 != hash) || block.height != u64::from(u32::from(height)) {
             return Err(());
         }
         Ok(hash)
@@ -1674,8 +1688,25 @@ where
         let Some(tip) = self.db.read().await.chain_height().ok().flatten() else {
             return BonsaiStatus::Unknown;
         };
+        self.check_bonsai_anchor(BonsaiAnchor::Scanned(tip)).await
+    }
+
+    #[cfg(feature = "bonsai")]
+    pub(crate) async fn bonsai_receive_height(&self, receiver_index: u32) -> Result<BlockHeight, Error> {
+        // Only the default receiver is independent of prior receiver usage.
+        if receiver_index == 0 {
+            self.check_bonsai_anchor(BonsaiAnchor::FirstReceiver).await.height()
+        } else {
+            self.bonsai_status().await.height()
+        }
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn check_bonsai_anchor(&self, anchor: BonsaiAnchor) -> BonsaiStatus {
         let activation = nu8_activation_height(self.network);
-        if activation.is_some_and(|height| tip < height) {
+        if let BonsaiAnchor::Scanned(tip) = anchor
+            && activation.is_some_and(|height| tip < height)
+        {
             return BonsaiStatus::Inactive;
         }
         let groups = activation.is_none().then(|| self.nu8_rpc_clients());
@@ -1687,16 +1718,24 @@ where
             return BonsaiStatus::Unknown;
         };
         let pq_support = info.pq_transparent_support;
+        let Ok(primary_tip) = BlockHeight::try_from(info.block_height) else {
+            return BonsaiStatus::Unknown;
+        };
+        let tip = match anchor {
+            BonsaiAnchor::Scanned(tip) => tip,
+            BonsaiAnchor::FirstReceiver => primary_tip,
+        };
         let Some(report) = Nu8Report::from_lightd_info(self.network, info) else {
             return BonsaiStatus::Unknown;
         };
-        let Nu8Report::ActiveBy(primary_tip) = report else {
-            if activation.is_some() {
-                return BonsaiStatus::Unknown;
+        let Nu8Report::ActiveBy(_) = report else {
+            if let Some(activation) = activation {
+                return if tip < activation { BonsaiStatus::Inactive } else { BonsaiStatus::Unknown };
             }
-            return match self.nu8_consensus().await {
-                Ok(consensus) if consensus.confirms_inactive_at(tip) => BonsaiStatus::Inactive,
-                _ => BonsaiStatus::Unknown,
+            return if self.collect_nu8_reports().await.confirms_inactive_at(tip) {
+                BonsaiStatus::Inactive
+            } else {
+                BonsaiStatus::Unknown
             };
         };
         let height = tip.min(primary_tip);
@@ -1708,15 +1747,26 @@ where
         {
             return BonsaiStatus::Unknown;
         }
-        let Ok(hash) = self.verified_bonsai_checkpoint(primary.clone(), height).await else {
+        let Ok(hash) = self.bonsai_checkpoint_hash(primary.clone(), height, anchor).await else {
             return BonsaiStatus::Unknown;
         };
         if let Some(groups) = groups
-            && !self.confirm_bonsai_quorum(groups, (height, hash), tip).await
+            && !self.confirm_bonsai_quorum(groups, (height, hash), anchor).await
         {
             return BonsaiStatus::Unknown;
         }
         let pq_available = pq_support && self.probe_bonsai_queries(&mut primary, height).await.is_ok();
+        if matches!(anchor, BonsaiAnchor::FirstReceiver) {
+            // A remote checkpoint must never populate the cache used to authorize spending.
+            if self.bonsai_checkpoint_hash(primary, height, anchor).await != Ok(hash) {
+                return BonsaiStatus::Unknown;
+            }
+            return if pq_available {
+                BonsaiStatus::Ready(height)
+            } else {
+                BonsaiStatus::PqUnavailable
+            };
+        }
         let db = self.db.read().await;
         if db.chain_height().ok().flatten() != Some(tip) || db.block_metadata(height).ok().flatten().map(|b| b.block_hash().0) != Some(hash) {
             return BonsaiStatus::Unknown;
@@ -1733,9 +1783,10 @@ where
     }
 
     #[cfg(feature = "bonsai")]
-    async fn confirm_bonsai_quorum(&self, groups: Vec<Vec<CompactTxStreamerClient<T>>>, (height, hash): BonsaiCheckpoint, tip: BlockHeight) -> bool {
+    async fn confirm_bonsai_quorum(&self, groups: Vec<Vec<CompactTxStreamerClient<T>>>, (height, hash): BonsaiCheckpoint, anchor: BonsaiAnchor) -> bool {
         let quorum = nu8::operator_quorum(groups.len());
-        let verified_tip = height == tip && self.bonsai_checkpoint.lock().is_ok_and(|checkpoint| *checkpoint == Some((height, hash)));
+        let verified_tip = matches!(anchor, BonsaiAnchor::Scanned(tip) if height == tip)
+            && self.bonsai_checkpoint.lock().is_ok_and(|checkpoint| *checkpoint == Some((height, hash)));
         let votes = futures_util::future::join_all(groups.into_iter().map(|clients| async move {
             let checks = clients.into_iter().map(|client| {
                 Box::pin(async move {
@@ -1743,13 +1794,16 @@ where
                     let Some(Nu8Report::ActiveBy(active_tip)) = Nu8Report::from_lightd_info(self.network, info) else {
                         return Err(());
                     };
-                    if active_tip <= height {
-                        return self.verified_bonsai_checkpoint(client, active_tip).await;
-                    }
-                    if !verified_tip || active_tip != height + 1 {
+                    if matches!(anchor, BonsaiAnchor::FirstReceiver) {
+                        if active_tip != height {
+                            return Err(());
+                        }
+                    } else if active_tip <= height {
+                        return self.bonsai_checkpoint_hash(client, active_tip, anchor).await;
+                    } else if !verified_tip || active_tip != height + 1 {
                         return Err(());
                     }
-                    let confirmed = self.verified_bonsai_checkpoint(client, height).await?;
+                    let confirmed = self.bonsai_checkpoint_hash(client, height, anchor).await?;
                     (confirmed == hash).then_some(hash).ok_or(())
                 })
             });
