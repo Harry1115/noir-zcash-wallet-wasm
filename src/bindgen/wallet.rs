@@ -1314,6 +1314,11 @@ impl WebWallet {
         JsValue::from_str(status)
     }
 
+    #[cfg(feature = "bonsai")]
+    pub async fn bonsai_receive_ready(&self) -> bool {
+        self.inner.bonsai_receive_height(0).await.is_ok()
+    }
+
     /// Derive and record a Bonsai receiver for a software account on an activated NU8 network.
     /// Index zero can be verified against RPC checkpoints while historical scanning is in progress.
     #[cfg(feature = "bonsai")]
