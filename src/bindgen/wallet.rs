@@ -22,6 +22,7 @@ use tonic_web_wasm_client::{Client, options::FetchOptions};
 use wasm_bindgen::prelude::*;
 
 mod fund_core;
+mod mempool;
 
 use fund_core::*;
 use zcash_address::ZcashAddress;
@@ -237,6 +238,13 @@ export interface TransparentHistorySliceResult {
 
 #[wasm_bindgen(typescript_custom_section)]
 const TRANSFER_TYPES: &str = r#"
+export interface MempoolReceive {
+    txid: string;
+    accountId: number;
+    amountZatoshis: string;
+    expiryHeight?: number;
+}
+
 export type TransferOverallStatus = "success" | "partial" | "unknown" | "failed";
 export type TransferSubmissionStatus =
     | "submitted"
@@ -1042,6 +1050,22 @@ impl WebWallet {
     /// ```
     pub async fn get_block_by_time(&self, time: u32) -> Result<u32, Error> {
         self.inner.get_block_by_time(time).await
+    }
+
+    #[wasm_bindgen(unchecked_return_type = "MempoolReceive[]")]
+    pub async fn scan_mempool_transactions(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array[]")] transactions: js_sys::Array,
+    ) -> Result<JsValue, Error> {
+        if !js_sys::Array::is_array(&transactions) {
+            return Err(Error::Generic("Expected an array of raw transactions".into()));
+        }
+        let raw = transactions.iter().filter_map(|value| {
+            let bytes = value.dyn_into::<js_sys::Uint8Array>().ok()?;
+            (bytes.length() as usize <= zcash_protocol::constants::MAX_BLOCK_BYTES).then(|| bytes.to_vec())
+        });
+        let receives = mempool::scan(&self.inner.db, raw).await?;
+        serde_wasm_bindgen::to_value(&receives).map_err(Error::from)
     }
 
     pub async fn get_transaction_history(&self, account_id: u32) -> Result<JsValue, Error> {
