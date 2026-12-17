@@ -18,7 +18,7 @@ voting = ["dep:zcash_voting", "dep:futures-channel", "dep:base64", "dep:rand_cor
 voting-test-fixtures = ["voting", "zcash_voting/test-fixtures"]
 bonsai-testnet = ["bonsai"]
 bonsai = [
-    "dep:zakura-pq-keys", "dep:zakura-bonsai-protocol", "dep:zakura-bonsai-transparent",
+    "dep:base64", "dep:zakura-pq-keys", "dep:zakura-bonsai-protocol", "dep:zakura-bonsai-transparent",
     "dep:zakura-bonsai-primitives", "dep:zakura-bonsai-proofs", "dep:zakura-bonsai-orchard",
 ]
 

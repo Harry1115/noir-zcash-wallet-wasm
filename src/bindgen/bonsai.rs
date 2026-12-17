@@ -1,5 +1,6 @@
 use super::sign::{MessageSignature, message_digest};
 use crate::{Error, Network};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bip0039::{English, Mnemonic};
 use secrecy::{SecretVec, Zeroize};
 use wasm_bindgen::prelude::wasm_bindgen;
@@ -94,7 +95,7 @@ const MESSAGE_CONTEXT: &[u8] = b"ZcashMsg";
 /// Sign the same UTF-8 message digest as sign_message_with_transparent using
 /// Bonsai and the wallet-specific ZcashMsg context. The account is a ZIP 32
 /// index and the external receiver index defaults to zero.
-/// Returns a Bonsai-only address, hex public key (40 bytes) and hex signature (7812 bytes).
+/// Returns a Bonsai-only address, hex public key (40 bytes) and standard Base64 signature (7812 bytes).
 #[wasm_bindgen(unchecked_return_type = "MessageSignature")]
 pub fn sign_message_with_bonsai(
     network: &str,
@@ -128,15 +129,15 @@ fn sign_message(network: Network, seed: &SecretVec<u8>, account: zip32::AccountI
     Ok(MessageSignature {
         address: address_for_key(network, &key.public_key)?,
         pubkey: hex::encode(key.public_key),
-        signature: hex::encode(signature.0),
+        signature: BASE64.encode(signature.0),
     })
 }
 
-/// Verify a ZcashMsg signature against the expected network and single-key
-/// Bonsai address. Malformed inputs and mismatched signatures return false.
+/// Verify a standard Base64 ZcashMsg signature and hex public key against the expected
+/// network and single-key Bonsai address. Malformed inputs and mismatches return false.
 #[wasm_bindgen]
 pub fn verify_message_with_bonsai(network: &str, address: &str, message: &str, pubkey: &str, signature: &str) -> bool {
-    if pubkey.len() != 2 * bonsai::PUBLIC_KEY_BYTES || signature.len() != 2 * bonsai::SIGNATURE_BYTES {
+    if pubkey.len() != 2 * bonsai::PUBLIC_KEY_BYTES || Some(signature.len()) != base64::encoded_len(bonsai::SIGNATURE_BYTES, true) {
         return false;
     }
     let (Ok(network), Ok(public_key)) = (network.parse(), hex::decode(pubkey)) else {
@@ -146,7 +147,9 @@ pub fn verify_message_with_bonsai(network: &str, address: &str, message: &str, p
         return false;
     };
     expected.receiver == receiver
-        && hex::decode(signature).is_ok_and(|sig| bonsai::verify(&public_key, &message_digest(message), MESSAGE_CONTEXT, &sig).is_ok())
+        && BASE64
+            .decode(signature)
+            .is_ok_and(|sig| bonsai::verify(&public_key, &message_digest(message), MESSAGE_CONTEXT, &sig).is_ok())
 }
 
 pub(super) mod read_utxos {
@@ -934,7 +937,7 @@ mod tests {
         // Independently computed double SHA-256 of the framed message.
         let digest = hex::decode("4669259d395c07086e91be0f3a0f48ff31640e76200b4b41c77c0bc2ff088a59").unwrap();
         let pk = hex::decode(&pubkey).unwrap();
-        let mut sig = hex::decode(&signature).unwrap();
+        let mut sig = BASE64.decode(&signature).unwrap();
         assert!(bonsai::verify(&pk, &digest, b"ZcashMsg", &sig).is_ok());
         assert!(bonsai::verify(&pk, &digest, b"ZcashT", &sig).is_err());
 
@@ -943,7 +946,7 @@ mod tests {
         assert!(!verify_message_with_bonsai("main", &address, &message, &pubkey, &signature));
         assert!(!verify_message_with_bonsai("test", &address, "changed", &pubkey, &signature));
         sig[0] ^= 1;
-        assert!(!verify_message_with_bonsai("test", &address, &message, &pubkey, &hex::encode(sig)));
+        assert!(!verify_message_with_bonsai("test", &address, &message, &pubkey, &BASE64.encode(sig)));
     }
 
     #[test]
