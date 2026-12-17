@@ -174,7 +174,8 @@ impl TryFrom<ConfirmationsPolicyOptions> for ConfirmationsPolicy {
 const CONFIRMATIONS_POLICY_TYPES: &str = r#"
 /**
  * Configure confirmation counts for balance and status queries.
- * Input selection uses the smaller count for both trusted and untrusted funds.
+ * Bonsai uses trusted for local change and untrusted for other receipts, including for input selection.
+ * Other input selection uses the smaller count for both trusted and untrusted funds.
  * Shielding retains the default zero-confirmation setting.
  */
 export interface ConfirmationsPolicy {
@@ -298,9 +299,17 @@ export interface BonsaiHistoryEntry {
     spent: BonsaiUtxo[];
 }
 
+/** Zatoshi amounts at the indexed height, excluding inputs reserved by wallet transactions. */
+export interface BonsaiBalance {
+    totalBalance: string;
+    spendableBalance: string;
+    pendingBalance: string;
+}
+
 export interface BonsaiDiscoveredReceiver {
     index: number;
     address: string;
+    balance: BonsaiBalance;
     utxos: BonsaiUtxo[];
     history: BonsaiHistoryEntry[];
 }
@@ -402,26 +411,18 @@ impl WebWallet {
     }
 
     #[cfg(feature = "bonsai")]
-    async fn bonsai_spend_inputs(
+    async fn bonsai_receiver_funds(
         &self,
         client: &mut CompactTxStreamerClient<Client>,
         receiver: &crate::bindgen::bonsai::read_utxos::ReceiverAddress,
         height: u32,
-    ) -> Result<Vec<crate::bindgen::bonsai::read_utxos::BonsaiUtxo>, Error> {
+    ) -> Result<crate::bindgen::bonsai::read_utxos::ReceiverFunds, Error> {
         use crate::bindgen::bonsai::read_utxos;
         use zcash_client_backend::proto::service::TxFilter;
         use zcash_primitives::transaction::Transaction;
 
-        let target = height + 1;
-        let min_confirmations = u32::from(self.inner.query_confirmations_policy().untrusted());
-        let coins: Vec<_> = self
-            .bonsai_fetch_utxos(client, receiver, height)
-            .await?
-            .into_iter()
-            .filter(|coin| target - coin.mined_height >= min_confirmations)
-            .collect();
-        let mut spendable = Vec::with_capacity(coins.len());
-        for coin in coins {
+        let mut coins = self.bonsai_fetch_utxos(client, receiver, height).await?;
+        for coin in &mut coins {
             let raw = tokio_with_wasm::alias::time::timeout(
                 self.inner.chain_data_timeout(),
                 client.get_transaction(TxFilter {
@@ -437,13 +438,10 @@ impl WebWallet {
             if !bytes.is_empty() {
                 return Err(Error::FailedToCreateTransaction);
             }
-            if read_utxos::spendable_prevout(&coin, receiver, &tx, raw.height, target)? {
-                spendable.push(coin);
-            }
+            read_utxos::validate_prevout(coin, receiver, &tx, raw.height)?;
         }
-        let occupied = self.inner.db.read().await.occupied_pq_outpoints(target.into())?;
-        spendable.retain(|coin| !occupied.contains(&coin.outpoint));
-        Ok(spendable)
+        let db = self.inner.db.read().await;
+        read_utxos::receiver_funds(&db, self.inner.query_confirmations_policy(), height, &coins)
     }
 
     #[cfg(feature = "bonsai")]
@@ -494,7 +492,7 @@ impl WebWallet {
         let (mut client, height) = self.bonsai_client().await?;
         let block_hash = self.bonsai_block_hash(&mut client, height).await?;
         let receiver = read_utxos::parse_receiver(self.inner.network, source)?;
-        let mut coins = self.bonsai_spend_inputs(&mut client, &receiver, height).await?;
+        let mut coins = self.bonsai_receiver_funds(&mut client, &receiver, height).await?.spendable;
         let amounts = spend::select_payment_inputs(self.inner.network, &mut coins, height, &payment_recipient, amount)?;
         if self.bonsai_block_hash(&mut client, height).await? != block_hash {
             return Err(Error::BonsaiQuoteChanged);
@@ -1367,7 +1365,17 @@ impl WebWallet {
         Ok(address)
     }
 
-    /// Read confirmed Bonsai UTXOs for the supplied receiver from the configured network.
+    /// Read the balance of one receiver using this wallet's confirmation policy.
+    #[cfg(feature = "bonsai")]
+    #[wasm_bindgen(unchecked_return_type = "BonsaiBalance")]
+    pub async fn bonsai_get_balance(&self, address: &str) -> Result<JsValue, Error> {
+        let receiver = crate::bindgen::bonsai::read_utxos::parse_receiver(self.inner.network, address)?;
+        let (mut client, height) = self.bonsai_client().await?;
+        let funds = self.bonsai_receiver_funds(&mut client, &receiver, height).await?;
+        Ok(serde_wasm_bindgen::to_value(&funds.balance)?)
+    }
+
+    /// Read raw mined UTXOs. Use bonsai_get_balance for spendable and pending totals.
     #[cfg(feature = "bonsai")]
     #[wasm_bindgen(unchecked_return_type = "BonsaiUtxo[]")]
     pub async fn bonsai_get_utxos(&self, address: &str) -> Result<JsValue, Error> {
@@ -1443,7 +1451,10 @@ impl WebWallet {
             };
             let receiver = read_utxos::parse_receiver(self.inner.network, &address)?;
             let history = self.bonsai_receiver_history(&mut client, &receiver, birthday, height).await?;
-            let (discovered, was_paid) = history.into_receiver(index, address.clone(), settled_height)?;
+            let (discovered, was_paid) = {
+                let db = self.inner.db.read().await;
+                history.into_receiver(index, address.clone(), settled_height, &db, self.inner.query_confirmations_policy(), height)?
+            };
             provisioned.insert(index, address);
             receivers.push(discovered);
             next_receiver_index = was_paid.then(|| index + 1);

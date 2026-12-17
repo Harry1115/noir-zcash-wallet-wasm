@@ -1152,6 +1152,39 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         Ok(())
     }
 
+    /// Whether a PQ output is change from a payment created by this wallet.
+    ///
+    /// Requires a local transaction with PQ inputs and a recorded recipient.
+    /// Explicit payments, including payments to another wallet receiver, are
+    /// excluded. Transactions recovered from chain history alone are untrusted.
+    ///
+    /// Returns an error if the stored transaction cannot be decoded.
+    #[cfg(feature = "transparent-inputs")]
+    pub fn is_local_pq_change(&self, outpoint: &OutPoint) -> Result<bool, Error> {
+        use crate::types::notes::SentNoteId;
+
+        let txid = TxId::from_bytes(*outpoint.hash());
+        if !self.tx_table.get(&txid).is_some_and(|entry| entry.created_locally())
+            || self.sent_notes.contains_key(&SentNoteId::Transparent {
+                txid,
+                output_index: outpoint.n(),
+            })
+            || !self.sent_notes.keys().any(|id| id.txid() == &txid)
+        {
+            return Ok(false);
+        }
+
+        let Some(tx) = self.get_transaction(txid)? else {
+            return Ok(false);
+        };
+        Ok(tx.transparent_bundle().is_some_and(|bundle| {
+            !bundle.pq_inputs().is_empty()
+                && (outpoint.n() as usize)
+                    .checked_sub(bundle.vout().len())
+                    .is_some_and(|index| index < bundle.pq_outputs().len())
+        }))
+    }
+
     /// Returns PQ outpoints reserved by locally created transactions at the target height.
     #[cfg(feature = "transparent-inputs")]
     pub fn occupied_pq_outpoints(

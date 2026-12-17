@@ -4,7 +4,7 @@ mod sent;
 pub(crate) use received::{
     ReceievedNoteSpends, ReceivedNote, ReceivedNoteTable, to_spendable_notes,
 };
-#[cfg(test)]
+#[cfg(any(test, feature = "transparent-inputs"))]
 pub(crate) use sent::SentNoteId;
 pub(crate) use sent::{SentNote, SentNoteTable};
 

@@ -154,7 +154,11 @@ pub(super) mod read_utxos {
     use serde::Serialize;
     use std::collections::BTreeSet;
     use zcash_address::unified::{Address, Container, Encoding, Receiver};
-    use zcash_client_backend::proto::service::GetAddressUtxosReply;
+    use zcash_client_backend::{
+        data_api::{Balance, wallet::ConfirmationsPolicy},
+        proto::service::GetAddressUtxosReply,
+    };
+    use zcash_client_memory::MemoryWalletDb;
     use zcash_primitives::transaction::{Transaction, TxId, coinbase};
     use zcash_protocol::{
         consensus::{COINBASE_MATURITY_BLOCKS, Parameters as _},
@@ -204,6 +208,49 @@ pub(super) mod read_utxos {
 
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
+    pub(crate) struct BonsaiBalance {
+        total_balance: String,
+        spendable_balance: String,
+        pending_balance: String,
+    }
+
+    pub(crate) struct ReceiverFunds {
+        pub(crate) balance: BonsaiBalance,
+        pub(crate) spendable: Vec<BonsaiUtxo>,
+    }
+
+    /// Use the same snapshot and confirmation rules for display and input selection.
+    pub(crate) fn receiver_funds(db: &MemoryWalletDb<Network>, policy: ConfirmationsPolicy, height: u32, coins: &[BonsaiUtxo]) -> Result<ReceiverFunds, Error> {
+        let target = height + 1;
+        let occupied = db.occupied_pq_outpoints(target.into())?;
+        let mut balance = Balance::ZERO;
+        let mut spendable = Vec::new();
+        for coin in coins {
+            if occupied.contains(&coin.outpoint) {
+                continue;
+            }
+            let confirmations = target.saturating_sub(coin.mined_height);
+            let confirmed =
+                confirmations >= u32::from(policy.untrusted()) || (confirmations >= u32::from(policy.trusted()) && db.is_local_pq_change(&coin.outpoint)?);
+            if confirmed && coin.maturity_height.is_none_or(|first| target >= first) {
+                balance.add_spendable_value(coin.value)?;
+                spendable.push(coin.clone());
+            } else {
+                balance.add_pending_spendable_value(coin.value)?;
+            }
+        }
+        Ok(ReceiverFunds {
+            balance: BonsaiBalance {
+                total_balance: u64::from(balance.total()).to_string(),
+                spendable_balance: u64::from(balance.spendable_value()).to_string(),
+                pending_balance: u64::from(balance.value_pending_spendability()).to_string(),
+            },
+            spendable,
+        })
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
     pub(crate) struct Discovery {
         pub(crate) receivers: Vec<DiscoveredReceiver>,
         pub(crate) next_receiver_index: Option<u32>,
@@ -216,6 +263,7 @@ pub(super) mod read_utxos {
     pub(crate) struct DiscoveredReceiver {
         pub(crate) index: u32,
         pub(crate) address: String,
+        pub(crate) balance: BonsaiBalance,
         pub(crate) utxos: Vec<BonsaiUtxo>,
         pub(crate) history: Vec<HistoryEntry>,
     }
@@ -281,7 +329,15 @@ pub(super) mod read_utxos {
             self.outpoints.values().any(|coin| coin.mined_height <= settled_height)
         }
 
-        pub(crate) fn into_receiver(self, index: u32, address: String, settled_height: u32) -> Result<(DiscoveredReceiver, bool), Error> {
+        pub(crate) fn into_receiver(
+            self,
+            index: u32,
+            address: String,
+            settled_height: u32,
+            db: &MemoryWalletDb<Network>,
+            policy: ConfirmationsPolicy,
+            height: u32,
+        ) -> Result<(DiscoveredReceiver, bool), Error> {
             let was_paid = self.was_paid(settled_height);
             let mut transactions = std::collections::BTreeMap::new();
             let mut spent_outpoints = std::collections::HashSet::new();
@@ -306,6 +362,7 @@ pub(super) mod read_utxos {
                 }
             }
             let mut utxos: Vec<_> = self.outpoints.into_values().filter(|coin| !spent_outpoints.contains(&coin.outpoint)).collect();
+            let balance = receiver_funds(db, policy, height, &utxos)?.balance;
             let sort = |coins: &mut Vec<BonsaiUtxo>| coins.sort_unstable_by(|a, b| (&a.txid, a.output_index).cmp(&(&b.txid, b.output_index)));
             sort(&mut utxos);
             let history = transactions
@@ -326,6 +383,7 @@ pub(super) mod read_utxos {
                 DiscoveredReceiver {
                     index,
                     address,
+                    balance,
                     utxos,
                     history,
                 },
@@ -352,7 +410,7 @@ pub(super) mod read_utxos {
         coinbase::is_coinbase(tx).then(|| height.saturating_add(COINBASE_MATURITY_BLOCKS))
     }
 
-    pub(crate) fn spendable_prevout(coin: &BonsaiUtxo, receiver: &ReceiverAddress, tx: &Transaction, mined_height: u64, target: u32) -> Result<bool, Error> {
+    pub(crate) fn validate_prevout(coin: &mut BonsaiUtxo, receiver: &ReceiverAddress, tx: &Transaction, mined_height: u64) -> Result<(), Error> {
         let invalid = || Error::Generic("Bonsai UTXO does not match its funding transaction".into());
         if tx.txid().as_ref() != coin.outpoint.hash() || mined_height != u64::from(coin.mined_height) {
             return Err(invalid());
@@ -366,7 +424,8 @@ pub(super) mod read_utxos {
         {
             return Err(invalid());
         }
-        Ok(maturity_height(tx, coin.mined_height).is_none_or(|height| target >= height))
+        coin.maturity_height = maturity_height(tx, coin.mined_height);
+        Ok(())
     }
 
     pub(crate) fn validate_replies(receiver: &ReceiverAddress, tip: u32, replies: Vec<GetAddressUtxosReply>) -> Result<Vec<BonsaiUtxo>, Error> {
@@ -841,10 +900,13 @@ mod tests {
     use secrecy::ExposeSecret;
     use zcash_address::ZcashAddress;
     use zcash_client_backend::{
-        data_api::{Account, AccountBirthday, AccountPurpose, WalletRead, WalletWrite, Zip32Derivation, chain::ChainState, wallet::ConfirmationsPolicy},
+        data_api::{
+            Account, AccountBirthday, AccountPurpose, SentTransaction, SentTransactionOutput, WalletRead, WalletWrite, Zip32Derivation, chain::ChainState,
+            wallet::ConfirmationsPolicy,
+        },
         encoding::AddressCodec,
         proto::service::{GetAddressUtxosReply, PqOutputData},
-        wallet::WalletTransparentOutput,
+        wallet::{Recipient, WalletTransparentOutput},
     };
     use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey, transparent::TransparentKeyScope};
     use zcash_primitives::{
@@ -1043,7 +1105,49 @@ mod tests {
 
         let mut history = read_utxos::ReceiverHistory::default();
         history.record(&payment.tx, &receiver, height + 1).unwrap();
-        let (restored, _) = history.into_receiver(0, receiver.address.clone(), height + 10).unwrap();
+        let policy = ConfirmationsPolicy::new(2.try_into().unwrap(), 4.try_into().unwrap(), false).unwrap();
+        let (restored, settled) = history.into_receiver(0, receiver.address.clone(), height, &db, policy, height + 2).unwrap();
+        assert!(!settled);
+        let change = u64::from(bundle.pq_outputs()[0].value()).to_string();
+        let pending = serde_json::json!({"totalBalance": change, "spendableBalance": "0", "pendingBalance": change});
+        let available = serde_json::json!({"totalBalance": change, "spendableBalance": change, "pendingBalance": "0"});
+        assert_eq!(serde_json::to_value(&restored.balance).unwrap(), pending);
+        let funds = |db: &zcash_client_memory::MemoryWalletDb<Network>, confirmations| {
+            read_utxos::receiver_funds(db, policy, height + confirmations, &restored.utxos).unwrap()
+        };
+        assert!(funds(&db, 3).spendable.is_empty());
+        assert_eq!(serde_json::to_value(funds(&db, 4).balance).unwrap(), available);
+
+        // Only the locally recorded payment identifies the remaining output as change.
+        let outputs = [SentTransactionOutput::from_parts(
+            payment.output_index,
+            Recipient::External {
+                recipient_address: ZcashAddress::try_from_encoded(&recipient).unwrap(),
+                output_pool: payment.output_pool,
+            },
+            payment.value,
+            None,
+        )];
+        db.store_transactions_to_be_sent(&[SentTransaction::new(
+            &payment.tx,
+            time::OffsetDateTime::now_utc(),
+            (height + 1).into(),
+            account_id,
+            &outputs,
+            payment.fee,
+            &[],
+        )])
+        .unwrap();
+        let mut encoded = Vec::new();
+        db.encode(&mut encoded).unwrap();
+        let mut db = zcash_client_memory::MemoryWalletDb::decode_new(&encoded[..], network, crate::PRUNING_DEPTH).unwrap();
+        assert!(funds(&db, 1).spendable.is_empty());
+        let confirmed = funds(&db, 2);
+        assert_eq!(serde_json::to_value(confirmed.balance).unwrap(), available);
+        assert_eq!(confirmed.spendable[0].outpoint, max_coins[0].outpoint);
+        let reserved = read_utxos::receiver_funds(&db, policy, height, &coins).unwrap();
+        assert!(reserved.spendable.is_empty());
+        assert_eq!(serde_json::to_value(reserved.balance).unwrap()["totalBalance"], "0");
         db.update_chain_tip((height + 10).into()).unwrap();
         db.put_bonsai_receivers(account_id, [(0, receiver.address.clone())].into()).unwrap();
         let legacy_coin = WalletTransparentOutput::from_parts(
@@ -1068,7 +1172,7 @@ mod tests {
         let mut history = read_utxos::ReceiverHistory::default();
         history.record(&max.tx, &receiver, height + 11).unwrap();
         history.record(&payment.tx, &receiver, height + 1).unwrap();
-        let (restored, was_paid) = history.into_receiver(0, receiver.address, height + 11).unwrap();
+        let (restored, was_paid) = history.into_receiver(0, receiver.address, height + 11, &db, policy, height + 11).unwrap();
         assert!(was_paid);
         assert!(restored.utxos.is_empty());
         let restored = serde_json::to_value(restored).unwrap();
