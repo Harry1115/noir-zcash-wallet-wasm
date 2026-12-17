@@ -27,9 +27,17 @@ pub(super) struct MempoolReceive {
     amount_zatoshis: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     expiry_height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bonsai_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_index: Option<u32>,
 }
 
-pub(super) async fn scan(db: &RwLock<MemoryWalletDb<Network>>, transactions: impl Iterator<Item = Vec<u8>>) -> Result<Vec<MempoolReceive>, Error> {
+pub(super) async fn scan(
+    db: &RwLock<MemoryWalletDb<Network>>,
+    transactions: impl Iterator<Item = Vec<u8>>,
+    _bonsai_defaults: &HashMap<u32, String>,
+) -> Result<Vec<MempoolReceive>, Error> {
     let (network, tip, keys) = {
         let wallet = db.read().await;
         let Some(tip) = wallet.chain_height()? else { return Ok(vec![]) };
@@ -38,6 +46,8 @@ pub(super) async fn scan(db: &RwLock<MemoryWalletDb<Network>>, transactions: imp
     let mut results = vec![];
     let mut seen = HashSet::new();
     let branch = BranchId::for_height(&network, tip + 1);
+    #[cfg(feature = "bonsai")]
+    let receivers = tokio::sync::OnceCell::new();
     for raw in transactions {
         let Some(tx) = parse_transaction(&raw, branch, tip) else { continue };
         if seen.contains(&tx.txid()) {
@@ -46,19 +56,99 @@ pub(super) async fn scan(db: &RwLock<MemoryWalletDb<Network>>, transactions: imp
         let Some(amounts) = incoming_amounts(&network, tip, &tx, &keys) else {
             continue;
         };
-        if amounts.is_empty() || !is_external(&*db.read().await, &tx)? {
-            continue;
-        }
-        seen.insert(tx.txid());
         let expiry = u32::from(tx.expiry_height());
-        results.extend(amounts.into_iter().map(|(account, amount)| MempoolReceive {
+        let receive = |account: AccountId, amount: Zatoshis, bonsai_address, output_index| MempoolReceive {
             txid: tx.txid().to_string(),
             account_id: *account,
             amount_zatoshis: amount.into_u64().to_string(),
             expiry_height: (expiry != 0).then_some(expiry),
-        }));
+            bonsai_address,
+            output_index,
+        };
+        let mut hits = vec![];
+        hits.extend(amounts.into_iter().map(|(account, amount)| receive(account, amount, None, None)));
+        #[cfg(feature = "bonsai")]
+        if let Some(bundle) = tx.transparent_bundle().filter(|bundle| bundle.has_pq()) {
+            let owned = receivers
+                .get_or_try_init(|| bonsai_receivers(db, keys.keys().copied(), _bonsai_defaults))
+                .await?;
+            let Some(payments) = bonsai_payments(bundle, owned) else { continue };
+            for (account, credits) in payments {
+                let split = credits.len() > 1;
+                for (address, (index, amount)) in credits {
+                    hits.push(receive(account, amount, Some(address), split.then_some(index)));
+                }
+            }
+        }
+        if !hits.is_empty() && is_external(&*db.read().await, &tx)? {
+            seen.insert(tx.txid());
+            results.extend(hits);
+        }
     }
     Ok(results)
+}
+
+#[cfg(feature = "bonsai")]
+type BonsaiReceivers = HashMap<[u8; 32], (AccountId, String)>;
+#[cfg(feature = "bonsai")]
+type BonsaiPayments = BTreeMap<AccountId, BTreeMap<String, (u32, Zatoshis)>>;
+
+#[cfg(feature = "bonsai")]
+async fn bonsai_receivers(
+    db: &RwLock<MemoryWalletDb<Network>>,
+    accounts: impl Iterator<Item = AccountId>,
+    defaults: &HashMap<u32, String>,
+) -> Result<BonsaiReceivers, Error> {
+    use zcash_client_backend::data_api::Account;
+    let wallet = db.read().await;
+    let network = *wallet.params();
+    let mut addresses = vec![];
+    for id in accounts {
+        let stored = wallet.bonsai_receivers(id)?;
+        addresses.extend(stored.values().map(|address| (id, address.clone())));
+        if !stored.contains_key(&0)
+            && let Some(account) = wallet.get_account(id)?
+            && let Some(derivation) = account.source().key_derivation()
+            && let Some(address) = defaults.get(&u32::from(derivation.account_index()))
+        {
+            addresses.push((id, address.clone()));
+        }
+    }
+    drop(wallet);
+    let mut receivers = HashMap::new();
+    for (account, address) in addresses {
+        let parsed = crate::bindgen::bonsai::read_utxos::parse_receiver(network, &address)?;
+        receivers.insert(*parsed.receiver.commitment(), (account, parsed.address));
+    }
+    Ok(receivers)
+}
+
+#[cfg(feature = "bonsai")]
+pub(in crate::bindgen) fn bonsai_payments(
+    bundle: &transparent::bundle::Bundle<transparent::bundle::Authorized, Zatoshis>,
+    receivers: &BonsaiReceivers,
+) -> Option<BonsaiPayments> {
+    let mut payments = BonsaiPayments::new();
+    for input in bundle.pq_inputs() {
+        let spend = zcash_script::pq::SpendingInput::scan(&input.script_sig().0.0).ok()?;
+        if receivers.contains_key(&zcash_script::pq::script_commitment(spend.body())) {
+            return None;
+        }
+    }
+    for (index, output) in bundle.pq_outputs().iter().enumerate() {
+        if output.scheme() != transparent::bundle::pq::Scheme::BONSAI || output.value() == Zatoshis::ZERO {
+            continue;
+        }
+        if let Some((account, address)) = receivers.get(output.commitment().as_bytes()) {
+            let credit = payments
+                .entry(*account)
+                .or_default()
+                .entry(address.clone())
+                .or_insert((bundle.pq_output_index(index)?, Zatoshis::ZERO));
+            credit.1 = (credit.1 + output.value())?;
+        }
+    }
+    Some(payments)
 }
 
 fn parse_transaction(mut raw: &[u8], branch: BranchId, tip: BlockHeight) -> Option<Transaction> {

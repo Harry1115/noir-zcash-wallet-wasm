@@ -22,7 +22,7 @@ use tonic_web_wasm_client::{Client, options::FetchOptions};
 use wasm_bindgen::prelude::*;
 
 mod fund_core;
-mod mempool;
+pub(super) mod mempool;
 
 use fund_core::*;
 use zcash_address::ZcashAddress;
@@ -243,6 +243,8 @@ export interface MempoolReceive {
     accountId: number;
     amountZatoshis: string;
     expiryHeight?: number;
+    bonsaiAddress?: string;
+    outputIndex?: number;
 }
 
 export type TransferOverallStatus = "success" | "partial" | "unknown" | "failed";
@@ -1056,6 +1058,7 @@ impl WebWallet {
     pub async fn scan_mempool_transactions(
         &self,
         #[wasm_bindgen(unchecked_param_type = "Uint8Array[]")] transactions: js_sys::Array,
+        bonsai_defaults: Option<js_sys::Map<js_sys::Number, js_sys::JsString>>,
     ) -> Result<JsValue, Error> {
         if !js_sys::Array::is_array(&transactions) {
             return Err(Error::Generic("Expected an array of raw transactions".into()));
@@ -1064,7 +1067,11 @@ impl WebWallet {
             let bytes = value.dyn_into::<js_sys::Uint8Array>().ok()?;
             (bytes.length() as usize <= zcash_protocol::constants::MAX_BLOCK_BYTES).then(|| bytes.to_vec())
         });
-        let receives = mempool::scan(&self.inner.db, raw).await?;
+        let defaults = bonsai_defaults
+            .map(|map| serde_wasm_bindgen::from_value(map.into()))
+            .transpose()?
+            .unwrap_or_default();
+        let receives = mempool::scan(&self.inner.db, raw, &defaults).await?;
         serde_wasm_bindgen::to_value(&receives).map_err(Error::from)
     }
 
