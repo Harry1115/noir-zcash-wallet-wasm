@@ -1,9 +1,11 @@
+use super::sign::{MessageSignature, message_digest};
 use crate::{Error, Network};
 use bip0039::{English, Mnemonic};
 use secrecy::{SecretVec, Zeroize};
+use wasm_bindgen::prelude::wasm_bindgen;
 use zakura_bonsai_protocol::consensus::{BlockHeight as BonsaiHeight, MAIN_NETWORK, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK};
-use zakura_bonsai_transparent::pq::{ParameterSet, single_key};
-use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqPublicKeyRecord, PqSigner, SeedPqSigner};
+use zakura_bonsai_transparent::pq::{ParameterSet, bonsai, single_key};
+use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqPublicKeyRecord, PqSignRequest, PqSigner, SeedPqSigner};
 use zcash_address::unified::{PqP2shReceiver, PqScheme, Revision};
 use zcash_keys::address::UnifiedAddress;
 
@@ -33,7 +35,11 @@ impl Parameters for BonsaiParameters {
 
 pub(super) fn receive_address(network: Network, seed: &SecretVec<u8>, account: zip32::AccountId, index: u32, active_height: u32) -> Result<String, Error> {
     let (_, key) = signer_for_receiver(network, seed, account, index, active_height)?;
-    let receiver = receiver_for_key(&key)?;
+    address_for_key(network, &key.public_key)
+}
+
+fn address_for_key(network: Network, public_key: &[u8]) -> Result<String, Error> {
+    let receiver = receiver_for_key(public_key)?;
     UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
         .encode_revision(&network, Revision::R2)
         .map_err(|error| Error::Generic(error.to_string()))
@@ -69,8 +75,8 @@ fn signer_for_receiver(
     Ok((signer, key))
 }
 
-fn receiver_for_key(key: &PqPublicKeyRecord) -> Result<PqP2shReceiver, Error> {
-    let commitment = single_key::commitment(ParameterSet::Bonsai, &key.public_key).map_err(|error| Error::Generic(error.to_string()))?;
+fn receiver_for_key(public_key: &[u8]) -> Result<PqP2shReceiver, Error> {
+    let commitment = single_key::commitment(ParameterSet::Bonsai, public_key).map_err(|error| Error::Generic(error.to_string()))?;
     Ok(PqP2shReceiver::from_parts(PqScheme::BONSAI, commitment))
 }
 
@@ -80,6 +86,67 @@ pub(super) fn mnemonic_seed(phrase: &str, passphrase: &str) -> Result<SecretVec<
     let secret = SecretVec::new(seed.to_vec());
     seed.zeroize();
     Ok(secret)
+}
+
+// Wallet-specific domain for off-chain messages. ZIP 273 reserves ZcashT for spends.
+const MESSAGE_CONTEXT: &[u8] = b"ZcashMsg";
+
+/// Sign the same UTF-8 message digest as sign_message_with_transparent using
+/// Bonsai and the wallet-specific ZcashMsg context. The account is a ZIP 32
+/// index and the external receiver index defaults to zero.
+/// Returns a Bonsai-only address, hex public key (40 bytes) and hex signature (7812 bytes).
+#[wasm_bindgen(unchecked_return_type = "MessageSignature")]
+pub fn sign_message_with_bonsai(
+    network: &str,
+    phrase: &str,
+    passphrase: &str,
+    account_index: u32,
+    message: &str,
+    receiver_index: Option<u32>,
+) -> Result<wasm_bindgen::JsValue, Error> {
+    let network = network.parse()?;
+    let account = zip32::AccountId::try_from(account_index)?;
+    let seed = mnemonic_seed(phrase, passphrase)?;
+    let result = sign_message(network, &seed, account, receiver_index.unwrap_or(0), message)?;
+    Ok(serde_wasm_bindgen::to_value(&result)?)
+}
+
+fn sign_message(network: Network, seed: &SecretVec<u8>, account: zip32::AccountId, index: u32, message: &str) -> Result<MessageSignature, Error> {
+    // Offline messages have no transaction height. Use the network's NU8 parameters for key derivation.
+    let height = crate::wallet::nu8_activation_height(network).ok_or(Error::BonsaiActivationUnknown)?;
+    let (mut signer, key) = signer_for_receiver(network, seed, account, index, height.into())?;
+    let request = PqSignRequest {
+        origin: key.origin,
+        message: message_digest(message).to_vec(),
+        ctx: MESSAGE_CONTEXT.to_vec(),
+    };
+    let signature = signer
+        .sign(&[request])
+        .map_err(|error| Error::Generic(error.to_string()))?
+        .pop()
+        .ok_or_else(|| Error::Generic("Bonsai message signature unavailable".into()))?;
+    Ok(MessageSignature {
+        address: address_for_key(network, &key.public_key)?,
+        pubkey: hex::encode(key.public_key),
+        signature: hex::encode(signature.0),
+    })
+}
+
+/// Verify a ZcashMsg signature against the expected network and single-key
+/// Bonsai address. Malformed inputs and mismatched signatures return false.
+#[wasm_bindgen]
+pub fn verify_message_with_bonsai(network: &str, address: &str, message: &str, pubkey: &str, signature: &str) -> bool {
+    if pubkey.len() != 2 * bonsai::PUBLIC_KEY_BYTES || signature.len() != 2 * bonsai::SIGNATURE_BYTES {
+        return false;
+    }
+    let (Ok(network), Ok(public_key)) = (network.parse(), hex::decode(pubkey)) else {
+        return false;
+    };
+    let (Ok(expected), Ok(receiver)) = (read_utxos::parse_receiver(network, address), receiver_for_key(&public_key)) else {
+        return false;
+    };
+    expected.receiver == receiver
+        && hex::decode(signature).is_ok_and(|sig| bonsai::verify(&public_key, &message_digest(message), MESSAGE_CONTEXT, &sig).is_ok())
 }
 
 pub(super) mod read_utxos {
@@ -351,7 +418,6 @@ pub(super) mod spend {
         builder::TransparentSigningSet,
         bundle::{OutPoint as BonsaiOutPoint, TxOut},
     };
-    use zakura_pq_keys::PqSignRequest;
     use zcash_keys::address::Address;
     use zcash_primitives::transaction::Transaction;
     use zcash_protocol::value::Zatoshis;
@@ -663,7 +729,7 @@ pub(super) mod spend {
     ) -> Result<PreparedPayment<'seed>, Error> {
         let expiry = recipient.transaction_expiry(tip)?;
         let (signer, key) = signer_for_receiver(network, seed, account, index, tip)?;
-        let receiver = receiver_for_key(&key)?;
+        let receiver = receiver_for_key(&key.public_key)?;
         if source.receiver != receiver {
             return Err(Error::InvalidAddress);
         }
@@ -790,6 +856,33 @@ mod tests {
         consensus::{BlockHeight, BranchId},
         value::Zatoshis,
     };
+
+    #[test]
+    fn bonsai_message_signature_binds_receiver_digest_and_context() {
+        let seed = SecretVec::new(vec![0x42; 32]);
+        let network = Network::TestNetwork;
+        let account = zip32::AccountId::try_from(1).unwrap();
+        // 255 UTF-8 bytes require a three-byte CompactSize length.
+        let message = "\u{96ea}".repeat(85);
+        let MessageSignature { address, pubkey, signature } = sign_message(network, &seed, account, 2, &message).unwrap();
+        let height = crate::wallet::nu8_activation_height(network).unwrap().into();
+        assert_eq!(address, receive_address(network, &seed, account, 2, height).unwrap());
+        assert!(verify_message_with_bonsai("test", &address, &message, &pubkey, &signature));
+
+        // Independently computed double SHA-256 of the framed message.
+        let digest = hex::decode("4669259d395c07086e91be0f3a0f48ff31640e76200b4b41c77c0bc2ff088a59").unwrap();
+        let pk = hex::decode(&pubkey).unwrap();
+        let mut sig = hex::decode(&signature).unwrap();
+        assert!(bonsai::verify(&pk, &digest, b"ZcashMsg", &sig).is_ok());
+        assert!(bonsai::verify(&pk, &digest, b"ZcashT", &sig).is_err());
+
+        let other_address = receive_address(network, &seed, account, 0, height).unwrap();
+        assert!(!verify_message_with_bonsai("test", &other_address, &message, &pubkey, &signature));
+        assert!(!verify_message_with_bonsai("main", &address, &message, &pubkey, &signature));
+        assert!(!verify_message_with_bonsai("test", &address, "changed", &pubkey, &signature));
+        sig[0] ^= 1;
+        assert!(!verify_message_with_bonsai("test", &address, &message, &pubkey, &hex::encode(sig)));
+    }
 
     #[test]
     fn bonsai_key_and_signed_v7_payment_round_trip() {
