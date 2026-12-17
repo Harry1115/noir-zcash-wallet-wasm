@@ -18,6 +18,7 @@ voting = ["dep:zcash_voting", "dep:futures-channel", "dep:base64", "dep:rand_cor
 voting-test-fixtures = ["voting", "zcash_voting/test-fixtures"]
 bonsai-testnet = ["bonsai"]
 bonsai = [
+    "zcash-verify/bonsai",
     "dep:base64", "dep:zakura-pq-keys", "dep:zakura-bonsai-protocol", "dep:zakura-bonsai-transparent",
     "dep:zakura-bonsai-primitives", "dep:zakura-bonsai-proofs", "dep:zakura-bonsai-orchard",
 ]
@@ -75,7 +76,7 @@ bip0039 = "0.12.0"
 secrecy = "0.8.0"
 nonempty = "0.11"
 secp256k1 = { version = "0.33", features = ["recovery", "global-context"] }
-bitcoin_hashes = "0.13"
+zcash-verify = { path = "crates/zcash-verify", default-features = false }
 hex = "0.4"
 bs58 = "0.5"
 sha2 = "0.10"

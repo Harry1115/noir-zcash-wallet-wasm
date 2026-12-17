@@ -80,6 +80,23 @@ headers for the page, workers, and loaded resources. The separate
 The container checks the shared-memory import contract, required wallet/voting
 exports, and the absence of voting test-only exports before copying any output.
 
+## Standalone Bonsai verifier
+
+From this repository's root, run `make build-verify-wasm` with the pinned Rust
+toolchain, wasm-pack, wasm-bindgen 0.2.122, wasm-opt 117 and Node.js. This target
+uses `crates/zcash-verify/Cargo.lock`, overrides the wallet's threaded linker flags
+and writes only the verifier package to `pkg-verify/`, leaving `pkg/` untouched.
+It checks for non-shared memory, no imports and a verification-only API, then
+prints the package SHA-256 hashes. Record the tool versions and source revision
+alongside the hashes. The wallet Docker target does not build this package.
+
+Run `node tests/check_verify_wasm.mjs path/to/vector.json` to check a public
+vector with `network` (`main` or `test`), `address`, `message`, `pubkey` (hex)
+and `signature` (standard Base64). Use the expected address and network, not
+values inferred from the signature.
+
+## Wallet browser smoke test
+
 The release package can be exercised in Chrome with the repository's isolated
 test server and synthetic wallet fixtures:
 

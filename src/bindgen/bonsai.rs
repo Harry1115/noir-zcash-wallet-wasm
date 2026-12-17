@@ -1,14 +1,17 @@
-use super::sign::{MessageSignature, message_digest};
+use super::sign::MessageSignature;
 use crate::{Error, Network};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bip0039::{English, Mnemonic};
 use secrecy::{SecretVec, Zeroize};
 use wasm_bindgen::prelude::wasm_bindgen;
 use zakura_bonsai_protocol::consensus::{BlockHeight as BonsaiHeight, MAIN_NETWORK, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK};
-use zakura_bonsai_transparent::pq::{ParameterSet, bonsai, single_key};
+#[cfg(test)]
+use zakura_bonsai_transparent::pq::bonsai;
+use zakura_bonsai_transparent::pq::{ParameterSet, single_key};
 use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqPublicKeyRecord, PqSignRequest, PqSigner, SeedPqSigner};
 use zcash_address::unified::{PqP2shReceiver, PqScheme, Revision};
 use zcash_keys::address::UnifiedAddress;
+use zcash_verify::{MESSAGE_CONTEXT, message_digest};
 
 #[derive(Clone)]
 struct BonsaiParameters(Network, BonsaiHeight);
@@ -89,9 +92,6 @@ pub(super) fn mnemonic_seed(phrase: &str, passphrase: &str) -> Result<SecretVec<
     Ok(secret)
 }
 
-// Wallet-specific domain for off-chain messages. ZIP 273 reserves ZcashT for spends.
-const MESSAGE_CONTEXT: &[u8] = b"ZcashMsg";
-
 /// Sign the same UTF-8 message digest as sign_message_with_transparent using
 /// Bonsai and the wallet-specific ZcashMsg context. The account is a ZIP 32
 /// index and the external receiver index defaults to zero.
@@ -137,19 +137,7 @@ fn sign_message(network: Network, seed: &SecretVec<u8>, account: zip32::AccountI
 /// network and single-key Bonsai address. Malformed inputs and mismatches return false.
 #[wasm_bindgen]
 pub fn verify_message_with_bonsai(network: &str, address: &str, message: &str, pubkey: &str, signature: &str) -> bool {
-    if pubkey.len() != 2 * bonsai::PUBLIC_KEY_BYTES || Some(signature.len()) != base64::encoded_len(bonsai::SIGNATURE_BYTES, true) {
-        return false;
-    }
-    let (Ok(network), Ok(public_key)) = (network.parse(), hex::decode(pubkey)) else {
-        return false;
-    };
-    let (Ok(expected), Ok(receiver)) = (read_utxos::parse_receiver(network, address), receiver_for_key(&public_key)) else {
-        return false;
-    };
-    expected.receiver == receiver
-        && BASE64
-            .decode(signature)
-            .is_ok_and(|sig| bonsai::verify(&public_key, &message_digest(message), MESSAGE_CONTEXT, &sig).is_ok())
+    zcash_verify::verify_message_with_bonsai(network, address, message, pubkey, signature)
 }
 
 pub(super) mod read_utxos {

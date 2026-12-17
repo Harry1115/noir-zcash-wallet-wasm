@@ -4734,6 +4734,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "zcash-verify"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bitcoin_hashes",
+ "hex",
+ "zcash_address",
+ "zcash_protocol",
+ "zcash_script",
+ "zpq-blake2-160",
+]
+
+[[package]]
 name = "zcash-wallet-wasm"
 version = "0.1.0"
 dependencies = [
@@ -4741,7 +4754,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bip0039",
- "bitcoin_hashes",
  "bs58",
  "console_error_panic_hook",
  "ff",
@@ -4788,6 +4800,7 @@ dependencies = [
  "zakura-proofs",
  "zakura-protocol",
  "zakura-transparent",
+ "zcash-verify",
  "zcash_address",
  "zcash_client_backend",
  "zcash_client_memory",
