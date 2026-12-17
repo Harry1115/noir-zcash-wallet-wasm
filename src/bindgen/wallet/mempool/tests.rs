@@ -102,7 +102,7 @@ async fn all_pools_match_history_account_ids_without_writing_wallet_state() {
         .freeze()
         .unwrap();
     let mut wallet = RwLock::new(db);
-    let rows = scan(&wallet, [bytes(&legacy)].into_iter()).await.unwrap();
+    let rows = scan(&wallet, [bytes(&legacy)].into_iter(), &HashMap::new()).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].account_id, *first);
     assert_eq!(rows[0].amount_zatoshis, "90000");
@@ -113,8 +113,8 @@ async fn all_pools_match_history_account_ids_without_writing_wallet_state() {
     let raw = bytes(&tx);
     let trailing = [&raw[..], &[0]].concat();
     let before = state(wallet.get_mut());
-    assert!(scan(&wallet, [vec![], trailing].into_iter()).await.unwrap().is_empty());
-    let rows = scan(&wallet, [raw.clone(), raw].into_iter()).await.unwrap();
+    assert!(scan(&wallet, [vec![], trailing].into_iter(), &HashMap::new()).await.unwrap().is_empty());
+    let rows = scan(&wallet, [raw.clone(), raw].into_iter(), &HashMap::new()).await.unwrap();
     let db = wallet.get_mut();
     assert_eq!(state(db), before);
     assert_eq!(rows.len(), 2);
@@ -130,7 +130,7 @@ async fn all_pools_match_history_account_ids_without_writing_wallet_state() {
         });
         assert_eq!(serde_json::to_value(row).unwrap(), receipt);
     }
-    assert!(scan(&wallet, [bytes(&tx)].into_iter()).await.unwrap().is_empty());
+    assert!(scan(&wallet, [bytes(&tx)].into_iter(), &HashMap::new()).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -164,8 +164,58 @@ async fn external_only_excludes_change_recoverable_self_payments_and_shielding()
         &payment(foreign_input, Scope::External, false, TIP),
         &external,
     ];
-    let rows = scan(&RwLock::new(db), batch.into_iter().map(bytes)).await.unwrap();
+    let rows = scan(&RwLock::new(db), batch.into_iter().map(bytes), &HashMap::new()).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].txid, external.txid().to_string());
     assert!(serde_json::to_value(&rows[0]).unwrap().get("expiryHeight").is_none());
+}
+
+#[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn bonsai_receipts_group_by_address_without_changing_state() {
+    use crate::bindgen::bonsai::{read_utxos::parse_receiver, receive_address};
+    use transparent::bundle::pq::{Commitment, Output, Scheme};
+    let mut db = MemoryWalletDb::new(NETWORK, 100);
+    let (id, _) = account(&mut db, 9);
+    db.update_chain_tip(TIP).unwrap();
+    let seed = secrecy::SecretVec::new(vec![31; 32]);
+    let address = |index| receive_address(NETWORK, &seed, zip32::AccountId::try_from(9).unwrap(), index, TIP.into()).unwrap();
+    let first = address(0);
+    let second = address(1);
+    db.put_bonsai_receivers(id, [(0, first.clone()), (1, second.clone())].into()).unwrap();
+    let output = |address| {
+        let parsed = parse_receiver(NETWORK, address).unwrap();
+        Output::new(
+            Zatoshis::const_from_u64(20_000),
+            Scheme::BONSAI,
+            Commitment::from_bytes(*parsed.receiver.commitment()),
+        )
+    };
+    let spend = TxIn::from_parts(OutPoint::new([5; 32], 0), Script::default(), u32::MAX);
+    let outputs = vec![output(&first), output(&second), output(&first)];
+    let bundle = Bundle::from_parts(vec![spend], vec![], vec![], outputs, transparent::bundle::Authorized);
+    let tx = TransactionData::<TxAuthorized>::from_parts_v7_balanced(
+        BranchId::Nu8,
+        0,
+        TIP + 20,
+        ZatBalance::const_from_i64(10_000),
+        |_| Some(Zatoshis::const_from_u64(70_000)),
+        Zatoshis::ZERO,
+        Some(bundle),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap();
+    let before = state(&mut db);
+    let mut wallet = RwLock::new(db);
+    let rows = scan(&wallet, [bytes(&tx)].into_iter(), &HashMap::new()).await.unwrap();
+    assert_eq!(state(wallet.get_mut()), before);
+    assert_eq!(rows.len(), 2);
+    for (address, amount, index) in [(first, "40000", 0), (second, "20000", 1)] {
+        let row = rows.iter().find(|row| row.bonsai_address.as_ref() == Some(&address)).unwrap();
+        assert_eq!((row.account_id, row.amount_zatoshis.as_str(), row.output_index), (*id, amount, Some(index)));
+    }
 }

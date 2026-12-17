@@ -991,6 +991,8 @@ mod tests {
         assert_eq!(quote["amountZats"], u64::from(payment.value).to_string());
         assert_eq!(quote["feeZats"], u64::from(payment.fee).to_string());
         assert_eq!(bundle.pq_outputs()[0].commitment().as_bytes(), receiver.receiver.commitment());
+        let owned = [(*receiver.receiver.commitment(), (account_id, receiver.address.clone()))].into();
+        assert!(crate::bindgen::wallet::mempool::bonsai_payments(bundle, &owned).is_none());
         assert_eq!(
             [payment.value, payment.fee, bundle.pq_outputs()[0].value()]
                 .into_iter()
