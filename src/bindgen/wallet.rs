@@ -452,25 +452,6 @@ impl WebWallet {
     }
 
     #[cfg(feature = "bonsai")]
-    async fn bonsai_ironwood_anchor(
-        &self,
-        destination: &crate::bindgen::bonsai::spend::Destination,
-        height: u32,
-    ) -> Result<Option<zakura_bonsai_orchard::Anchor>, Error> {
-        use crate::bindgen::bonsai::spend::Destination;
-
-        if !matches!(destination, Destination::Ironwood(_)) {
-            return Ok(None);
-        }
-        let db = self.inner.db.read().await;
-        let anchor = db
-            .ironwood_output_anchor(height.into())?
-            .and_then(|bytes| zakura_bonsai_orchard::Anchor::from_bytes(bytes).into())
-            .ok_or_else(|| Error::Generic("Sync the Ironwood commitment tree before sending".into()))?;
-        Ok(Some(anchor))
-    }
-
-    #[cfg(feature = "bonsai")]
     async fn bonsai_prepare_transfer(
         &self,
         account_id: u32,
@@ -486,10 +467,16 @@ impl WebWallet {
         let amount = value_zats.map(Zatoshis::from_u64).transpose()?;
         let payment_recipient = spend::PaymentRecipient::parse(self.inner.network, recipient, expiry_delta_blocks)?;
         let receiver = read_utxos::parse_receiver(self.inner.network, source)?;
-        let (height, block_hash, coins, amounts) = self
+        let ironwood = matches!(payment_recipient.destination, spend::Destination::Ironwood(_));
+        let (height, block_hash, coins, amounts, ironwood_anchor) = self
             .inner
-            .with_bonsai_read(async |mut client, height| {
+            .with_bonsai_scanned_read(ironwood, async |mut client, height| {
                 let block_hash = self.bonsai_block_hash(&mut client, height).await?;
+                let ironwood_anchor = if ironwood && previous.is_none() {
+                    Some(self.inner.bonsai_ironwood_anchor(height.into(), &block_hash).await?)
+                } else {
+                    None
+                };
                 let mut coins = self.bonsai_receiver_funds(&mut client, &receiver, height).await?.spendable;
                 let amounts = spend::select_payment_inputs(self.inner.network, &mut coins, height, &payment_recipient, amount)?;
                 if self.bonsai_block_hash(&mut client, height).await? != block_hash {
@@ -502,7 +489,7 @@ impl WebWallet {
                 {
                     return Err(Error::BonsaiQuoteChanged);
                 }
-                Ok((height, block_hash, coins, amounts))
+                Ok((height, block_hash, coins, amounts, ironwood_anchor))
             })
             .await?;
         let quote = spend::TransferQuote::new(account_id, source, recipient, amount, &coins, &amounts, expiry_delta_blocks);
@@ -512,6 +499,7 @@ impl WebWallet {
             quote,
             receiver,
             coins,
+            ironwood_anchor,
             height,
             block_hash,
         })
@@ -1511,7 +1499,6 @@ impl WebWallet {
         let prepared = self
             .bonsai_prepare_transfer(account_id, &source, recipient, value_zats, expiry_delta_blocks, None)
             .await?;
-        self.bonsai_ironwood_anchor(&prepared.recipient.destination, prepared.height).await?;
         Ok(serde_wasm_bindgen::to_value(&prepared.quote)?)
     }
 
@@ -1573,7 +1560,6 @@ impl WebWallet {
             .map_err(bonsai_requote_if_insufficient)?;
         prepared.quote.require_approval(approved_quote_id)?;
         let expiry_time = prepared.recipient.expiry_time;
-        let anchor = self.bonsai_ironwood_anchor(&prepared.recipient.destination, prepared.height).await?;
         let payment = spend::prepare_payment(
             self.inner.network,
             &seed,
@@ -1583,7 +1569,7 @@ impl WebWallet {
             &prepared.coins,
             prepared.height,
             prepared.recipient,
-            anchor,
+            prepared.ironwood_anchor,
             prepared.amounts,
         )?
         .sign()?;
