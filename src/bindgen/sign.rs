@@ -12,6 +12,7 @@ use std::str::FromStr;
 use zcash_keys::keys::transparent::{NonHardenedChildIndex, TransparentKeyScope};
 use wasm_bindgen::prelude::wasm_bindgen;
 use zcash_protocol::consensus::{NetworkConstants, Parameters};
+use zcash_verify::message_digest;
 
 pub(crate) async fn pczt_sign_inner(
     network: Network,
@@ -262,27 +263,21 @@ pub(crate) fn sign_delegation_owned(
         .map_err(|_| invalid())
 }
 
-fn encode_compact_size(size: usize) -> Vec<u8> {
-    let mut result = Vec::new();
-    match size {
-        0x00..=0xfc => {
-            result.push(size as u8);
-        }
-        0x00fd..=0xffff => {
-            result.push(0xfd);
-            result.extend_from_slice(&(size as u16).to_le_bytes());
-        }
-        0x0001_0000..=0xffff_ffff => {
-            result.push(0xfe);
-            result.extend_from_slice(&(size as u32).to_le_bytes());
-        }
-        _ => {
-            result.push(0xff);
-            result.extend_from_slice(&(size as u64).to_le_bytes());
-        }
-    }
-    result
+#[derive(serde::Serialize)]
+pub(super) struct MessageSignature {
+    pub(super) signature: String,
+    pub(super) pubkey: String,
+    pub(super) address: String,
 }
+
+#[wasm_bindgen(typescript_custom_section)]
+const MESSAGE_SIGNATURE: &str = r#"
+export interface MessageSignature {
+    signature: string;
+    pubkey: string;
+    address: string;
+}
+"#;
 
 /// Sign a message with the transparent address private key
 ///
@@ -309,26 +304,17 @@ fn encode_compact_size(size: usize) -> Vec<u8> {
 /// const result = await sign_message_with_transparent("main", usk, "Hello Zcash!", undefined);
 /// // Return the signature to the requesting flow; avoid logging account identifiers.
 /// ```
-#[wasm_bindgen]
+#[wasm_bindgen(unchecked_return_type = "MessageSignature")]
 pub fn sign_message_with_transparent(
     network: &str,
     usk: UnifiedSpendingKey,
     message: &str,
     address_index: Option<u32>,
 ) -> Result<wasm_bindgen::JsValue, Error> {
-    use bitcoin_hashes::{Hash, sha256d};
     use secp256k1::{Message as Secp256k1Message, Secp256k1};
-    use serde::{Deserialize, Serialize};
-    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
     use zcash_client_backend::encoding::AddressCodec;
     use zcash_keys::keys::UnifiedAddressRequest;
-
-    #[derive(Serialize, Deserialize)]
-    struct SignatureResult {
-        signature: String,
-        pubkey: String,
-        address: String,
-    }
+    use zcash_keys::keys::transparent::{IncomingViewingKey, NonHardenedChildIndex};
 
     let net = Network::from_str(network)?;
     let usk_inner: zcash_keys::keys::UnifiedSpendingKey = usk.into();
@@ -367,18 +353,7 @@ pub fn sign_message_with_transparent(
     let pubkey_uncompressed = public_key.serialize_uncompressed();
     let pubkey_hex = hex::encode(pubkey_uncompressed);
 
-    // Create message hash following Zcash message signing convention
-    // "Zcash Signed Message:\n" + message
-    let mut msg_bytes = Vec::new();
-    let prefix = "Zcash Signed Message:\n";
-    msg_bytes.extend_from_slice(&encode_compact_size(prefix.len()));
-    msg_bytes.extend_from_slice(prefix.as_bytes());
-    msg_bytes.extend_from_slice(&encode_compact_size(message.len()));
-    msg_bytes.extend_from_slice(message.as_bytes());
-
-    // Double SHA256
-    let hash = sha256d::Hash::hash(&msg_bytes);
-    let message_hash = Secp256k1Message::from_digest(hash.to_byte_array());
+    let message_hash = Secp256k1Message::from_digest(message_digest(message));
 
     // Sign with recovery ID
     let signature = secp.sign_ecdsa_recoverable(message_hash, &privkey);
@@ -395,7 +370,7 @@ pub fn sign_message_with_transparent(
     full_sig.extend_from_slice(&sig_bytes);
     let signature_hex = hex::encode(&full_sig);
 
-    let result = SignatureResult {
+    let result = MessageSignature {
         signature: signature_hex,
         pubkey: pubkey_hex,
         address: address_str,

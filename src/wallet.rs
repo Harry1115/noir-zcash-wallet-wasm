@@ -283,6 +283,11 @@ fn lightwalletd_can_retry(status: &tonic::Status) -> bool {
     is_retryable_transport_error(status) || status.code() == tonic::Code::DeadlineExceeded
 }
 
+#[cfg(feature = "bonsai")]
+fn bonsai_read_can_retry(status: &tonic::Status) -> bool {
+    lightwalletd_can_retry(status) || (status.code() == tonic::Code::Internal && status.message() == "Missing response message.")
+}
+
 async fn log_lightwalletd_failure<R>(attempt: impl Future<Output = Result<R, Error>>) -> Result<R, Error> {
     let (result, rpc) = LightwalletdRpc::track(attempt).await;
     if let (Err(Error::Grpc(status)), Some(rpc)) = (&result, rpc) {
@@ -1242,12 +1247,21 @@ struct LightwalletdFallback<T> {
     clients: Vec<CompactTxStreamerClient<T>>,
     nu8_rpc_groups: Vec<Vec<usize>>,
     preferred: AtomicUsize,
+    #[cfg(feature = "bonsai")]
+    bonsai_preferred: AtomicUsize,
     transparent_history: Vec<TransparentHistoryEndpoint>,
     transparent_history_preferred: std::sync::Mutex<Option<(usize, Instant)>>,
 }
 
 #[cfg(feature = "bonsai")]
 type BonsaiCheckpoint = (BlockHeight, [u8; 32]);
+
+#[cfg(feature = "bonsai")]
+#[derive(Clone, Copy)]
+enum BonsaiAnchor {
+    Scanned(BlockHeight),
+    FirstReceiver,
+}
 
 pub struct Wallet<W, T> {
     /// Internal database used to maintain wallet data (e.g. accounts, transactions, cached blocks)
@@ -1379,6 +1393,34 @@ impl<P, T> Wallet<MemoryWalletDb<P>, T>
 where
     P: Parameters,
 {
+    #[cfg(feature = "bonsai")]
+    pub(crate) async fn bonsai_ironwood_anchor(&self, tip: BlockHeight, block_hash: &str) -> Result<zakura_bonsai_orchard::Anchor, Error> {
+        let mut db = self.db.write().await;
+        if db.block_metadata(tip)?.is_none_or(|block| hex::encode(block.block_hash().0) != block_hash) {
+            return Err(Error::BonsaiQuoteChanged);
+        }
+        let scanned = db.block_max_scanned()?.ok_or(Error::IronwoodAnchorUnavailable)?.block_height();
+        if scanned > tip + 1 {
+            return Err(Error::IronwoodAnchorUnavailable);
+        }
+        let activation = nu8_activation_height(self.network).unwrap_or(tip);
+        let oldest = activation.max(scanned.max(tip).saturating_sub(PRUNING_DEPTH as u32 - 1));
+        for candidate in (u32::from(oldest)..=u32::from(scanned.min(tip))).rev() {
+            let checkpoint = BlockHeight::from_u32(candidate);
+            if db.block_metadata(checkpoint)?.is_none() {
+                break;
+            }
+            if let Some(root) = db
+                .with_ironwood_tree_mut(|tree| tree.root_at_checkpoint_id(&checkpoint))
+                .map_err(|_| Error::IronwoodAnchorUnavailable)?
+                .flatten()
+            {
+                return Option::from(zakura_bonsai_orchard::Anchor::from_bytes(root.to_bytes())).ok_or(Error::IronwoodAnchorUnavailable);
+            }
+        }
+        Err(Error::IronwoodAnchorUnavailable)
+    }
+
     pub async fn spendability_diagnostics(
         &self,
         account_id: <MemoryWalletDb<P> as WalletRead>::AccountId,
@@ -1485,6 +1527,8 @@ where
                 clients: clients.into_iter().map(CompactTxStreamerClient::new).collect(),
                 nu8_rpc_groups,
                 preferred: AtomicUsize::new(0),
+                #[cfg(feature = "bonsai")]
+                bonsai_preferred: AtomicUsize::new(0),
                 transparent_history_preferred: Default::default(),
             })
         });
@@ -1519,6 +1563,13 @@ where
         CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone(), options)
     }
 
+    fn lightwalletd_candidates(&self, preferred: usize) -> impl Iterator<Item = (usize, CompactTxStreamerClient<T>)> {
+        let backups = self.lightwalletd_fallback.as_ref().map_or(&[][..], |fallback| fallback.clients.as_slice());
+        std::iter::once(preferred)
+            .chain((0..=backups.len()).filter(move |&index| index != preferred))
+            .map(move |index| (index, if index == 0 { self.client.clone() } else { backups[index - 1].clone() }))
+    }
+
     async fn with_lightwalletd<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>) -> Result<R, Error> {
         self.with_lightwalletd_interruptible(
             request,
@@ -1537,21 +1588,10 @@ where
             return request(self.client.clone(), 0, false).await;
         };
         let preferred = fallback.preferred.load(Ordering::Relaxed);
-        let client_at = |index: usize| {
-            if index == 0 {
-                self.client.clone()
-            } else {
-                fallback.clients[index - 1].clone()
-            }
-        };
-        let mut last_error = match log_lightwalletd_failure(request(client_at(preferred), preferred, false)).await {
-            Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => status,
-            result => return result,
-        };
-
-        for index in (0..=fallback.clients.len()).filter(|index| *index != preferred) {
-            let client = client_at(index);
-            if index != 0 {
+        let mut last_error = None;
+        for (index, client) in self.lightwalletd_candidates(preferred) {
+            let retry = index != preferred;
+            if retry && index != 0 {
                 let info = await_sync_stage(
                     self.check_lightwalletd_network(client.clone()),
                     #[cfg(target_arch = "wasm32")]
@@ -1564,17 +1604,17 @@ where
                     Err(_) => continue,
                 }
             }
-            match log_lightwalletd_failure(request(client, index, true)).await {
-                Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => last_error = status,
+            match log_lightwalletd_failure(request(client, index, retry)).await {
+                Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => last_error = Some(status),
                 result => {
-                    if result.is_ok() {
+                    if retry && result.is_ok() {
                         let _ = fallback.preferred.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
                     }
                     return result;
                 }
             }
         }
-        Err(last_error.into())
+        Err(last_error.expect("the preferred Lightwalletd was attempted").into())
     }
 
     async fn lightwalletd_info(&self, mut client: CompactTxStreamerClient<T>) -> Result<service::LightdInfo, Error> {
@@ -1630,6 +1670,10 @@ where
         if tip.zip(nu7_height).is_none_or(|(tip, nu7)| tip < nu7) {
             return Ok(Nu8Consensus::default());
         }
+        Ok(self.collect_nu8_reports().await)
+    }
+
+    async fn collect_nu8_reports(&self) -> Nu8Consensus {
         let groups = self.nu8_rpc_clients();
         let reports = futures_util::future::join_all(groups.iter().map(|group| async {
             let requests = group.iter().cloned().map(|client| {
@@ -1644,16 +1688,18 @@ where
             futures_util::future::select_ok(requests).await.ok().map(|(report, _)| report)
         }))
         .await;
-        Ok(Nu8Consensus {
+        Nu8Consensus {
             reports: reports.into_iter().flatten().collect(),
             operator_count: groups.len(),
-        })
+        }
     }
 
     #[cfg(feature = "bonsai")]
-    async fn verified_bonsai_checkpoint(&self, mut client: CompactTxStreamerClient<T>, height: BlockHeight) -> Result<[u8; 32], ()> {
-        let local = self.db.read().await.block_metadata(height).ok().flatten().ok_or(())?;
-        let hash = local.block_hash().0;
+    async fn bonsai_checkpoint_hash(&self, mut client: CompactTxStreamerClient<T>, height: BlockHeight, anchor: BonsaiAnchor) -> Result<[u8; 32], ()> {
+        let local = self.db.read().await.block_metadata(height).map_err(|_| ())?;
+        if matches!(anchor, BonsaiAnchor::Scanned(_)) && local.is_none() {
+            return Err(());
+        }
         let request = service::BlockId {
             height: u64::from(u32::from(height)),
             hash: vec![],
@@ -1663,7 +1709,8 @@ where
             .map_err(|_| ())?
             .map_err(|_| ())?
             .into_inner();
-        if block.hash.as_slice() != hash || block.height != u64::from(u32::from(height)) {
+        let hash: [u8; 32] = block.hash.try_into().map_err(|_| ())?;
+        if hash == [0; 32] || local.is_some_and(|b| b.block_hash().0 != hash) || block.height != u64::from(u32::from(height)) {
             return Err(());
         }
         Ok(hash)
@@ -1671,32 +1718,131 @@ where
 
     #[cfg(feature = "bonsai")]
     pub(crate) async fn bonsai_status(&self) -> BonsaiStatus {
-        let Some(tip) = self.db.read().await.chain_height().ok().flatten() else {
-            return BonsaiStatus::Unknown;
-        };
-        let activation = nu8_activation_height(self.network);
-        if activation.is_some_and(|height| tip < height) {
-            return BonsaiStatus::Inactive;
+        match self.with_bonsai_read(async |_, height| Ok(height)).await {
+            Ok(height) => BonsaiStatus::Ready(height.into()),
+            Err(Error::BonsaiInactive) => BonsaiStatus::Inactive,
+            Err(Error::BonsaiPqUnavailable) => BonsaiStatus::PqUnavailable,
+            Err(_) => BonsaiStatus::Unknown,
         }
+    }
+
+    #[cfg(feature = "bonsai")]
+    pub(crate) async fn bonsai_receive_height(&self, receiver_index: u32) -> Result<BlockHeight, Error> {
+        // Only the default receiver is independent of prior receiver usage.
+        if receiver_index == 0 {
+            self.with_bonsai_anchor(BonsaiAnchor::FirstReceiver, false, async |_, height| Ok(height.into())).await
+        } else {
+            self.bonsai_status().await.height()
+        }
+    }
+
+    #[cfg(feature = "bonsai")]
+    pub(crate) async fn with_bonsai_read<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>) -> Result<R, Error> {
+        self.with_bonsai_scanned_read(false, request).await
+    }
+
+    #[cfg(feature = "bonsai")]
+    pub(crate) async fn with_bonsai_scanned_read<R>(
+        &self,
+        ironwood: bool,
+        request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let tip = self.db.read().await.chain_height().ok().flatten().ok_or(Error::BonsaiActivationUnknown)?;
+        self.with_bonsai_anchor(BonsaiAnchor::Scanned(tip), ironwood, request).await
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn with_bonsai_anchor<R>(
+        &self,
+        anchor: BonsaiAnchor,
+        ironwood: bool,
+        mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        let activation = nu8_activation_height(self.network);
+        if let BonsaiAnchor::Scanned(tip) = anchor
+            && activation.is_some_and(|height| tip < height)
+        {
+            return Err(Error::BonsaiInactive);
+        }
+        let preference = self.lightwalletd_fallback.as_ref().map(|fallback| &fallback.bonsai_preferred);
+        let preferred = preference.map_or(0, |index| index.load(Ordering::Relaxed));
+        let mut failure = Error::BonsaiActivationUnknown;
+        let mut candidates = self.lightwalletd_candidates(preferred);
+        let mut lagging = std::collections::VecDeque::new();
+        loop {
+            let (index, client, height) = if let Some((index, client)) = candidates.next() {
+                let height = match self.check_bonsai_anchor(anchor, client.clone()).await {
+                    BonsaiStatus::Ready(height) => height,
+                    BonsaiStatus::Inactive => return Err(Error::BonsaiInactive),
+                    BonsaiStatus::Unknown => continue,
+                    BonsaiStatus::PqUnavailable => {
+                        if matches!(failure, Error::BonsaiActivationUnknown) {
+                            failure = Error::BonsaiPqUnavailable;
+                        }
+                        continue;
+                    }
+                };
+                if ironwood
+                    && let BonsaiAnchor::Scanned(tip) = anchor
+                    && height < tip
+                {
+                    if height + 1 == tip {
+                        lagging.push_back((index, client, height));
+                    } else if matches!(failure, Error::BonsaiActivationUnknown | Error::BonsaiPqUnavailable) {
+                        failure = Error::IronwoodAnchorUnavailable;
+                    }
+                    continue;
+                }
+                (index, client, height)
+            } else if let Some(candidate) = lagging.pop_front() {
+                candidate
+            } else {
+                return Err(failure);
+            };
+            match request(client, height.into()).await {
+                Err(Error::Grpc(status)) if bonsai_read_can_retry(&status) => failure = Error::Grpc(status),
+                result => {
+                    if result.is_ok()
+                        && index != preferred
+                        && let Some(preference) = preference
+                    {
+                        let _ = preference.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
+                    }
+                    return result;
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn check_bonsai_anchor(&self, anchor: BonsaiAnchor, mut primary: CompactTxStreamerClient<T>) -> BonsaiStatus {
+        let activation = nu8_activation_height(self.network);
         let groups = activation.is_none().then(|| self.nu8_rpc_clients());
         if groups.as_ref().is_some_and(|groups| groups.len() < nu8::operator_quorum(groups.len())) {
             return BonsaiStatus::Unknown;
         }
-        let mut primary = self.client.clone();
         let Ok(info) = self.lightwalletd_info(primary.clone()).await else {
             return BonsaiStatus::Unknown;
         };
         let pq_support = info.pq_transparent_support;
+        let Ok(primary_tip) = BlockHeight::try_from(info.block_height) else {
+            return BonsaiStatus::Unknown;
+        };
+        let tip = match anchor {
+            BonsaiAnchor::Scanned(tip) => tip,
+            BonsaiAnchor::FirstReceiver => primary_tip,
+        };
         let Some(report) = Nu8Report::from_lightd_info(self.network, info) else {
             return BonsaiStatus::Unknown;
         };
-        let Nu8Report::ActiveBy(primary_tip) = report else {
-            if activation.is_some() {
-                return BonsaiStatus::Unknown;
+        let Nu8Report::ActiveBy(_) = report else {
+            if let Some(activation) = activation {
+                return if tip < activation { BonsaiStatus::Inactive } else { BonsaiStatus::Unknown };
             }
-            return match self.nu8_consensus().await {
-                Ok(consensus) if consensus.confirms_inactive_at(tip) => BonsaiStatus::Inactive,
-                _ => BonsaiStatus::Unknown,
+            return if self.collect_nu8_reports().await.confirms_inactive_at(tip) {
+                BonsaiStatus::Inactive
+            } else {
+                BonsaiStatus::Unknown
             };
         };
         let height = tip.min(primary_tip);
@@ -1708,15 +1854,26 @@ where
         {
             return BonsaiStatus::Unknown;
         }
-        let Ok(hash) = self.verified_bonsai_checkpoint(primary.clone(), height).await else {
+        let Ok(hash) = self.bonsai_checkpoint_hash(primary.clone(), height, anchor).await else {
             return BonsaiStatus::Unknown;
         };
         if let Some(groups) = groups
-            && !self.confirm_bonsai_quorum(groups, (height, hash), tip).await
+            && !self.confirm_bonsai_quorum(groups, (height, hash), anchor).await
         {
             return BonsaiStatus::Unknown;
         }
         let pq_available = pq_support && self.probe_bonsai_queries(&mut primary, height).await.is_ok();
+        if matches!(anchor, BonsaiAnchor::FirstReceiver) {
+            // A remote checkpoint must never populate the cache used to authorize spending.
+            if self.bonsai_checkpoint_hash(primary, height, anchor).await != Ok(hash) {
+                return BonsaiStatus::Unknown;
+            }
+            return if pq_available {
+                BonsaiStatus::Ready(height)
+            } else {
+                BonsaiStatus::PqUnavailable
+            };
+        }
         let db = self.db.read().await;
         if db.chain_height().ok().flatten() != Some(tip) || db.block_metadata(height).ok().flatten().map(|b| b.block_hash().0) != Some(hash) {
             return BonsaiStatus::Unknown;
@@ -1733,9 +1890,10 @@ where
     }
 
     #[cfg(feature = "bonsai")]
-    async fn confirm_bonsai_quorum(&self, groups: Vec<Vec<CompactTxStreamerClient<T>>>, (height, hash): BonsaiCheckpoint, tip: BlockHeight) -> bool {
+    async fn confirm_bonsai_quorum(&self, groups: Vec<Vec<CompactTxStreamerClient<T>>>, (height, hash): BonsaiCheckpoint, anchor: BonsaiAnchor) -> bool {
         let quorum = nu8::operator_quorum(groups.len());
-        let verified_tip = height == tip && self.bonsai_checkpoint.lock().is_ok_and(|checkpoint| *checkpoint == Some((height, hash)));
+        let verified_tip = matches!(anchor, BonsaiAnchor::Scanned(tip) if height == tip)
+            && self.bonsai_checkpoint.lock().is_ok_and(|checkpoint| *checkpoint == Some((height, hash)));
         let votes = futures_util::future::join_all(groups.into_iter().map(|clients| async move {
             let checks = clients.into_iter().map(|client| {
                 Box::pin(async move {
@@ -1743,13 +1901,16 @@ where
                     let Some(Nu8Report::ActiveBy(active_tip)) = Nu8Report::from_lightd_info(self.network, info) else {
                         return Err(());
                     };
-                    if active_tip <= height {
-                        return self.verified_bonsai_checkpoint(client, active_tip).await;
-                    }
-                    if !verified_tip || active_tip != height + 1 {
+                    if matches!(anchor, BonsaiAnchor::FirstReceiver) {
+                        if active_tip != height {
+                            return Err(());
+                        }
+                    } else if active_tip <= height {
+                        return self.bonsai_checkpoint_hash(client, active_tip, anchor).await;
+                    } else if !verified_tip || active_tip != height + 1 {
                         return Err(());
                     }
-                    let confirmed = self.verified_bonsai_checkpoint(client, height).await?;
+                    let confirmed = self.bonsai_checkpoint_hash(client, height, anchor).await?;
                     (confirmed == hash).then_some(hash).ok_or(())
                 })
             });

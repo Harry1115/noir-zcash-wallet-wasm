@@ -1,11 +1,17 @@
+use super::sign::MessageSignature;
 use crate::{Error, Network};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use bip0039::{English, Mnemonic};
 use secrecy::{SecretVec, Zeroize};
+use wasm_bindgen::prelude::wasm_bindgen;
 use zakura_bonsai_protocol::consensus::{BlockHeight as BonsaiHeight, MAIN_NETWORK, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK};
+#[cfg(test)]
+use zakura_bonsai_transparent::pq::bonsai;
 use zakura_bonsai_transparent::pq::{ParameterSet, single_key};
-use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqPublicKeyRecord, PqSigner, SeedPqSigner};
+use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqPublicKeyRecord, PqSignRequest, PqSigner, SeedPqSigner};
 use zcash_address::unified::{PqP2shReceiver, PqScheme, Revision};
 use zcash_keys::address::UnifiedAddress;
+use zcash_verify::{MESSAGE_CONTEXT, message_digest};
 
 #[derive(Clone)]
 struct BonsaiParameters(Network, BonsaiHeight);
@@ -33,7 +39,11 @@ impl Parameters for BonsaiParameters {
 
 pub(super) fn receive_address(network: Network, seed: &SecretVec<u8>, account: zip32::AccountId, index: u32, active_height: u32) -> Result<String, Error> {
     let (_, key) = signer_for_receiver(network, seed, account, index, active_height)?;
-    let receiver = receiver_for_key(&key)?;
+    address_for_key(network, &key.public_key)
+}
+
+fn address_for_key(network: Network, public_key: &[u8]) -> Result<String, Error> {
+    let receiver = receiver_for_key(public_key)?;
     UnifiedAddress::from_pq_p2sh_receiver(None, receiver, None, None)
         .encode_revision(&network, Revision::R2)
         .map_err(|error| Error::Generic(error.to_string()))
@@ -69,8 +79,8 @@ fn signer_for_receiver(
     Ok((signer, key))
 }
 
-fn receiver_for_key(key: &PqPublicKeyRecord) -> Result<PqP2shReceiver, Error> {
-    let commitment = single_key::commitment(ParameterSet::Bonsai, &key.public_key).map_err(|error| Error::Generic(error.to_string()))?;
+fn receiver_for_key(public_key: &[u8]) -> Result<PqP2shReceiver, Error> {
+    let commitment = single_key::commitment(ParameterSet::Bonsai, public_key).map_err(|error| Error::Generic(error.to_string()))?;
     Ok(PqP2shReceiver::from_parts(PqScheme::BONSAI, commitment))
 }
 
@@ -82,12 +92,64 @@ pub(super) fn mnemonic_seed(phrase: &str, passphrase: &str) -> Result<SecretVec<
     Ok(secret)
 }
 
+/// Sign the same UTF-8 message digest as sign_message_with_transparent using
+/// Bonsai and the wallet-specific ZcashMsg context. The account is a ZIP 32
+/// index and the external receiver index defaults to zero.
+/// Returns a Bonsai-only address, hex public key (40 bytes) and standard Base64 signature (7812 bytes).
+#[wasm_bindgen(unchecked_return_type = "MessageSignature")]
+pub fn sign_message_with_bonsai(
+    network: &str,
+    phrase: &str,
+    passphrase: &str,
+    account_index: u32,
+    message: &str,
+    receiver_index: Option<u32>,
+) -> Result<wasm_bindgen::JsValue, Error> {
+    let network = network.parse()?;
+    let account = zip32::AccountId::try_from(account_index)?;
+    let seed = mnemonic_seed(phrase, passphrase)?;
+    let result = sign_message(network, &seed, account, receiver_index.unwrap_or(0), message)?;
+    Ok(serde_wasm_bindgen::to_value(&result)?)
+}
+
+fn sign_message(network: Network, seed: &SecretVec<u8>, account: zip32::AccountId, index: u32, message: &str) -> Result<MessageSignature, Error> {
+    // Offline messages have no transaction height. Use the network's NU8 parameters for key derivation.
+    let height = crate::wallet::nu8_activation_height(network).ok_or(Error::BonsaiActivationUnknown)?;
+    let (mut signer, key) = signer_for_receiver(network, seed, account, index, height.into())?;
+    let request = PqSignRequest {
+        origin: key.origin,
+        message: message_digest(message).to_vec(),
+        ctx: MESSAGE_CONTEXT.to_vec(),
+    };
+    let signature = signer
+        .sign(&[request])
+        .map_err(|error| Error::Generic(error.to_string()))?
+        .pop()
+        .ok_or_else(|| Error::Generic("Bonsai message signature unavailable".into()))?;
+    Ok(MessageSignature {
+        address: address_for_key(network, &key.public_key)?,
+        pubkey: hex::encode(key.public_key),
+        signature: BASE64.encode(signature.0),
+    })
+}
+
+/// Verify a standard Base64 ZcashMsg signature and hex public key against the expected
+/// network and single-key Bonsai address. Malformed inputs and mismatches return false.
+#[wasm_bindgen]
+pub fn verify_message_with_bonsai(network: &str, address: &str, message: &str, pubkey: &str, signature: &str) -> bool {
+    zcash_verify::verify_message_with_bonsai(network, address, message, pubkey, signature)
+}
+
 pub(super) mod read_utxos {
     use super::*;
     use serde::Serialize;
     use std::collections::BTreeSet;
     use zcash_address::unified::{Address, Container, Encoding, Receiver};
-    use zcash_client_backend::proto::service::GetAddressUtxosReply;
+    use zcash_client_backend::{
+        data_api::{Balance, wallet::ConfirmationsPolicy},
+        proto::service::GetAddressUtxosReply,
+    };
+    use zcash_client_memory::MemoryWalletDb;
     use zcash_primitives::transaction::{Transaction, TxId, coinbase};
     use zcash_protocol::{
         consensus::{COINBASE_MATURITY_BLOCKS, Parameters as _},
@@ -137,6 +199,49 @@ pub(super) mod read_utxos {
 
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
+    pub(crate) struct BonsaiBalance {
+        total_balance: String,
+        spendable_balance: String,
+        pending_balance: String,
+    }
+
+    pub(crate) struct ReceiverFunds {
+        pub(crate) balance: BonsaiBalance,
+        pub(crate) spendable: Vec<BonsaiUtxo>,
+    }
+
+    /// Use the same snapshot and confirmation rules for display and input selection.
+    pub(crate) fn receiver_funds(db: &MemoryWalletDb<Network>, policy: ConfirmationsPolicy, height: u32, coins: &[BonsaiUtxo]) -> Result<ReceiverFunds, Error> {
+        let target = height + 1;
+        let occupied = db.occupied_pq_outpoints(target.into())?;
+        let mut balance = Balance::ZERO;
+        let mut spendable = Vec::new();
+        for coin in coins {
+            if occupied.contains(&coin.outpoint) {
+                continue;
+            }
+            let confirmations = target.saturating_sub(coin.mined_height);
+            let confirmed =
+                confirmations >= u32::from(policy.untrusted()) || (confirmations >= u32::from(policy.trusted()) && db.is_local_pq_change(&coin.outpoint)?);
+            if confirmed && coin.maturity_height.is_none_or(|first| target >= first) {
+                balance.add_spendable_value(coin.value)?;
+                spendable.push(coin.clone());
+            } else {
+                balance.add_pending_spendable_value(coin.value)?;
+            }
+        }
+        Ok(ReceiverFunds {
+            balance: BonsaiBalance {
+                total_balance: u64::from(balance.total()).to_string(),
+                spendable_balance: u64::from(balance.spendable_value()).to_string(),
+                pending_balance: u64::from(balance.value_pending_spendability()).to_string(),
+            },
+            spendable,
+        })
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
     pub(crate) struct Discovery {
         pub(crate) receivers: Vec<DiscoveredReceiver>,
         pub(crate) next_receiver_index: Option<u32>,
@@ -149,6 +254,7 @@ pub(super) mod read_utxos {
     pub(crate) struct DiscoveredReceiver {
         pub(crate) index: u32,
         pub(crate) address: String,
+        pub(crate) balance: BonsaiBalance,
         pub(crate) utxos: Vec<BonsaiUtxo>,
         pub(crate) history: Vec<HistoryEntry>,
     }
@@ -214,7 +320,15 @@ pub(super) mod read_utxos {
             self.outpoints.values().any(|coin| coin.mined_height <= settled_height)
         }
 
-        pub(crate) fn into_receiver(self, index: u32, address: String, settled_height: u32) -> Result<(DiscoveredReceiver, bool), Error> {
+        pub(crate) fn into_receiver(
+            self,
+            index: u32,
+            address: String,
+            settled_height: u32,
+            db: &MemoryWalletDb<Network>,
+            policy: ConfirmationsPolicy,
+            height: u32,
+        ) -> Result<(DiscoveredReceiver, bool), Error> {
             let was_paid = self.was_paid(settled_height);
             let mut transactions = std::collections::BTreeMap::new();
             let mut spent_outpoints = std::collections::HashSet::new();
@@ -239,6 +353,7 @@ pub(super) mod read_utxos {
                 }
             }
             let mut utxos: Vec<_> = self.outpoints.into_values().filter(|coin| !spent_outpoints.contains(&coin.outpoint)).collect();
+            let balance = receiver_funds(db, policy, height, &utxos)?.balance;
             let sort = |coins: &mut Vec<BonsaiUtxo>| coins.sort_unstable_by(|a, b| (&a.txid, a.output_index).cmp(&(&b.txid, b.output_index)));
             sort(&mut utxos);
             let history = transactions
@@ -259,6 +374,7 @@ pub(super) mod read_utxos {
                 DiscoveredReceiver {
                     index,
                     address,
+                    balance,
                     utxos,
                     history,
                 },
@@ -285,7 +401,7 @@ pub(super) mod read_utxos {
         coinbase::is_coinbase(tx).then(|| height.saturating_add(COINBASE_MATURITY_BLOCKS))
     }
 
-    pub(crate) fn spendable_prevout(coin: &BonsaiUtxo, receiver: &ReceiverAddress, tx: &Transaction, mined_height: u64, target: u32) -> Result<bool, Error> {
+    pub(crate) fn validate_prevout(coin: &mut BonsaiUtxo, receiver: &ReceiverAddress, tx: &Transaction, mined_height: u64) -> Result<(), Error> {
         let invalid = || Error::Generic("Bonsai UTXO does not match its funding transaction".into());
         if tx.txid().as_ref() != coin.outpoint.hash() || mined_height != u64::from(coin.mined_height) {
             return Err(invalid());
@@ -299,7 +415,8 @@ pub(super) mod read_utxos {
         {
             return Err(invalid());
         }
-        Ok(maturity_height(tx, coin.mined_height).is_none_or(|height| target >= height))
+        coin.maturity_height = maturity_height(tx, coin.mined_height);
+        Ok(())
     }
 
     pub(crate) fn validate_replies(receiver: &ReceiverAddress, tip: u32, replies: Vec<GetAddressUtxosReply>) -> Result<Vec<BonsaiUtxo>, Error> {
@@ -351,7 +468,6 @@ pub(super) mod spend {
         builder::TransparentSigningSet,
         bundle::{OutPoint as BonsaiOutPoint, TxOut},
     };
-    use zakura_pq_keys::PqSignRequest;
     use zcash_keys::address::Address;
     use zcash_primitives::transaction::Transaction;
     use zcash_protocol::value::Zatoshis;
@@ -383,6 +499,7 @@ pub(super) mod spend {
         pub(crate) quote: TransferQuote,
         pub(crate) receiver: read_utxos::ReceiverAddress,
         pub(crate) coins: Vec<read_utxos::BonsaiUtxo>,
+        pub(crate) ironwood_anchor: Option<zakura_bonsai_orchard::Anchor>,
         pub(crate) height: u32,
         pub(crate) block_hash: String,
     }
@@ -663,7 +780,7 @@ pub(super) mod spend {
     ) -> Result<PreparedPayment<'seed>, Error> {
         let expiry = recipient.transaction_expiry(tip)?;
         let (signer, key) = signer_for_receiver(network, seed, account, index, tip)?;
-        let receiver = receiver_for_key(&key)?;
+        let receiver = receiver_for_key(&key.public_key)?;
         if source.receiver != receiver {
             return Err(Error::InvalidAddress);
         }
@@ -775,10 +892,13 @@ mod tests {
     use secrecy::ExposeSecret;
     use zcash_address::ZcashAddress;
     use zcash_client_backend::{
-        data_api::{Account, AccountBirthday, AccountPurpose, WalletRead, WalletWrite, Zip32Derivation, chain::ChainState, wallet::ConfirmationsPolicy},
+        data_api::{
+            Account, AccountBirthday, AccountPurpose, SentTransaction, SentTransactionOutput, WalletRead, WalletWrite, Zip32Derivation, chain::ChainState,
+            wallet::ConfirmationsPolicy,
+        },
         encoding::AddressCodec,
         proto::service::{GetAddressUtxosReply, PqOutputData},
-        wallet::WalletTransparentOutput,
+        wallet::{Recipient, WalletTransparentOutput},
     };
     use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey, transparent::TransparentKeyScope};
     use zcash_primitives::{
@@ -790,6 +910,33 @@ mod tests {
         consensus::{BlockHeight, BranchId},
         value::Zatoshis,
     };
+
+    #[test]
+    fn bonsai_message_signature_binds_receiver_digest_and_context() {
+        let seed = SecretVec::new(vec![0x42; 32]);
+        let network = Network::TestNetwork;
+        let account = zip32::AccountId::try_from(1).unwrap();
+        // 255 UTF-8 bytes require a three-byte CompactSize length.
+        let message = "\u{96ea}".repeat(85);
+        let MessageSignature { address, pubkey, signature } = sign_message(network, &seed, account, 2, &message).unwrap();
+        let height = crate::wallet::nu8_activation_height(network).unwrap().into();
+        assert_eq!(address, receive_address(network, &seed, account, 2, height).unwrap());
+        assert!(verify_message_with_bonsai("test", &address, &message, &pubkey, &signature));
+
+        // Independently computed double SHA-256 of the framed message.
+        let digest = hex::decode("4669259d395c07086e91be0f3a0f48ff31640e76200b4b41c77c0bc2ff088a59").unwrap();
+        let pk = hex::decode(&pubkey).unwrap();
+        let mut sig = BASE64.decode(&signature).unwrap();
+        assert!(bonsai::verify(&pk, &digest, b"ZcashMsg", &sig).is_ok());
+        assert!(bonsai::verify(&pk, &digest, b"ZcashT", &sig).is_err());
+
+        let other_address = receive_address(network, &seed, account, 0, height).unwrap();
+        assert!(!verify_message_with_bonsai("test", &other_address, &message, &pubkey, &signature));
+        assert!(!verify_message_with_bonsai("main", &address, &message, &pubkey, &signature));
+        assert!(!verify_message_with_bonsai("test", &address, "changed", &pubkey, &signature));
+        sig[0] ^= 1;
+        assert!(!verify_message_with_bonsai("test", &address, &message, &pubkey, &BASE64.encode(sig)));
+    }
 
     #[test]
     fn bonsai_key_and_signed_v7_payment_round_trip() {
@@ -898,6 +1045,8 @@ mod tests {
         assert_eq!(quote["amountZats"], u64::from(payment.value).to_string());
         assert_eq!(quote["feeZats"], u64::from(payment.fee).to_string());
         assert_eq!(bundle.pq_outputs()[0].commitment().as_bytes(), receiver.receiver.commitment());
+        let owned = [(*receiver.receiver.commitment(), (account_id, receiver.address.clone()))].into();
+        assert!(crate::bindgen::wallet::mempool::bonsai_payments(bundle, &owned).is_none());
         assert_eq!(
             [payment.value, payment.fee, bundle.pq_outputs()[0].value()]
                 .into_iter()
@@ -948,7 +1097,49 @@ mod tests {
 
         let mut history = read_utxos::ReceiverHistory::default();
         history.record(&payment.tx, &receiver, height + 1).unwrap();
-        let (restored, _) = history.into_receiver(0, receiver.address.clone(), height + 10).unwrap();
+        let policy = ConfirmationsPolicy::new(2.try_into().unwrap(), 4.try_into().unwrap(), false).unwrap();
+        let (restored, settled) = history.into_receiver(0, receiver.address.clone(), height, &db, policy, height + 2).unwrap();
+        assert!(!settled);
+        let change = u64::from(bundle.pq_outputs()[0].value()).to_string();
+        let pending = serde_json::json!({"totalBalance": change, "spendableBalance": "0", "pendingBalance": change});
+        let available = serde_json::json!({"totalBalance": change, "spendableBalance": change, "pendingBalance": "0"});
+        assert_eq!(serde_json::to_value(&restored.balance).unwrap(), pending);
+        let funds = |db: &zcash_client_memory::MemoryWalletDb<Network>, confirmations| {
+            read_utxos::receiver_funds(db, policy, height + confirmations, &restored.utxos).unwrap()
+        };
+        assert!(funds(&db, 3).spendable.is_empty());
+        assert_eq!(serde_json::to_value(funds(&db, 4).balance).unwrap(), available);
+
+        // Only the locally recorded payment identifies the remaining output as change.
+        let outputs = [SentTransactionOutput::from_parts(
+            payment.output_index,
+            Recipient::External {
+                recipient_address: ZcashAddress::try_from_encoded(&recipient).unwrap(),
+                output_pool: payment.output_pool,
+            },
+            payment.value,
+            None,
+        )];
+        db.store_transactions_to_be_sent(&[SentTransaction::new(
+            &payment.tx,
+            time::OffsetDateTime::now_utc(),
+            (height + 1).into(),
+            account_id,
+            &outputs,
+            payment.fee,
+            &[],
+        )])
+        .unwrap();
+        let mut encoded = Vec::new();
+        db.encode(&mut encoded).unwrap();
+        let mut db = zcash_client_memory::MemoryWalletDb::decode_new(&encoded[..], network, crate::PRUNING_DEPTH).unwrap();
+        assert!(funds(&db, 1).spendable.is_empty());
+        let confirmed = funds(&db, 2);
+        assert_eq!(serde_json::to_value(confirmed.balance).unwrap(), available);
+        assert_eq!(confirmed.spendable[0].outpoint, max_coins[0].outpoint);
+        let reserved = read_utxos::receiver_funds(&db, policy, height, &coins).unwrap();
+        assert!(reserved.spendable.is_empty());
+        assert_eq!(serde_json::to_value(reserved.balance).unwrap()["totalBalance"], "0");
         db.update_chain_tip((height + 10).into()).unwrap();
         db.put_bonsai_receivers(account_id, [(0, receiver.address.clone())].into()).unwrap();
         let legacy_coin = WalletTransparentOutput::from_parts(
@@ -973,7 +1164,7 @@ mod tests {
         let mut history = read_utxos::ReceiverHistory::default();
         history.record(&max.tx, &receiver, height + 11).unwrap();
         history.record(&payment.tx, &receiver, height + 1).unwrap();
-        let (restored, was_paid) = history.into_receiver(0, receiver.address, height + 11).unwrap();
+        let (restored, was_paid) = history.into_receiver(0, receiver.address, height + 11, &db, policy, height + 11).unwrap();
         assert!(was_paid);
         assert!(restored.utxos.is_empty());
         let restored = serde_json::to_value(restored).unwrap();

@@ -1,4 +1,5 @@
 /target
+/crates/zcash-verify/target/
 .vscode
 
 native-tests

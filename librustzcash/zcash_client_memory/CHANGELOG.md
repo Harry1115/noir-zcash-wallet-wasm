@@ -4,6 +4,7 @@
 
 ### Added
 
+- `zcash_client_memory::MemoryWalletDb::is_local_pq_change`.
 - `zcash_client_memory::voting::{VotingSnapshotNote, VotingSnapshotNotes, VotingSnapshot}`.
 - `MemoryWalletDb::{voting_snapshot_notes, voting_snapshot}` with the `orchard` feature.
 - `MemoryWalletDb::transaction_data_requests_with_history_kinds` identifies the

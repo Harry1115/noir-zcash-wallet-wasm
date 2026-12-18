@@ -28,8 +28,11 @@ pub(super) async fn mark_transparent_history_checked_for<N>(wallet: &Wallet<Memo
 }
 
 pub(super) fn funded_db_at_confirmations(confirmations: u32) -> (MemoryWalletDb<Network>, crate::bindgen::wallet::AccountId) {
+    funded_db_for_network(Network::TestNetwork, confirmations)
+}
+
+fn funded_db_for_network(network: Network, confirmations: u32) -> (MemoryWalletDb<Network>, crate::bindgen::wallet::AccountId) {
     assert!(confirmations > 0);
-    let network = Network::TestNetwork;
     let mut db = MemoryWalletDb::new(network, PRUNING_DEPTH);
     let height = BlockHeight::from_u32(3_000_000);
     let birthday = AccountBirthday::from_parts(ChainState::empty(height, BlockHash([0; 32])), None);
@@ -133,13 +136,15 @@ fn nu8_legacy_max_builds_the_reviewed_bonsai_v7_proposal() {
 async fn nu8_pczt_uses_the_branch_for_its_target_height() {
     use super::transparent_history_tests::HistoryRpc;
 
-    let network = Network::TestNetwork;
-    let activation = BlockHeight::from_u32(4_726_000);
-    let recipient = zcash_client_backend::address::Address::Transparent(TransparentAddress::PublicKeyHash([42; 20])).to_zcash_address(&network);
-
-    for (target, branch) in [(activation - 1, BranchId::Nu7), (activation, BranchId::Nu8)] {
-        let tip = target - 1;
-        let (mut db, account_id) = funded_db();
+    for (network, target, branch) in [
+        (Network::MainNetwork, 3_684_999, BranchId::Nu7),
+        (Network::MainNetwork, 3_685_000, BranchId::Nu8),
+        (Network::TestNetwork, 4_725_999, BranchId::Nu7),
+        (Network::TestNetwork, 4_726_000, BranchId::Nu8),
+    ] {
+        let recipient = zcash_client_backend::address::Address::Transparent(TransparentAddress::PublicKeyHash([42; 20])).to_zcash_address(&network);
+        let tip = BlockHeight::from_u32(target - 1);
+        let (mut db, account_id) = funded_db_for_network(network, 2);
         db.update_chain_tip(tip).unwrap();
         db.with_sapling_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
         db.with_orchard_tree_mut(|tree| tree.checkpoint(tip)).unwrap();
@@ -148,10 +153,10 @@ async fn nu8_pczt_uses_the_branch_for_its_target_height() {
         let wallet = Wallet::new(db, HistoryRpc::default(), network).unwrap();
         mark_transparent_history_checked_for(&wallet).await;
         let pczt = wallet
-            .pczt_create_transparent_dynamic_fee(account_id, recipient.clone(), 100_000, None, 5_000)
+            .pczt_create_transparent_dynamic_fee(account_id, recipient, 100_000, None, 5_000)
             .await
             .unwrap();
-        assert_eq!(*pczt.global().consensus_branch_id(), u32::from(branch));
+        assert_eq!(*pczt.global().consensus_branch_id(), u32::from(branch), "{network:?} target {target}");
         assert_eq!(*pczt.global().tx_version(), zcash_protocol::constants::V6_TX_VERSION);
     }
 }

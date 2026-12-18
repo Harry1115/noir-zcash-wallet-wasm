@@ -6,9 +6,8 @@ exports `pkg/` with its SHA-256 manifest. It does not build the browser extensio
 
 `make build-bonsai-wasm` adds the dual-network Bonsai bindings to the parallel
 voting package. The extension uses `WebWallet.bonsai_status()` to discover
-runtime readiness. Testnet uses the [NU8 activation height](https://github.com/zcash/librustzcash/commit/ec819291632edf632b1f785484295f95edc245c6)
-and needs only one lightwalletd operator. Mainnet requires at least two independent
-operators until its activation height is known. Select an endpoint that serves PQ-aware `GetAddressUtxos` and
+runtime readiness. Both networks use the [NU8 activation heights](https://zips.z.cash/zip-0280)
+and need only one lightwalletd operator. Select an endpoint that serves PQ-aware `GetAddressUtxos` and
 `GetTaddressTransactions`. The wallet also uses `GetLightdInfo`, `GetBlock`,
 and `GetTransaction` to confirm activation, chain identity, and payment inputs.
 
@@ -80,6 +79,23 @@ headers for the page, workers, and loaded resources. The separate
 `build-voting-proof` target includes test fixtures and is not a release build.
 The container checks the shared-memory import contract, required wallet/voting
 exports, and the absence of voting test-only exports before copying any output.
+
+## Standalone Bonsai verifier
+
+From this repository's root, run `make build-verify-wasm` with the pinned Rust
+toolchain, wasm-pack, wasm-bindgen 0.2.122, wasm-opt 117 and Node.js. This target
+uses `crates/zcash-verify/Cargo.lock`, overrides the wallet's threaded linker flags
+and writes only the verifier package to `pkg-verify/`, leaving `pkg/` untouched.
+It checks for non-shared memory, no imports and a verification-only API, then
+prints the package SHA-256 hashes. Record the tool versions and source revision
+alongside the hashes. The wallet Docker target does not build this package.
+
+Run `node tests/check_verify_wasm.mjs path/to/vector.json` to check a public
+vector with `network` (`main` or `test`), `address`, `message`, `pubkey` (hex)
+and `signature` (standard Base64). Use the expected address and network, not
+values inferred from the signature.
+
+## Wallet browser smoke test
 
 The release package can be exercised in Chrome with the repository's isolated
 test server and synthetic wallet fixtures:
