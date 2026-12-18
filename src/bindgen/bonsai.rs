@@ -499,6 +499,7 @@ pub(super) mod spend {
         pub(crate) quote: TransferQuote,
         pub(crate) receiver: read_utxos::ReceiverAddress,
         pub(crate) coins: Vec<read_utxos::BonsaiUtxo>,
+        pub(crate) ironwood_anchor: Option<zakura_bonsai_orchard::Anchor>,
         pub(crate) height: u32,
         pub(crate) block_hash: String,
     }

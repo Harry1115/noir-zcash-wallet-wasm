@@ -1393,6 +1393,34 @@ impl<P, T> Wallet<MemoryWalletDb<P>, T>
 where
     P: Parameters,
 {
+    #[cfg(feature = "bonsai")]
+    pub(crate) async fn bonsai_ironwood_anchor(&self, tip: BlockHeight, block_hash: &str) -> Result<zakura_bonsai_orchard::Anchor, Error> {
+        let mut db = self.db.write().await;
+        if db.block_metadata(tip)?.is_none_or(|block| hex::encode(block.block_hash().0) != block_hash) {
+            return Err(Error::BonsaiQuoteChanged);
+        }
+        let scanned = db.block_max_scanned()?.ok_or(Error::IronwoodAnchorUnavailable)?.block_height();
+        if scanned > tip + 1 {
+            return Err(Error::IronwoodAnchorUnavailable);
+        }
+        let activation = nu8_activation_height(self.network).unwrap_or(tip);
+        let oldest = activation.max(scanned.max(tip).saturating_sub(PRUNING_DEPTH as u32 - 1));
+        for candidate in (u32::from(oldest)..=u32::from(scanned.min(tip))).rev() {
+            let checkpoint = BlockHeight::from_u32(candidate);
+            if db.block_metadata(checkpoint)?.is_none() {
+                break;
+            }
+            if let Some(root) = db
+                .with_ironwood_tree_mut(|tree| tree.root_at_checkpoint_id(&checkpoint))
+                .map_err(|_| Error::IronwoodAnchorUnavailable)?
+                .flatten()
+            {
+                return Option::from(zakura_bonsai_orchard::Anchor::from_bytes(root.to_bytes())).ok_or(Error::IronwoodAnchorUnavailable);
+            }
+        }
+        Err(Error::IronwoodAnchorUnavailable)
+    }
+
     pub async fn spendability_diagnostics(
         &self,
         account_id: <MemoryWalletDb<P> as WalletRead>::AccountId,
@@ -1702,7 +1730,7 @@ where
     pub(crate) async fn bonsai_receive_height(&self, receiver_index: u32) -> Result<BlockHeight, Error> {
         // Only the default receiver is independent of prior receiver usage.
         if receiver_index == 0 {
-            self.with_bonsai_anchor(BonsaiAnchor::FirstReceiver, async |_, height| Ok(height.into())).await
+            self.with_bonsai_anchor(BonsaiAnchor::FirstReceiver, false, async |_, height| Ok(height.into())).await
         } else {
             self.bonsai_status().await.height()
         }
@@ -1710,14 +1738,24 @@ where
 
     #[cfg(feature = "bonsai")]
     pub(crate) async fn with_bonsai_read<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>) -> Result<R, Error> {
+        self.with_bonsai_scanned_read(false, request).await
+    }
+
+    #[cfg(feature = "bonsai")]
+    pub(crate) async fn with_bonsai_scanned_read<R>(
+        &self,
+        ironwood: bool,
+        request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let tip = self.db.read().await.chain_height().ok().flatten().ok_or(Error::BonsaiActivationUnknown)?;
-        self.with_bonsai_anchor(BonsaiAnchor::Scanned(tip), request).await
+        self.with_bonsai_anchor(BonsaiAnchor::Scanned(tip), ironwood, request).await
     }
 
     #[cfg(feature = "bonsai")]
     async fn with_bonsai_anchor<R>(
         &self,
         anchor: BonsaiAnchor,
+        ironwood: bool,
         mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
     ) -> Result<R, Error> {
         let activation = nu8_activation_height(self.network);
@@ -1729,17 +1767,37 @@ where
         let preference = self.lightwalletd_fallback.as_ref().map(|fallback| &fallback.bonsai_preferred);
         let preferred = preference.map_or(0, |index| index.load(Ordering::Relaxed));
         let mut failure = Error::BonsaiActivationUnknown;
-        for (index, client) in self.lightwalletd_candidates(preferred) {
-            let height = match self.check_bonsai_anchor(anchor, client.clone()).await {
-                BonsaiStatus::Ready(height) => height,
-                BonsaiStatus::Inactive => return Err(Error::BonsaiInactive),
-                BonsaiStatus::Unknown => continue,
-                BonsaiStatus::PqUnavailable => {
-                    if matches!(failure, Error::BonsaiActivationUnknown) {
-                        failure = Error::BonsaiPqUnavailable;
+        let mut candidates = self.lightwalletd_candidates(preferred);
+        let mut lagging = std::collections::VecDeque::new();
+        loop {
+            let (index, client, height) = if let Some((index, client)) = candidates.next() {
+                let height = match self.check_bonsai_anchor(anchor, client.clone()).await {
+                    BonsaiStatus::Ready(height) => height,
+                    BonsaiStatus::Inactive => return Err(Error::BonsaiInactive),
+                    BonsaiStatus::Unknown => continue,
+                    BonsaiStatus::PqUnavailable => {
+                        if matches!(failure, Error::BonsaiActivationUnknown) {
+                            failure = Error::BonsaiPqUnavailable;
+                        }
+                        continue;
+                    }
+                };
+                if ironwood
+                    && let BonsaiAnchor::Scanned(tip) = anchor
+                    && height < tip
+                {
+                    if height + 1 == tip {
+                        lagging.push_back((index, client, height));
+                    } else if matches!(failure, Error::BonsaiActivationUnknown | Error::BonsaiPqUnavailable) {
+                        failure = Error::IronwoodAnchorUnavailable;
                     }
                     continue;
                 }
+                (index, client, height)
+            } else if let Some(candidate) = lagging.pop_front() {
+                candidate
+            } else {
+                return Err(failure);
             };
             match request(client, height.into()).await {
                 Err(Error::Grpc(status)) if bonsai_read_can_retry(&status) => failure = Error::Grpc(status),
@@ -1754,7 +1812,6 @@ where
                 }
             }
         }
-        Err(failure)
     }
 
     #[cfg(feature = "bonsai")]

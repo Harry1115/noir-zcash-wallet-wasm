@@ -1544,6 +1544,89 @@ async fn bonsai_status_follows_network_activation_and_pq_service() {
 }
 
 #[cfg(feature = "bonsai")]
+#[tokio::test]
+async fn ironwood_payment_uses_only_retained_checkpoints_on_the_verified_chain() {
+    use incrementalmerkletree::frontier::Frontier;
+    use zcash_client_backend::data_api::chain::{BlockCache, scan_cached_blocks};
+
+    let network = Network::TestNetwork;
+    let start = super::nu8_activation_height(network).unwrap();
+    let mut tree = Frontier::empty();
+    tree.append(orchard::tree::MerkleHashOrchard::from_bytes(&[42; 32]).unwrap());
+    let expected = tree.root().to_bytes();
+    let chain = ChainState::new(start, BlockHash([1; 32]), Frontier::empty(), Frontier::empty(), tree);
+    let birthday = AccountBirthday::from_parts(chain.clone(), None);
+    let mut db = MemoryWalletDb::new(network, super::PRUNING_DEPTH);
+    let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    db.import_account_ufvk("anchor", &ufvk, &birthday, AccountPurpose::ViewOnly, None).unwrap();
+    db.update_chain_tip(start + 2).unwrap();
+    let cache = super::MemBlockCache::new();
+    let mut blocks = vec![empty_range_block(start + 1, 2, 1), empty_range_block(start + 2, 3, 2)];
+    for block in &mut blocks {
+        block.chain_metadata.as_mut().unwrap().ironwood_commitment_tree_size = 1;
+    }
+    cache.insert(blocks).await.unwrap();
+    scan_cached_blocks(&network, &cache, &mut db, start + 1, &chain, 2).unwrap();
+    let primary = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(db, primary.clone(), network).unwrap();
+    wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    let ready = |rpc: &HistoryRpc, offset: u8| {
+        let height = start + u32::from(offset);
+        let info = service::LightdInfo {
+            chain_name: "test".into(),
+            block_height: height.into(),
+            consensus_branch_id: format!("{:08x}", u32::from(BranchId::Nu8)),
+            pq_transparent_support: true,
+            ..Default::default()
+        };
+        rpc.reply("/GetLightdInfo", vec![info]);
+        rpc.reply("/GetBlock", vec![empty_range_block(height, offset + 1, offset)]);
+        rpc.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+        rpc.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
+    };
+    ready(&primary, 1);
+    ready(&backup, 2);
+    let height = wallet.with_bonsai_scanned_read(true, async |_, height| Ok(height)).await.unwrap();
+    assert_eq!(height, u32::from(start + 2));
+
+    ready(&backup, 1);
+    backup.fail::<service::GetAddressUtxosReplyList>("/GetAddressUtxos", tonic::Status::deadline_exceeded("timeout"));
+    ready(&primary, 1);
+    primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+    let height = wallet
+        .with_bonsai_scanned_read(true, async |mut client, height| {
+            client.get_address_utxos(service::GetAddressUtxosArg::default()).await?;
+            Ok(height)
+        })
+        .await
+        .unwrap();
+    assert_eq!(height, u32::from(start + 1));
+    assert!(backup.0.lock().unwrap().is_empty());
+    assert!(primary.0.lock().unwrap().is_empty());
+
+    wallet.db.write().await.update_chain_tip(start + 3).unwrap();
+    ready(&primary, 1);
+    ready(&backup, 1);
+    let result = wallet.with_bonsai_scanned_read(true, async |_, height| Ok(height)).await;
+    assert!(matches!(result, Err(super::Error::IronwoodAnchorUnavailable)));
+
+    let anchor = async |height, hash: u8| wallet.bonsai_ironwood_anchor(height, &hex::encode([hash; 32])).await;
+    assert_eq!(anchor(start + 1, 2).await.unwrap().to_bytes(), expected);
+    assert!(matches!(anchor(start + 1, 99).await, Err(super::Error::BonsaiQuoteChanged)));
+    let truncate = async |height| {
+        let mut db = wallet.db.write().await;
+        assert_eq!(db.with_ironwood_tree_mut(|tree| tree.truncate_to_checkpoint(&height)).unwrap(), Some(true));
+    };
+    truncate(start + 1).await;
+    assert_eq!(anchor(start + 2, 3).await.unwrap().to_bytes(), expected);
+    truncate(start).await;
+    assert!(matches!(anchor(start + 2, 3).await, Err(super::Error::IronwoodAnchorUnavailable)));
+}
+
+#[cfg(feature = "bonsai")]
 async fn check_bonsai_status(network: Network, chain_name: &str) {
     use super::BonsaiStatus;
     use zcash_client_backend::data_api::chain::BlockCache;
