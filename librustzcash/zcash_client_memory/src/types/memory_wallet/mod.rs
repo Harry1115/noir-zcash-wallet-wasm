@@ -369,6 +369,15 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         self.chain_state_revision.clone()
     }
 
+    fn scanned_ranges(&self) -> Vec<Range<BlockHeight>> {
+        let mut ranges: Vec<_> = self.scan_queue.iter()
+            .filter(|(_, _, priority)| *priority == ScanPriority::Scanned)
+            .map(|&(start, end, _)| start..end)
+            .collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        ranges
+    }
+
     /// Returns half-open ranges with a complete spend index and both shielded viewing scopes for
     /// this account. An older snapshot may have recorded scans without this evidence.
     pub fn account_history_coverage(
@@ -377,15 +386,9 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
     ) -> Result<Vec<Range<BlockHeight>>, Error> {
         let start = self.get_account_birthday(account)?;
         let mut ranges: Vec<Range<BlockHeight>> = Vec::new();
-        let mut queue: Vec<_> = self.scan_queue.iter().collect();
-        queue.sort_unstable_by_key(|(start, _, _)| *start);
         let mut previous_hash = None;
-        for &(range_start, range_end, priority) in queue {
-            let start = start.max(range_start);
-            if start >= range_end || priority != ScanPriority::Scanned {
-                continue;
-            }
-            for (&height, block) in self.blocks.range(start..range_end)
+        for range in self.scanned_ranges().into_iter().filter(|range| range.end > start) {
+            for (&height, block) in self.blocks.range(start.max(range.start)..range.end)
                 .filter(|(_, block)| block.history_prev_hash.is_some() && block.history_index_accounts.contains(&account))
             {
                 if let Some(last) = ranges.last_mut().filter(|last| last.end == height && block.history_prev_hash == previous_hash) {
@@ -476,7 +479,21 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
 
     /// Returns whether every block in the range is recorded as scanned.
     pub fn has_contiguous_scanned_range(&self, range: Range<BlockHeight>) -> bool {
-        !range.is_empty() && self.contiguous_scan_end(range.start) >= range.end
+        if range.is_empty() {
+            return false;
+        }
+        let mut next = range.start;
+        for scanned in self.scanned_ranges() {
+            if scanned.start > next {
+                return false;
+            }
+            next = next.max(scanned.end);
+            if next >= range.end {
+                let count = (range.end - range.start) as usize;
+                return self.blocks.range(range).count() == count;
+            }
+        }
+        false
     }
 
     /// Records an earlier recovery birthday after a verified shielded prefix scan. Callers must
@@ -488,14 +505,11 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
         prior_state: zcash_client_backend::data_api::chain::ChainState,
         end: BlockHeight,
     ) -> Result<(), Error> {
-        let birthday = self
-            .accounts
-            .get(account_id)
-            .ok_or(Error::AccountUnknown(account_id))?
-            .birthday();
+        let account = self.accounts.get(account_id).ok_or(Error::AccountUnknown(account_id))?;
         let start = prior_state.block_height() + 1;
-        if start >= end || end != birthday.height()
-            || !self.has_account_index_for(account_id, start..end)
+        if end != account.birthday().height()
+            || !self.has_contiguous_scanned_range(start..end)
+            || !self.blocks.range(start..end).all(|(_, block)| block.history_index_accounts.contains(&account_id))
         {
             return Err(Error::InvalidScanRange(
                 start,
@@ -503,41 +517,13 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 "Account history extension is not fully scanned".into(),
             ));
         }
-        let birthday = AccountBirthday::from_parts(prior_state, birthday.recover_until());
+        let birthday = AccountBirthday::from_parts(prior_state, account.birthday().recover_until());
         self.accounts
             .get_mut(account_id)
             .ok_or(Error::AccountUnknown(account_id))?
             .extend_history(birthday);
         self.chain_state_revision = ChainStateRevision::new();
         Ok(())
-    }
-
-    fn has_account_index_for(&self, account: AccountId, range: Range<BlockHeight>) -> bool {
-        self.has_contiguous_scanned_range(range.clone()) && self.blocks.range(range)
-            .all(|(_, block)| block.history_index_accounts.contains(&account))
-    }
-
-    fn contiguous_scan_end(&self, start: BlockHeight) -> BlockHeight {
-        let mut ranges: Vec<_> = self.scan_queue.iter().collect();
-        ranges.sort_unstable_by_key(|(start, _, _)| *start);
-        let mut end = start;
-        for &(range_start, range_end, priority) in ranges {
-            if range_end <= end {
-                continue;
-            }
-            if range_start > end || priority != ScanPriority::Scanned {
-                break;
-            }
-            end = range_end;
-        }
-        let mut expected = start;
-        for (&height, _) in self.blocks.range(start..end) {
-            if height != expected {
-                break;
-            }
-            expected = height + 1;
-        }
-        expected
     }
 
     pub(crate) fn add_account(

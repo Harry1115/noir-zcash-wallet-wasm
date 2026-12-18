@@ -232,7 +232,12 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
 
 impl<P: consensus::Parameters> WalletRead for MemoryWalletDb<P> {
     fn requires_complete_history_index(&self) -> bool {
-        true
+        self.accounts.values().any(|account| {
+            self.blocks.get(&account.birthday().height()).is_none_or(|block| {
+                block.history_prev_hash == Some(account.birthday().prior_chain_state().block_hash())
+                    && block.history_index_accounts.contains(&account.account_id())
+            })
+        })
     }
     type Error = Error;
     type AccountId = AccountId;

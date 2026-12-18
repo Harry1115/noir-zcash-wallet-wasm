@@ -740,10 +740,11 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScanInputs<AccountId> {
         from_height: BlockHeight,
         optimized: bool,
     ) -> Result<Self, DbT::Error> {
+        let complete_history = db.requires_complete_history_index();
         Ok(Self {
             from_height,
             history_account: None,
-            complete_history: db.requires_complete_history_index(),
+            complete_history,
             account_ufvks: db.get_unified_full_viewing_keys()?,
             prior_block_metadata: if from_height > BlockHeight::from_u32(0) {
                 db.block_metadata(from_height - 1)?
@@ -751,7 +752,7 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScanInputs<AccountId> {
                 None
             },
             spend_ids: SpendIdentifiers::unspent(db)?,
-            is_contiguous: optimized && !db.requires_complete_history_index()
+            is_contiguous: optimized && !complete_history
                 && db.block_fully_scanned()?.is_some_and(|meta| from_height == meta.block_height() + 1),
             #[cfg(feature = "transparent-inputs")]
             transparent_receivers: db.get_transparent_receiver_accounts()?,
@@ -834,50 +835,25 @@ impl<AccountId: Copy + Eq + std::hash::Hash> ScannedBatch<AccountId> {
     }
 
     /// Verifies that this complete scan connects to the retained chain checkpoint before applying it.
-    pub fn verify_history_checkpoint(
-        &self,
-        from_state: &ChainState,
-        expected: &ChainState,
-    ) -> Result<(), crate::scanning::ScanError> {
-        let mut sapling = from_state.final_sapling_tree().clone();
-        #[cfg(feature = "orchard")]
-        let mut orchard = from_state.final_orchard_tree().clone();
-        #[cfg(feature = "orchard")]
-        let mut ironwood = from_state.final_ironwood_tree().clone();
-        let invalid = || crate::scanning::ScanError::HistoryCheckpointMismatch { at_height: expected.block_height() };
+    pub fn matches_history_checkpoint(&self, from_state: &ChainState, expected: &ChainState) -> bool {
+        let mut state = from_state.clone();
         for block in &self.blocks {
-            if block.history_index_accounts().is_empty() {
-                return Err(invalid());
-            }
-            for (node, _) in block.sapling().commitments() {
-                if !sapling.append(*node) {
-                    return Err(invalid());
-                }
+            if block.history_index_accounts().is_empty()
+                || block.history_prev_hash() != Some(state.block_hash)
+                || !block.sapling().commitments().iter().all(|(node, _)| state.final_sapling_tree.append(*node))
+            {
+                return false;
             }
             #[cfg(feature = "orchard")]
-            for (node, _) in block.orchard().commitments() {
-                if !orchard.append(*node) {
-                    return Err(invalid());
-                }
+            if !block.orchard().commitments().iter().all(|(node, _)| state.final_orchard_tree.append(*node))
+                || !block.ironwood().commitments().iter().all(|(node, _)| state.final_ironwood_tree.append(*node))
+            {
+                return false;
             }
-            #[cfg(feature = "orchard")]
-            for (node, _) in block.ironwood().commitments() {
-                if !ironwood.append(*node) {
-                    return Err(invalid());
-                }
-            }
+            state.block_height = block.height();
+            state.block_hash = block.block_hash();
         }
-        if self.blocks.last().is_none_or(|block| {
-            block.height() != expected.block_height() || block.block_hash() != expected.block_hash()
-        }) || &sapling != expected.final_sapling_tree()
-        {
-            return Err(invalid());
-        }
-        #[cfg(feature = "orchard")]
-        if &orchard != expected.final_orchard_tree() || &ironwood != expected.final_ironwood_tree() {
-            return Err(invalid());
-        }
-        Ok(())
+        !self.blocks.is_empty() && &state == expected
     }
 
     /// Applies this batch to the wallet using the chain state it was scanned against.

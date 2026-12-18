@@ -11,7 +11,7 @@ workspace.
 ## [Unreleased]
 
 ### Downstream wallet integration
-- Add `data_api::chain::scan_cached_blocks_for_account`.
+- Add `ScanInputs::read_for_account` and `ScannedBatch::matches_history_checkpoint` for account history recovery.
 - Preserve incremental browser sync and optimized catch-up scanning.
 - Retain transparent send-max transfers and transparent transaction-status regressions.
 - Adapt the in-memory wallet to output locks with owner-scoped persistence and selection.

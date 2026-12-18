@@ -912,7 +912,7 @@ where
 
 async fn download_sync_batch<T>(
     mut client: CompactTxStreamerClient<T>,
-    mut block_source: CdnFallbackBlockSource,
+    mut block_source: impl std::borrow::BorrowMut<CdnFallbackBlockSource>,
     network: Network,
     range: Range<BlockHeight>,
     timeout: Duration,
@@ -929,10 +929,14 @@ where
     let chain_state = tree_state
         .to_chain_state()
         .map_err(|error| Error::Generic(format!("Failed to parse ChainState: {error}")))?;
+    if chain_state.block_height() != range.start - 1 {
+        return Err(Error::Generic(format!("Expected tree state at {}, received {}", range.start - 1, chain_state.block_height())));
+    }
     let blocks = time_sync_stage!(
         "regular",
         "block_range",
         block_source
+            .borrow_mut()
             .get_block_range(
                 &mut client,
                 service::BlockRange {
@@ -2951,43 +2955,14 @@ where
             let mut chunk_start = range.start;
             while chunk_start < range.end {
                 let chunk_end = chunk_start + (range.end - chunk_start).min(RESCAN_CHUNK_BLOCKS);
-                let anchor_height = chunk_start - 1;
                 let expected_successor = successor_hash.filter(|_| chunk_end == range.end);
                 let download_end = chunk_end + u32::from(expected_successor.is_some());
                 let historical = self.download_historical_rescan(chunk_start, download_end, chain_tip, true).await?;
                 let (chain_state, mut blocks, roots) = if let Some((state, blocks, roots)) = historical {
                     (state, blocks, Some(roots))
                 } else {
-                    let (state, blocks) = self
-                        .with_lightwalletd(async |mut client, _, _| {
-                            let chain_state = self.fetch_chain_state(&mut client, anchor_height).await?;
-                            if chain_state.block_height() != anchor_height {
-                                return Err(Error::Generic(format!(
-                                    "Expected tree state at {anchor_height}, received {}",
-                                    chain_state.block_height()
-                                )));
-                            }
-
-                            // A stored successor anchors the other side of a gap. Fetch it for verification
-                            // and exclude it from the scan.
-                            let request = service::BlockRange {
-                                start: Some(service::BlockId {
-                                    height: chunk_start.into(),
-                                    hash: vec![],
-                                }),
-                                end: Some(service::BlockId {
-                                    height: u64::from(download_end) - 1,
-                                    hash: vec![],
-                                }),
-                                pool_types: vec![],
-                            };
-                            let blocks = block_source.get_block_range(&mut client, request, Some(chain_state.block_hash())).await?;
-                            validate_sequence(&blocks, chunk_start.into(), download_end.into(), Some(chain_state.block_hash()))
-                                .map_err(|e| Error::Generic(format!("Invalid block range: {e}")))?;
-                            Ok((chain_state, blocks))
-                        })
-                        .await?;
-                    (state, blocks, None)
+                    let batch = self.download_rescan_batch(&mut block_source, chunk_start..download_end).await?;
+                    (batch.chain_state, batch.blocks, None)
                 };
                 if let Some(expected_hash) = expected_successor
                     && blocks.pop().is_none_or(|block| block.hash() != expected_hash)
@@ -3039,6 +3014,15 @@ where
         }
         *db = staged;
         Ok(())
+    }
+
+    async fn download_rescan_batch(&self, source: &mut CdnFallbackBlockSource, range: Range<BlockHeight>) -> Result<SyncBatchDownload, Error> {
+        self.with_lightwalletd(async |client, _, _| {
+            let batch = download_sync_batch(client, &mut *source, self.network, range.clone(), self.chain_data_timeout()).await?;
+            validate_sequence(&batch.blocks, range.start.into(), range.end.into(), Some(batch.chain_state.block_hash()))
+                .map_err(|error| Error::Generic(format!("Invalid block range: {error}")))?;
+            Ok(batch)
+        }).await
     }
 
     async fn download_historical_rescan(

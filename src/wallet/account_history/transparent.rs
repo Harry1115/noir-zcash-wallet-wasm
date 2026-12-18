@@ -33,7 +33,7 @@ pub(super) async fn prefix_is_transparent_free(
     use EvidenceFailure::Incomplete;
 
     let evidence = async {
-        let mut prefix_outputs = BTreeMap::new();
+        let mut output_counts = BTreeMap::new();
         let mut spent = BTreeSet::new();
         let mut raw_blocks = stream::iter(blocks.iter())
             .map(|compact| async {
@@ -70,25 +70,33 @@ pub(super) async fn prefix_is_transparent_free(
                         return Err(Incomplete);
                     }
                 }
-                let mut outputs = Vec::new();
+                let mut outputs = 0;
                 if let Some(bundle) = transaction.transparent_bundle() {
-                    outputs.extend(bundle.vout().iter().map(|output| output.recipient_address()));
+                    if bundle.vout().iter().filter_map(|output| output.recipient_address()).any(|address| receivers.contains(&address)) {
+                        return Ok(false);
+                    }
+                    outputs = bundle.vout().len();
                     if !is_coinbase(&transaction) {
                         spent.extend(bundle.vin().iter().map(|input| input.prevout().clone()));
                     }
                 }
-                output_count += outputs.len().max(1);
-                if prefix_outputs.insert(transaction.txid(), outputs).is_some() || spent.len() > MAX_TRANSPARENT_ITEMS || output_count > MAX_TRANSPARENT_ITEMS {
+                output_count += outputs.max(1);
+                if output_counts.insert(transaction.txid(), outputs).is_some() || spent.len() > MAX_TRANSPARENT_ITEMS || output_count > MAX_TRANSPARENT_ITEMS {
                     return Err(Incomplete);
                 }
             }
         }
 
         let mut parents = BTreeMap::<TxId, Vec<u32>>::new();
-        for outpoint in &spent {
+        for outpoint in spent {
+            if known_outpoints.contains(&outpoint) {
+                return Ok(false);
+            }
             let txid = TxId::from_bytes(*outpoint.hash());
-            if let Some(outputs) = prefix_outputs.get(&txid) {
-                outputs.get(outpoint.n() as usize).ok_or(Incomplete)?;
+            if let Some(&count) = output_counts.get(&txid) {
+                if outpoint.n() as usize >= count {
+                    return Err(Incomplete);
+                }
             } else {
                 parents.entry(txid).or_default().push(outpoint.n());
                 if parents.len() > MAX_PARENT_TRANSACTIONS {
@@ -97,8 +105,7 @@ pub(super) async fn prefix_is_transparent_free(
             }
         }
 
-        let mut parent_recipients = BTreeSet::new();
-        let mut parent_transactions = stream::iter(parents)
+        stream::iter(parents)
             .map(|(expected_id, indices)| async move {
                 let bytes = load(AccountHistoryEvidenceRequest::Transaction { tx_id: expected_id.as_hex() })
                     .await
@@ -110,19 +117,17 @@ pub(super) async fn prefix_is_transparent_free(
                     return Err(Incomplete);
                 }
                 let outputs = transaction.transparent_bundle().ok_or(Incomplete)?.vout();
-                indices
-                    .into_iter()
-                    .map(|index| outputs.get(index as usize).map(|output| output.recipient_address()).ok_or(Incomplete))
-                    .collect::<Result<Vec<_>, _>>()
+                for index in indices {
+                    let output = outputs.get(index as usize).ok_or(Incomplete)?;
+                    if output.recipient_address().is_some_and(|address| receivers.contains(&address)) {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
             })
-            .buffered(EVIDENCE_CONCURRENCY);
-        while let Some(recipients) = parent_transactions.try_next().await? {
-            parent_recipients.extend(recipients.into_iter().flatten());
-        }
-
-        Ok(spent.is_disjoint(known_outpoints)
-            && parent_recipients.is_disjoint(receivers)
-            && !prefix_outputs.values().flatten().flatten().any(|address| receivers.contains(address)))
+            .buffered(EVIDENCE_CONCURRENCY)
+            .try_all(std::future::ready)
+            .await
     };
     match evidence.await {
         Ok(verified) => Ok(verified),

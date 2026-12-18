@@ -1,9 +1,6 @@
 use super::*;
 
-use zcash_client_backend::{
-    data_api::chain::{ChainState, ScanInputs, ScannedBatch, scan_blocks_from_inputs},
-    proto::compact_formats::CompactBlock,
-};
+use zcash_client_backend::proto::compact_formats::CompactBlock;
 
 mod transparent;
 
@@ -64,13 +61,10 @@ impl AccountHistoryCoverage {
             AccountHistoryCompatibility::UnverifiedTransparentHistory
         } else {
             match db.chain_height()?.map(|tip| tip + 1) {
-                Some(end) if birthday < end && db.has_contiguous_scanned_range(birthday..end) => {
-                    if contiguous.is_some_and(|range| range.end == end) && db.account_history_checkpoint_matches(account_id)? {
-                        AccountHistoryCompatibility::Compatible
-                    } else {
-                        AccountHistoryCompatibility::UnverifiedSpendIndex
-                    }
+                Some(end) if contiguous.is_some_and(|range| range.end == end) && db.account_history_checkpoint_matches(account_id)? => {
+                    AccountHistoryCompatibility::Compatible
                 }
+                Some(end) if db.has_contiguous_scanned_range(birthday..end) => AccountHistoryCompatibility::UnverifiedSpendIndex,
                 _ => AccountHistoryCompatibility::NeedsSync,
             }
         };
@@ -164,10 +158,8 @@ where
         let (state, blocks, roots, scanned) = if let Some(batch) = cdn {
             batch
         } else {
-            let download = self.with_lightwalletd(async |client, _, _| {
-                let source = CdnFallbackBlockSource::new(self.network, None, self.block_download_options());
-                download_sync_batch(client, source, self.network, start..end, self.chain_data_timeout()).await
-            }).await?;
+            let mut source = CdnFallbackBlockSource::new(self.network, None, self.block_download_options());
+            let download = self.download_rescan_batch(&mut source, start..end).await?;
             let scanned = self.scan_history_prefix(start..end, &inputs, &download.chain_state, &download.blocks, &checkpoint).await?;
             (download.chain_state, download.blocks, None, scanned)
         };
@@ -194,7 +186,14 @@ where
         }
         Self::check_history_overlap(&db, start, end)?;
         Self::check_history_anchor(&db, &state)?;
-        Self::check_history_blocks(&db, &blocks)?;
+        for block in &blocks {
+            let metadata = block.chain_metadata.as_ref().ok_or_else(|| Error::Generic("Missing history block metadata".into()))?;
+            Self::check_stored_block(&db, block.height(), block.hash(), [
+                metadata.sapling_commitment_tree_size.into(),
+                metadata.orchard_commitment_tree_size.into(),
+                metadata.ironwood_commitment_tree_size.into(),
+            ])?;
+        }
 
         let mut staged = db.clone();
         if let Some(roots) = roots {
@@ -224,18 +223,13 @@ where
         }
         validate_sequence(blocks, range.start.into(), range.end.into(), Some(state.block_hash()))
             .map_err(|error| Error::Generic(format!("Invalid account history range: {error}")))?;
-        if blocks.last().is_none_or(|block| block.hash() != checkpoint.block_hash()) {
-            return Err(Error::Generic("History batch does not reach the stored account checkpoint".into()));
-        }
         let cache = MemBlockCache::new();
-        cache.insert(blocks.to_vec()).await.unwrap();
+        let Ok(()) = cache.insert(blocks.to_vec()).await;
         let scanned = scan_blocks_from_inputs::<_, _, _, Error>(&self.network, &cache, inputs, state, blocks.len())
             .map_err(|error| Error::Generic(format!("Account history scan failed: {error}")))?;
-        if scanned.scanned_range() != range {
-            return Err(Error::Generic("Account history scan returned an incomplete range".into()));
+        if scanned.scanned_range() != range || !scanned.matches_history_checkpoint(state, checkpoint) {
+            return Err(Error::Generic("History batch does not reach the stored account checkpoint".into()));
         }
-        scanned.verify_history_checkpoint(state, checkpoint)
-            .map_err(|error| Error::Generic(format!("Account history scan failed: {error}")))?;
         Ok(scanned)
     }
 
@@ -248,31 +242,18 @@ where
     }
 
     fn check_history_anchor(db: &MemoryWalletDb<Network>, state: &ChainState) -> Result<(), Error> {
-        if let Some(stored) = db.block_metadata(state.block_height())? {
-            let mismatched_size = |size: Option<u32>, actual| size.is_some_and(|expected| u64::from(expected) != actual);
-            if stored.block_hash() != state.block_hash()
-                || mismatched_size(stored.sapling_tree_size(), state.final_sapling_tree().tree_size())
-                || mismatched_size(stored.orchard_tree_size(), state.final_orchard_tree().tree_size())
-                || mismatched_size(stored.ironwood_tree_size(), state.final_ironwood_tree().tree_size())
-            {
-                return Err(Error::Generic(format!("History tree state does not match the stored block at {}", state.block_height())));
-            }
-        }
-        Ok(())
+        Self::check_stored_block(db, state.block_height(), state.block_hash(), [
+            state.final_sapling_tree().tree_size(),
+            state.final_orchard_tree().tree_size(),
+            state.final_ironwood_tree().tree_size(),
+        ])
     }
 
-    fn check_history_blocks(db: &MemoryWalletDb<Network>, blocks: &[CompactBlock]) -> Result<(), Error> {
-        for block in blocks {
-            if let Some(stored) = db.block_metadata(block.height())? {
-                let metadata = block.chain_metadata.as_ref();
-                let mismatched_size = |size: Option<u32>, received| size.is_some_and(|expected| Some(expected) != received);
-                if stored.block_hash() != block.hash()
-                    || mismatched_size(stored.sapling_tree_size(), metadata.map(|metadata| metadata.sapling_commitment_tree_size))
-                    || mismatched_size(stored.orchard_tree_size(), metadata.map(|metadata| metadata.orchard_commitment_tree_size))
-                    || mismatched_size(stored.ironwood_tree_size(), metadata.map(|metadata| metadata.ironwood_commitment_tree_size))
-                {
-                    return Err(Error::Generic(format!("History range does not match the stored block at {}", block.height())));
-                }
+    fn check_stored_block(db: &MemoryWalletDb<Network>, height: BlockHeight, hash: BlockHash, sizes: [u64; 3]) -> Result<(), Error> {
+        if let Some(stored) = db.block_metadata(height)? {
+            let expected = [stored.sapling_tree_size(), stored.orchard_tree_size(), stored.ironwood_tree_size()];
+            if stored.block_hash() != hash || expected.into_iter().zip(sizes).any(|(size, actual)| size.is_some_and(|value| u64::from(value) != actual)) {
+                return Err(Error::Generic(format!("History does not match the stored block at {height}")));
             }
         }
         Ok(())

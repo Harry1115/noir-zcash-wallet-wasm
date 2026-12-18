@@ -772,9 +772,6 @@ pub enum ScanError {
         address: Address,
     },
 
-    /// An account history batch could not reproduce its stored end checkpoint.
-    HistoryCheckpointMismatch { at_height: BlockHeight },
-
     /// The block height field of the proposed new block is not equal to the height of the previous
     /// block + 1.
     BlockHeightDiscontinuity {
@@ -835,7 +832,6 @@ impl ScanError {
             PrevHashMismatch { .. } => true,
             BlockHashMismatch { .. } => true,
             CommitmentTreeConflict { .. } => true,
-            HistoryCheckpointMismatch { .. } => false,
             BlockHeightDiscontinuity { .. } => true,
             TreeSizeMismatch { .. } => true,
             TreeSizeUnknown { .. } => false,
@@ -853,7 +849,6 @@ impl ScanError {
             PrevHashMismatch { at_height } => *at_height,
             BlockHashMismatch { at_height, .. } => *at_height,
             CommitmentTreeConflict { at_height, .. } => *at_height,
-            HistoryCheckpointMismatch { at_height } => *at_height,
             BlockHeightDiscontinuity { new_height, .. } => *new_height,
             TreeSizeMismatch { at_height, .. } => *at_height,
             TreeSizeUnknown { at_height, .. } => *at_height,
@@ -896,10 +891,6 @@ impl fmt::Display for ScanError {
             } => write!(
                 f,
                 "The {pool:?} note commitment data of the batch of blocks beginning at height {at_height} conflicts with the wallet's note commitment tree at {address:?}."
-            ),
-            HistoryCheckpointMismatch { at_height } => write!(
-                f,
-                "The scanned account history does not reproduce its checkpoint at height {at_height}."
             ),
             BlockHeightDiscontinuity {
                 prev_height,

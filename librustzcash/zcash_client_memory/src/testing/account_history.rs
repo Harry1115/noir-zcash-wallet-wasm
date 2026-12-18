@@ -136,7 +136,7 @@ fn prefix_only_history_extension_matches_full_scan() {
         (suffix_start - prefix_start) as usize,
     )
     .unwrap();
-    batch.verify_history_checkpoint(&prefix_anchor, &suffix_anchor).unwrap();
+    assert!(batch.matches_history_checkpoint(&prefix_anchor, &suffix_anchor));
     let extension_scan = batch.apply(&mut extended, &prefix_anchor).unwrap();
     assert_eq!(extension_scan.scanned_range(), prefix_start..suffix_start);
     assert_eq!(extension_scan.received_sapling_note_count(), 2);
