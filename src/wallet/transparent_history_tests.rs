@@ -1553,7 +1553,7 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         Network::MainNetwork => BlockHeight::from_u32(3_685_000),
     };
     let primary = HistoryRpc::default();
-    let wallet = Wallet::new(MemoryWalletDb::new(network, 100), primary.clone(), network).unwrap();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(network, 100), primary.clone(), network).unwrap();
     let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
         .unwrap()
         .to_unified_full_viewing_key();
@@ -1621,7 +1621,7 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         Network::TestNetwork => "main",
     }
     .into();
-    primary.reply("/GetLightdInfo", vec![wrong_network]);
+    primary.reply("/GetLightdInfo", vec![wrong_network.clone()]);
     assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
     primary.reply("/GetLightdInfo", vec![info(activation - 1, BranchId::Nu7, true)]);
     assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Unknown);
@@ -1645,7 +1645,65 @@ async fn check_bonsai_status(network: Network, chain_name: &str) {
         }
         assert_eq!(wallet.bonsai_status().await, expected);
     }
+    let secondary = HistoryRpc::default();
+    let fork = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    wallet.set_lightwalletd_options(
+        vec![secondary.clone(), fork.clone(), backup.clone()],
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        vec![],
+    );
+    primary.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, false)]);
+    primary.reply("/GetBlock", vec![after.clone()]);
+    secondary.reply("/GetLightdInfo", vec![wrong_network]);
+    fork.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);
+    fork.reply("/GetBlock", vec![empty_range_block(activation, 99, 2)]);
+    let ready = |rpc: &HistoryRpc| {
+        rpc.reply("/GetLightdInfo", vec![info(activation, BranchId::Nu8, true)]);
+        rpc.reply("/GetBlock", vec![after.clone()]);
+        rpc.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+        rpc.reply::<service::RawTransaction>("/GetTaddressTransactions", vec![]);
+    };
+    ready(&backup);
+    assert_eq!(wallet.bonsai_status().await, BonsaiStatus::Ready(activation));
+    assert!(secondary.0.lock().unwrap().is_empty());
+    assert!(fork.0.lock().unwrap().is_empty());
+    assert!(backup.0.lock().unwrap().is_empty());
+
+    ready(&backup);
+    backup.fail::<service::GetAddressUtxosReplyList>("/GetAddressUtxos", tonic::Status::deadline_exceeded("UTXO read timed out"));
+    ready(&primary);
+    primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+    let read = async || {
+        wallet
+            .with_bonsai_read(async |mut client, height| {
+                client.get_address_utxos(service::GetAddressUtxosArg::default()).await?;
+                Ok(height)
+            })
+            .await
+    };
+    assert_eq!(read().await.unwrap(), u32::from(activation));
+    assert!(backup.0.lock().unwrap().is_empty());
     assert!(primary.0.lock().unwrap().is_empty());
+
+    ready(&primary);
+    let result = wallet.with_bonsai_read(async |_, _| Err::<(), _>(super::Error::BonsaiQuoteChanged)).await;
+    assert!(matches!(result, Err(super::Error::BonsaiQuoteChanged)));
+    assert!(primary.0.lock().unwrap().is_empty());
+
+    ready(&primary);
+    let result = wallet
+        .with_bonsai_read(async |_, _| Err::<(), _>(tonic::Status::internal("invalid response").into()))
+        .await;
+    assert!(matches!(result, Err(super::Error::Grpc(status)) if status.code() == tonic::Code::Internal));
+
+    ready(&primary);
+    primary.reply::<service::GetAddressUtxosReplyList>("/GetAddressUtxos", vec![]);
+    ready(&secondary);
+    secondary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+    assert_eq!(read().await.unwrap(), u32::from(activation));
+    assert!(secondary.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -283,6 +283,11 @@ fn lightwalletd_can_retry(status: &tonic::Status) -> bool {
     is_retryable_transport_error(status) || status.code() == tonic::Code::DeadlineExceeded
 }
 
+#[cfg(feature = "bonsai")]
+fn bonsai_read_can_retry(status: &tonic::Status) -> bool {
+    lightwalletd_can_retry(status) || (status.code() == tonic::Code::Internal && status.message() == "Missing response message.")
+}
+
 async fn log_lightwalletd_failure<R>(attempt: impl Future<Output = Result<R, Error>>) -> Result<R, Error> {
     let (result, rpc) = LightwalletdRpc::track(attempt).await;
     if let (Err(Error::Grpc(status)), Some(rpc)) = (&result, rpc) {
@@ -1242,6 +1247,8 @@ struct LightwalletdFallback<T> {
     clients: Vec<CompactTxStreamerClient<T>>,
     nu8_rpc_groups: Vec<Vec<usize>>,
     preferred: AtomicUsize,
+    #[cfg(feature = "bonsai")]
+    bonsai_preferred: AtomicUsize,
     transparent_history: Vec<TransparentHistoryEndpoint>,
     transparent_history_preferred: std::sync::Mutex<Option<(usize, Instant)>>,
 }
@@ -1492,6 +1499,8 @@ where
                 clients: clients.into_iter().map(CompactTxStreamerClient::new).collect(),
                 nu8_rpc_groups,
                 preferred: AtomicUsize::new(0),
+                #[cfg(feature = "bonsai")]
+                bonsai_preferred: AtomicUsize::new(0),
                 transparent_history_preferred: Default::default(),
             })
         });
@@ -1526,6 +1535,13 @@ where
         CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone(), options)
     }
 
+    fn lightwalletd_candidates(&self, preferred: usize) -> impl Iterator<Item = (usize, CompactTxStreamerClient<T>)> {
+        let backups = self.lightwalletd_fallback.as_ref().map_or(&[][..], |fallback| fallback.clients.as_slice());
+        std::iter::once(preferred)
+            .chain((0..=backups.len()).filter(move |&index| index != preferred))
+            .map(move |index| (index, if index == 0 { self.client.clone() } else { backups[index - 1].clone() }))
+    }
+
     async fn with_lightwalletd<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>) -> Result<R, Error> {
         self.with_lightwalletd_interruptible(
             request,
@@ -1544,21 +1560,10 @@ where
             return request(self.client.clone(), 0, false).await;
         };
         let preferred = fallback.preferred.load(Ordering::Relaxed);
-        let client_at = |index: usize| {
-            if index == 0 {
-                self.client.clone()
-            } else {
-                fallback.clients[index - 1].clone()
-            }
-        };
-        let mut last_error = match log_lightwalletd_failure(request(client_at(preferred), preferred, false)).await {
-            Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => status,
-            result => return result,
-        };
-
-        for index in (0..=fallback.clients.len()).filter(|index| *index != preferred) {
-            let client = client_at(index);
-            if index != 0 {
+        let mut last_error = None;
+        for (index, client) in self.lightwalletd_candidates(preferred) {
+            let retry = index != preferred;
+            if retry && index != 0 {
                 let info = await_sync_stage(
                     self.check_lightwalletd_network(client.clone()),
                     #[cfg(target_arch = "wasm32")]
@@ -1571,17 +1576,17 @@ where
                     Err(_) => continue,
                 }
             }
-            match log_lightwalletd_failure(request(client, index, true)).await {
-                Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => last_error = status,
+            match log_lightwalletd_failure(request(client, index, retry)).await {
+                Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => last_error = Some(status),
                 result => {
-                    if result.is_ok() {
+                    if retry && result.is_ok() {
                         let _ = fallback.preferred.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
                     }
                     return result;
                 }
             }
         }
-        Err(last_error.into())
+        Err(last_error.expect("the preferred Lightwalletd was attempted").into())
     }
 
     async fn lightwalletd_info(&self, mut client: CompactTxStreamerClient<T>) -> Result<service::LightdInfo, Error> {
@@ -1685,35 +1690,80 @@ where
 
     #[cfg(feature = "bonsai")]
     pub(crate) async fn bonsai_status(&self) -> BonsaiStatus {
-        let Some(tip) = self.db.read().await.chain_height().ok().flatten() else {
-            return BonsaiStatus::Unknown;
-        };
-        self.check_bonsai_anchor(BonsaiAnchor::Scanned(tip)).await
+        match self.with_bonsai_read(async |_, height| Ok(height)).await {
+            Ok(height) => BonsaiStatus::Ready(height.into()),
+            Err(Error::BonsaiInactive) => BonsaiStatus::Inactive,
+            Err(Error::BonsaiPqUnavailable) => BonsaiStatus::PqUnavailable,
+            Err(_) => BonsaiStatus::Unknown,
+        }
     }
 
     #[cfg(feature = "bonsai")]
     pub(crate) async fn bonsai_receive_height(&self, receiver_index: u32) -> Result<BlockHeight, Error> {
         // Only the default receiver is independent of prior receiver usage.
         if receiver_index == 0 {
-            self.check_bonsai_anchor(BonsaiAnchor::FirstReceiver).await.height()
+            self.with_bonsai_anchor(BonsaiAnchor::FirstReceiver, async |_, height| Ok(height.into())).await
         } else {
             self.bonsai_status().await.height()
         }
     }
 
     #[cfg(feature = "bonsai")]
-    async fn check_bonsai_anchor(&self, anchor: BonsaiAnchor) -> BonsaiStatus {
+    pub(crate) async fn with_bonsai_read<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>) -> Result<R, Error> {
+        let tip = self.db.read().await.chain_height().ok().flatten().ok_or(Error::BonsaiActivationUnknown)?;
+        self.with_bonsai_anchor(BonsaiAnchor::Scanned(tip), request).await
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn with_bonsai_anchor<R>(
+        &self,
+        anchor: BonsaiAnchor,
+        mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let activation = nu8_activation_height(self.network);
         if let BonsaiAnchor::Scanned(tip) = anchor
             && activation.is_some_and(|height| tip < height)
         {
-            return BonsaiStatus::Inactive;
+            return Err(Error::BonsaiInactive);
         }
+        let preference = self.lightwalletd_fallback.as_ref().map(|fallback| &fallback.bonsai_preferred);
+        let preferred = preference.map_or(0, |index| index.load(Ordering::Relaxed));
+        let mut failure = Error::BonsaiActivationUnknown;
+        for (index, client) in self.lightwalletd_candidates(preferred) {
+            let height = match self.check_bonsai_anchor(anchor, client.clone()).await {
+                BonsaiStatus::Ready(height) => height,
+                BonsaiStatus::Inactive => return Err(Error::BonsaiInactive),
+                BonsaiStatus::Unknown => continue,
+                BonsaiStatus::PqUnavailable => {
+                    if matches!(failure, Error::BonsaiActivationUnknown) {
+                        failure = Error::BonsaiPqUnavailable;
+                    }
+                    continue;
+                }
+            };
+            match request(client, height.into()).await {
+                Err(Error::Grpc(status)) if bonsai_read_can_retry(&status) => failure = Error::Grpc(status),
+                result => {
+                    if result.is_ok()
+                        && index != preferred
+                        && let Some(preference) = preference
+                    {
+                        let _ = preference.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
+                    }
+                    return result;
+                }
+            }
+        }
+        Err(failure)
+    }
+
+    #[cfg(feature = "bonsai")]
+    async fn check_bonsai_anchor(&self, anchor: BonsaiAnchor, mut primary: CompactTxStreamerClient<T>) -> BonsaiStatus {
+        let activation = nu8_activation_height(self.network);
         let groups = activation.is_none().then(|| self.nu8_rpc_clients());
         if groups.as_ref().is_some_and(|groups| groups.len() < nu8::operator_quorum(groups.len())) {
             return BonsaiStatus::Unknown;
         }
-        let mut primary = self.client.clone();
         let Ok(info) = self.lightwalletd_info(primary.clone()).await else {
             return BonsaiStatus::Unknown;
         };
