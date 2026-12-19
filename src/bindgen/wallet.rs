@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::bindgen::sign::pczt_sign_inner;
 use crate::bindgen::{Pczt as WasmPczt, ProofGenerationKey, SeedFingerprint};
 use crate::compact_block_source::{CompactBlockCdnConfig, DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT};
-use crate::wallet::{DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, TransferFundingSource, TransparentHistoryMode};
+use crate::wallet::{BroadcastPolicy, DEFAULT_ZERO_INDEXER_SEND_TIMEOUT, TransferFundingSource, TransparentHistoryMode};
 use crate::{Error, Network, PRUNING_DEPTH, Wallet};
 
 use nonempty::NonEmpty;
@@ -194,6 +194,10 @@ export interface CompactBlockCdnOptions {
     maxChunkBytes?: number;
     /** Maximum concurrent CDN chunk requests. Defaults to 25 and accepts 1 through 25. */
     maxConcurrentChunkRequests?: number;
+}
+
+export interface BroadcastPolicy {
+    maxEndpoints: number;
 }
 
 /** Runtime Orchard broadcast and transaction lookup endpoints; supply again when restoring wallet bytes. */
@@ -778,6 +782,21 @@ impl WebWallet {
             #[cfg(target_arch = "wasm32")]
             applied_sync_journal: Rc::default(),
         })
+    }
+
+    pub fn set_broadcast_policy(&self, #[wasm_bindgen(unchecked_param_type = "BroadcastPolicy | null")] policy: JsValue) -> Result<(), Error> {
+        let policy = if policy.is_null() {
+            None
+        } else {
+            for key in js_sys::Reflect::own_keys(&policy).map_err(Error::Js)? {
+                if key.as_string().as_deref() != Some("maxEndpoints") {
+                    return Err(Error::Generic("Broadcast policy contains an unsupported key".into()));
+                }
+            }
+            Some(serde_wasm_bindgen::from_value::<BroadcastPolicy>(policy)?)
+        };
+        *self.inner.broadcast_policy.lock().unwrap() = policy;
+        Ok(())
     }
 
     pub fn set_zero_indexer_options(&mut self, #[wasm_bindgen(unchecked_param_type = "ZeroIndexerOptions | null")] options: JsValue) -> Result<(), Error> {

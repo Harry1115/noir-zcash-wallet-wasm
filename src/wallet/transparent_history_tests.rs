@@ -191,6 +191,7 @@ fn fixture() -> (Wallet<MemoryWalletDb<Network>, HistoryRpc>, Transaction, servi
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
@@ -431,10 +432,99 @@ async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
         vec![],
     );
-    let status = wallet.submit_to_lightwalletd(raw, false).await.unwrap_err();
+    let status = wallet.submit_to_lightwalletd(raw, false, None).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert!(main.0.lock().unwrap().is_empty());
     assert!(backup.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn lightwalletd_broadcast_starts_preferred_and_distinct_providers_before_filling_spare_slots() {
+    let (mut wallet, transaction, raw) = fixture();
+    let primary = HistoryRpc::default();
+    let preferred = HistoryRpc::default();
+    let other = HistoryRpc::default();
+    for endpoint in [&preferred, &other] {
+        endpoint.reply(
+            "/GetLightdInfo",
+            vec![service::LightdInfo {
+                chain_name: "main".into(),
+                ..Default::default()
+            }],
+        );
+    }
+    let primary_reply = primary.pending_reply::<service::SendResponse>("/SendTransaction");
+    let preferred_reply = preferred.pending_reply::<service::SendResponse>("/SendTransaction");
+    let other_reply = other.pending_reply::<service::SendResponse>("/SendTransaction");
+    let groups = super::group_lightwalletd_endpoints(&[
+        "https://a.first.invalid".into(),
+        "https://b.first.invalid".into(),
+        "https://c.first.invalid".into(),
+        "https://second.invalid".into(),
+    ]);
+    wallet.client = super::CompactTxStreamerClient::new(primary.clone());
+    wallet.set_lightwalletd_options(
+        vec![HistoryRpc::default(), preferred.clone(), other.clone()],
+        Duration::from_secs(10),
+        super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
+        groups,
+    );
+    let fallback = wallet.lightwalletd_fallback.as_ref().unwrap();
+    fallback.preferred.store(2, std::sync::atomic::Ordering::Relaxed);
+    wallet.set_zero_indexer_options(vec![HistoryRpc::default()], Duration::from_secs(1));
+    let policy = super::BroadcastPolicy {
+        max_endpoints: 3.try_into().unwrap(),
+    };
+    let transaction = super::TransactionToSubmit {
+        txid: transaction.txid(),
+        raw,
+        requires_zero_indexer: false,
+        has_pq_inputs: false,
+    };
+    let mut send = Box::pin(wallet.submit_raw_transaction(transaction, Some(policy)));
+    assert!(poll!(send.as_mut()).is_pending());
+    for endpoint in [&primary, &preferred, &other] {
+        assert!(endpoint.0.lock().unwrap().is_empty());
+    }
+    other_reply.send(Ok(service::SendResponse::default())).await.unwrap();
+    drop(other_reply);
+    assert_eq!(send.now_or_never().unwrap().unwrap().error_code, 0);
+    assert!(primary_reply.is_closed() && preferred_reply.is_closed());
+}
+
+#[tokio::test]
+async fn single_endpoint_broadcast_exhausts_one_pool_before_fallback_and_keeps_uncertainty() {
+    let (mut wallet, transaction, raw) = fixture();
+    let zero = HistoryRpc::default();
+    let pending = zero.pending_reply::<service::SendResponse>("/SendTransaction");
+    let primary = HistoryRpc::default();
+    primary.reply(
+        "/SendTransaction",
+        vec![service::SendResponse {
+            error_code: -26,
+            error_message: "rejected".into(),
+        }],
+    );
+    wallet.client = super::CompactTxStreamerClient::new(primary.clone());
+    wallet.set_lightwalletd_options(vec![HistoryRpc::default()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    wallet.set_zero_indexer_options(vec![zero, HistoryRpc::default()], Duration::from_secs(10));
+    *wallet.broadcast_policy.lock().unwrap() = Some(super::BroadcastPolicy {
+        max_endpoints: 1.try_into().unwrap(),
+    });
+    let transaction = super::TransactionToSubmit {
+        txid: transaction.txid(),
+        raw,
+        requires_zero_indexer: true,
+        has_pq_inputs: false,
+    };
+    let mut send = Box::pin(wallet.submit_loaded_transfer_transactions(nonempty::NonEmpty::new(transaction)));
+    assert!(poll!(send.as_mut()).is_pending());
+    assert_eq!(primary.0.lock().unwrap().len(), 1);
+    *wallet.broadcast_policy.lock().unwrap() = None;
+    pending.send(Err(tonic::Status::unavailable("no acknowledgement"))).await.unwrap();
+    drop(pending);
+    assert_eq!(send.await.transactions[0].status, super::TransferSubmissionStatus::Unknown);
+    assert!(primary.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1860,6 +1950,7 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network: Network::MainNetwork,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
@@ -1901,6 +1992,7 @@ async fn rescan_range_needs_an_account_and_a_chain_tip() {
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
@@ -2063,6 +2155,7 @@ async fn an_unfinished_history_refuses_transparent_inputs() {
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network: wallet.network,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
@@ -2325,6 +2418,7 @@ async fn snapshot_restore_keeps_pending_requests_retryable() {
         transparent_history_lock: Default::default(),
         zero_indexer_clients: vec![],
         zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+        broadcast_policy: Default::default(),
         network: wallet.network,
         confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
         compact_block_cdn: None,
