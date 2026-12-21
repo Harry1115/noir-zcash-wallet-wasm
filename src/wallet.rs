@@ -1247,10 +1247,18 @@ struct LightwalletdFallback<T> {
     clients: Vec<CompactTxStreamerClient<T>>,
     nu8_rpc_groups: Vec<Vec<usize>>,
     preferred: AtomicUsize,
-    #[cfg(feature = "bonsai")]
-    bonsai_preferred: AtomicUsize,
     transparent_history: Vec<TransparentHistoryEndpoint>,
     transparent_history_preferred: std::sync::Mutex<Option<(usize, Instant)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifiedEndpoint(usize);
+
+enum EndpointCheck<C> {
+    Ready(C),
+    #[cfg(feature = "bonsai")]
+    Defer(C),
+    Skip,
 }
 
 #[cfg(feature = "bonsai")]
@@ -1460,6 +1468,10 @@ where
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
     pub async fn send_authorized_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
+        self.send_authorized_transactions_from(txids, None).await
+    }
+
+    pub(crate) async fn send_authorized_transactions_from(&self, txids: &NonEmpty<TxId>, first: Option<VerifiedEndpoint>) -> Result<TransferResult, Error> {
         let (transactions, first_submissions, revision) = {
             let mut db = self.db.write().await;
             let transactions = Self::load_stored_transfer_transactions(&db, txids)?;
@@ -1478,7 +1490,7 @@ where
             }
             (transactions, first_submissions, db.chain_state_revision())
         };
-        let result = self.submit_loaded_transfer_transactions(transactions).await;
+        let result = self.submit_loaded_transfer_transactions(transactions, first).await;
         if !first_submissions.is_empty() {
             let mut db = self.db.write().await;
             if db.chain_state_revision() == revision {
@@ -1527,8 +1539,6 @@ where
                 clients: clients.into_iter().map(CompactTxStreamerClient::new).collect(),
                 nu8_rpc_groups,
                 preferred: AtomicUsize::new(0),
-                #[cfg(feature = "bonsai")]
-                bonsai_preferred: AtomicUsize::new(0),
                 transparent_history_preferred: Default::default(),
             })
         });
@@ -1563,15 +1573,17 @@ where
         CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone(), options)
     }
 
-    fn lightwalletd_candidates(&self, preferred: usize) -> impl Iterator<Item = (usize, CompactTxStreamerClient<T>)> {
+    fn lightwalletd_candidates(&self, first: usize, preferred: usize) -> impl Iterator<Item = (usize, CompactTxStreamerClient<T>)> {
         let backups = self.lightwalletd_fallback.as_ref().map_or(&[][..], |fallback| fallback.clients.as_slice());
-        std::iter::once(preferred)
-            .chain((0..=backups.len()).filter(move |&index| index != preferred))
+        std::iter::once(first)
+            .chain((preferred != first).then_some(preferred))
+            .chain((0..=backups.len()).filter(move |&index| index != preferred && index != first))
             .map(move |index| (index, if index == 0 { self.client.clone() } else { backups[index - 1].clone() }))
     }
 
     async fn with_lightwalletd<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>) -> Result<R, Error> {
         self.with_lightwalletd_interruptible(
+            None,
             request,
             #[cfg(target_arch = "wasm32")]
             None,
@@ -1581,40 +1593,83 @@ where
 
     async fn with_lightwalletd_interruptible<R>(
         &self,
+        first: Option<VerifiedEndpoint>,
         mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>,
         #[cfg(target_arch = "wasm32")] signal: Option<&web_sys::AbortSignal>,
     ) -> Result<R, Error> {
-        let Some(fallback) = &self.lightwalletd_fallback else {
-            return request(self.client.clone(), 0, false).await;
-        };
-        let preferred = fallback.preferred.load(Ordering::Relaxed);
-        let mut last_error = None;
-        for (index, client) in self.lightwalletd_candidates(preferred) {
-            let retry = index != preferred;
-            if retry && index != 0 {
-                let info = await_sync_stage(
-                    self.check_lightwalletd_network(client.clone()),
-                    #[cfg(target_arch = "wasm32")]
-                    signal,
-                )
-                .await;
-                match info {
-                    Ok(Some(())) => {}
-                    Ok(None) => return Err(tonic::Status::cancelled("Synchronization interrupted").into()),
-                    Err(_) => continue,
-                }
-            }
-            match log_lightwalletd_failure(request(client, index, retry)).await {
-                Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => last_error = Some(status),
-                result => {
-                    if retry && result.is_ok() {
-                        let _ = fallback.preferred.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
+        self.with_lightwalletd_candidates(
+            first,
+            async |client, index, retry| {
+                if retry && index != 0 {
+                    match await_sync_stage(
+                        self.check_lightwalletd_network(client),
+                        #[cfg(target_arch = "wasm32")]
+                        signal,
+                    )
+                    .await
+                    {
+                        Ok(Some(())) => {}
+                        Ok(None) => return Err(tonic::Status::cancelled("Synchronization interrupted").into()),
+                        Err(_) => return Ok(EndpointCheck::Skip),
                     }
-                    return result;
+                }
+                Ok(EndpointCheck::Ready(()))
+            },
+            lightwalletd_can_retry,
+            async |client, index, retry, ()| request(client, index, retry).await,
+        )
+        .await?
+        .map(|(value, _)| value)
+        .ok_or_else(|| tonic::Status::unavailable("No matching Lightwalletd endpoint").into())
+    }
+
+    // A read may need a verified checkpoint from the same endpoint. Never reuse
+    // that context when a transport error moves the request to another server.
+    async fn with_lightwalletd_candidates<R, C>(
+        &self,
+        first: Option<VerifiedEndpoint>,
+        mut check: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<EndpointCheck<C>, Error>,
+        can_retry: fn(&tonic::Status) -> bool,
+        mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool, C) -> Result<R, Error>,
+    ) -> Result<Option<(R, VerifiedEndpoint)>, Error> {
+        let preference = self.lightwalletd_fallback.as_ref().map(|fallback| &fallback.preferred);
+        let preferred = preference.map_or(0, |index| index.load(Ordering::Relaxed));
+        let first = first.map_or(preferred, |endpoint| endpoint.0);
+        let mut candidates = self.lightwalletd_candidates(first, preferred);
+        let mut deferred = std::collections::VecDeque::new();
+        let mut last_error = None;
+        loop {
+            let (index, client, context) = if let Some((index, client)) = candidates.next() {
+                match check(client.clone(), index, index != first).await? {
+                    EndpointCheck::Ready(context) => (index, client, context),
+                    #[cfg(feature = "bonsai")]
+                    EndpointCheck::Defer(context) => {
+                        deferred.push_back((index, client, context));
+                        continue;
+                    }
+                    EndpointCheck::Skip => continue,
+                }
+            } else if let Some(candidate) = deferred.pop_front() {
+                candidate
+            } else {
+                return match last_error {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                };
+            };
+            match log_lightwalletd_failure(request(client, index, index != first, context)).await {
+                Err(Error::Grpc(status)) if can_retry(&status) => last_error = Some(Error::Grpc(status)),
+                Err(error) => return Err(error),
+                Ok(value) => {
+                    if index != first
+                        && let Some(preference) = preference
+                    {
+                        let _ = preference.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
+                    }
+                    return Ok(Some((value, VerifiedEndpoint(index))));
                 }
             }
         }
-        Err(last_error.expect("the preferred Lightwalletd was attempted").into())
     }
 
     async fn lightwalletd_info(&self, mut client: CompactTxStreamerClient<T>) -> Result<service::LightdInfo, Error> {
@@ -1730,7 +1785,9 @@ where
     pub(crate) async fn bonsai_receive_height(&self, receiver_index: u32) -> Result<BlockHeight, Error> {
         // Only the default receiver is independent of prior receiver usage.
         if receiver_index == 0 {
-            self.with_bonsai_anchor(BonsaiAnchor::FirstReceiver, false, async |_, height| Ok(height.into())).await
+            self.with_bonsai_anchor(BonsaiAnchor::FirstReceiver, false, async |_, height| Ok(height.into()))
+                .await
+                .map(|(height, _)| height)
         } else {
             self.bonsai_status().await.height()
         }
@@ -1738,7 +1795,7 @@ where
 
     #[cfg(feature = "bonsai")]
     pub(crate) async fn with_bonsai_read<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>) -> Result<R, Error> {
-        self.with_bonsai_scanned_read(false, request).await
+        self.with_bonsai_scanned_read(false, request).await.map(|(result, _)| result)
     }
 
     #[cfg(feature = "bonsai")]
@@ -1746,7 +1803,7 @@ where
         &self,
         ironwood: bool,
         request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
-    ) -> Result<R, Error> {
+    ) -> Result<(R, VerifiedEndpoint), Error> {
         let tip = self.db.read().await.chain_height().ok().flatten().ok_or(Error::BonsaiActivationUnknown)?;
         self.with_bonsai_anchor(BonsaiAnchor::Scanned(tip), ironwood, request).await
     }
@@ -1757,29 +1814,26 @@ where
         anchor: BonsaiAnchor,
         ironwood: bool,
         mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
-    ) -> Result<R, Error> {
+    ) -> Result<(R, VerifiedEndpoint), Error> {
         let activation = nu8_activation_height(self.network);
         if let BonsaiAnchor::Scanned(tip) = anchor
             && activation.is_some_and(|height| tip < height)
         {
             return Err(Error::BonsaiInactive);
         }
-        let preference = self.lightwalletd_fallback.as_ref().map(|fallback| &fallback.bonsai_preferred);
-        let preferred = preference.map_or(0, |index| index.load(Ordering::Relaxed));
         let mut failure = Error::BonsaiActivationUnknown;
-        let mut candidates = self.lightwalletd_candidates(preferred);
-        let mut lagging = std::collections::VecDeque::new();
-        loop {
-            let (index, client, height) = if let Some((index, client)) = candidates.next() {
-                let height = match self.check_bonsai_anchor(anchor, client.clone()).await {
+        self.with_lightwalletd_candidates(
+            None,
+            async |client, _, _| {
+                let height = match self.check_bonsai_anchor(anchor, client).await {
                     BonsaiStatus::Ready(height) => height,
                     BonsaiStatus::Inactive => return Err(Error::BonsaiInactive),
-                    BonsaiStatus::Unknown => continue,
+                    BonsaiStatus::Unknown => return Ok(EndpointCheck::Skip),
                     BonsaiStatus::PqUnavailable => {
                         if matches!(failure, Error::BonsaiActivationUnknown) {
                             failure = Error::BonsaiPqUnavailable;
                         }
-                        continue;
+                        return Ok(EndpointCheck::Skip);
                     }
                 };
                 if ironwood
@@ -1787,31 +1841,18 @@ where
                     && height < tip
                 {
                     if height + 1 == tip {
-                        lagging.push_back((index, client, height));
-                    } else if matches!(failure, Error::BonsaiActivationUnknown | Error::BonsaiPqUnavailable) {
-                        failure = Error::IronwoodAnchorUnavailable;
+                        return Ok(EndpointCheck::Defer(height));
                     }
-                    continue;
+                    failure = Error::IronwoodAnchorUnavailable;
+                    return Ok(EndpointCheck::Skip);
                 }
-                (index, client, height)
-            } else if let Some(candidate) = lagging.pop_front() {
-                candidate
-            } else {
-                return Err(failure);
-            };
-            match request(client, height.into()).await {
-                Err(Error::Grpc(status)) if bonsai_read_can_retry(&status) => failure = Error::Grpc(status),
-                result => {
-                    if result.is_ok()
-                        && index != preferred
-                        && let Some(preference) = preference
-                    {
-                        let _ = preference.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
-                    }
-                    return result;
-                }
-            }
-        }
+                Ok(EndpointCheck::Ready(height))
+            },
+            bonsai_read_can_retry,
+            async |client, _, _, height| request(client, height.into()).await,
+        )
+        .await?
+        .ok_or(failure)
     }
 
     #[cfg(feature = "bonsai")]
@@ -3508,6 +3549,7 @@ where
         }
         let result = self
             .with_lightwalletd_interruptible(
+                None,
                 async |client, _endpoint, switched| {
                     let result = self
                         .prepare_sync_batch_on(
@@ -4298,8 +4340,13 @@ where
         Ok(NonEmpty::from_vec(transactions).expect("txids is non-empty"))
     }
 
-    async fn submit_raw_transaction(&self, transaction: TransactionToSubmit) -> Result<service::SendResponse, tonic::Status> {
-        let TransactionToSubmit { raw, requires_zero_indexer, has_pq_inputs, .. } = transaction;
+    async fn submit_raw_transaction(&self, transaction: TransactionToSubmit, first: Option<VerifiedEndpoint>) -> Result<service::SendResponse, tonic::Status> {
+        let TransactionToSubmit {
+            raw,
+            requires_zero_indexer,
+            has_pq_inputs,
+            ..
+        } = transaction;
         if requires_zero_indexer && !self.zero_indexer_clients.is_empty() {
             let clients = self.zero_indexer_clients.clone();
             submit_to_zero_indexers_with_fallback(
@@ -4310,36 +4357,46 @@ where
                     let mut client = clients[index].clone();
                     async move { classify_send_response(client.send_transaction(raw).await?.into_inner(), has_pq_inputs) }
                 },
-                |raw| self.submit_to_lightwalletd(raw, has_pq_inputs),
+                |raw| self.submit_to_lightwalletd(raw, has_pq_inputs, first),
             )
             .await
         } else {
-            self.submit_to_lightwalletd(raw, has_pq_inputs).await
+            self.submit_to_lightwalletd(raw, has_pq_inputs, first).await
         }
     }
 
-    async fn submit_to_lightwalletd(&self, raw: service::RawTransaction, has_pq_inputs: bool) -> Result<service::SendResponse, tonic::Status> {
+    async fn submit_to_lightwalletd(
+        &self,
+        raw: service::RawTransaction,
+        has_pq_inputs: bool,
+        first: Option<VerifiedEndpoint>,
+    ) -> Result<service::SendResponse, tonic::Status> {
         let mut uncertain = None;
         let result = self
-            .with_lightwalletd(async |mut client, _, _| match client
-                .send_transaction(raw.clone())
-                .await
-                .and_then(|response| classify_send_response(response.into_inner(), has_pq_inputs))
-            {
-                Ok(response) => {
-                    if response.error_code != 0 {
-                        LightwalletdRpc::log_current_failure(&tonic::Status::failed_precondition(format!(
-                            "Transaction rejected (code {}): {}",
-                            response.error_code, response.error_message
-                        )));
+            .with_lightwalletd_interruptible(
+                first,
+                async |mut client, _, _| match client
+                    .send_transaction(raw.clone())
+                    .await
+                    .and_then(|response| classify_send_response(response.into_inner(), has_pq_inputs))
+                {
+                    Ok(response) => {
+                        if response.error_code != 0 {
+                            LightwalletdRpc::log_current_failure(&tonic::Status::failed_precondition(format!(
+                                "Transaction rejected (code {}): {}",
+                                response.error_code, response.error_message
+                            )));
+                        }
+                        Ok(response)
                     }
-                    Ok(response)
-                }
-                Err(status) => {
-                    uncertain = Some(status.clone());
-                    Err(status.into())
-                }
-            })
+                    Err(status) => {
+                        uncertain = Some(status.clone());
+                        Err(status.into())
+                    }
+                },
+                #[cfg(target_arch = "wasm32")]
+                None,
+            )
             .await;
         match (result, uncertain) {
             (Ok(response), _) if response.error_code == 0 => Ok(response),
@@ -4348,13 +4405,13 @@ where
         }
     }
 
-    async fn submit_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
+    async fn submit_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>, first: Option<VerifiedEndpoint>) -> Result<TransferResult, Error> {
         let transactions = Self::load_stored_transfer_transactions(&*self.db.read().await, txids)?;
-        Ok(self.submit_loaded_transfer_transactions(transactions).await)
+        Ok(self.submit_loaded_transfer_transactions(transactions, first).await)
     }
 
-    async fn submit_loaded_transfer_transactions(&self, transactions: NonEmpty<TransactionToSubmit>) -> TransferResult {
-        submit_transfer_transactions_with(transactions, |transaction| self.submit_raw_transaction(transaction)).await
+    async fn submit_loaded_transfer_transactions(&self, transactions: NonEmpty<TransactionToSubmit>, first: Option<VerifiedEndpoint>) -> TransferResult {
+        submit_transfer_transactions_with(transactions, |transaction| self.submit_raw_transaction(transaction, first)).await
     }
 
     #[allow(clippy::too_many_arguments)]

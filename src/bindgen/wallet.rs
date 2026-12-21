@@ -468,7 +468,7 @@ impl WebWallet {
         let payment_recipient = spend::PaymentRecipient::parse(self.inner.network, recipient, expiry_delta_blocks)?;
         let receiver = read_utxos::parse_receiver(self.inner.network, source)?;
         let ironwood = matches!(payment_recipient.destination, spend::Destination::Ironwood(_));
-        let (height, block_hash, coins, amounts, ironwood_anchor) = self
+        let ((height, block_hash, coins, amounts, ironwood_anchor), endpoint) = self
             .inner
             .with_bonsai_scanned_read(ironwood, async |mut client, height| {
                 let block_hash = self.bonsai_block_hash(&mut client, height).await?;
@@ -494,6 +494,7 @@ impl WebWallet {
             .await?;
         let quote = spend::TransferQuote::new(account_id, source, recipient, amount, &coins, &amounts, expiry_delta_blocks);
         Ok(spend::PreparedTransfer {
+            endpoint,
             recipient: payment_recipient,
             amounts,
             quote,
@@ -1613,7 +1614,10 @@ impl WebWallet {
                 &[],
             )])?;
         }
-        let result = self.inner.send_authorized_transactions(&NonEmpty::new(payment.tx.txid())).await?;
+        let result = self
+            .inner
+            .send_authorized_transactions_from(&NonEmpty::new(payment.tx.txid()), Some(refreshed.endpoint))
+            .await?;
         Ok(serde_wasm_bindgen::to_value(&result)?)
     }
 

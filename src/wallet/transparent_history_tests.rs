@@ -404,6 +404,67 @@ async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
 }
 
 #[tokio::test]
+async fn account_import_restarts_the_birthday_lookup_after_tree_state_failure() {
+    let network = Network::MainNetwork;
+    let main = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(network, 100), main.clone(), network).unwrap();
+    wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    let ufvk = UnifiedSpendingKey::from_seed(&network, &[42; 32], zip32::AccountId::ZERO)
+        .unwrap()
+        .to_unified_full_viewing_key();
+    main.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: (BIRTHDAY + 101).into(),
+            ..Default::default()
+        }],
+    );
+    main.fail::<service::TreeState>("/GetTreeState", tonic::Status::unavailable("offline"));
+    backup.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: (BIRTHDAY + 100).into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY - 1, 1)]);
+    let account = wallet.import_account_ufvk("import", &ufvk, None, AccountPurpose::ViewOnly, None).await.unwrap();
+    assert_eq!(wallet.db.read().await.get_account_birthday(account).unwrap(), BIRTHDAY);
+}
+
+#[tokio::test]
+async fn standard_fee_uses_a_supported_endpoint_before_the_local_rule() {
+    let main = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(Network::MainNetwork, 100), main.clone(), Network::MainNetwork).unwrap();
+    wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    main.fail::<service::StandardFee>("/GetStandardFee", tonic::Status::unimplemented("old lightwalletd"));
+    backup.reply(
+        "/GetLightdInfo",
+        vec![service::LightdInfo {
+            chain_name: "main".into(),
+            ..Default::default()
+        }],
+    );
+    backup.reply(
+        "/GetStandardFee",
+        vec![service::StandardFee {
+            fee_zat: 2_500,
+            estimator_version: 0,
+        }],
+    );
+    assert_eq!(wallet.resolve_transfer_fee(None).await.unwrap(), Some(2_500));
+}
+
+#[tokio::test]
 async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
     let (mut wallet, _, raw) = fixture();
     let main = HistoryRpc::default();
@@ -431,7 +492,7 @@ async fn lightwalletd_broadcast_stays_uncertain_after_a_fallback_rejection() {
         super::DEFAULT_BLOCK_STREAM_IDLE_TIMEOUT,
         vec![],
     );
-    let status = wallet.submit_to_lightwalletd(raw, false).await.unwrap_err();
+    let status = wallet.submit_to_lightwalletd(raw, false, None).await.unwrap_err();
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
     assert!(main.0.lock().unwrap().is_empty());
     assert!(backup.0.lock().unwrap().is_empty());
@@ -1589,14 +1650,32 @@ async fn ironwood_payment_uses_only_retained_checkpoints_on_the_verified_chain()
     };
     ready(&primary, 1);
     ready(&backup, 2);
-    let height = wallet.with_bonsai_scanned_read(true, async |_, height| Ok(height)).await.unwrap();
+    let (height, verified) = wallet.with_bonsai_scanned_read(true, async |_, height| Ok(height)).await.unwrap();
     assert_eq!(height, u32::from(start + 2));
 
-    ready(&backup, 1);
-    backup.fail::<service::GetAddressUtxosReplyList>("/GetAddressUtxos", tonic::Status::deadline_exceeded("timeout"));
+    // A concurrent sync can move the shared preference between the final read and broadcast.
+    backup.fail::<service::BlockId>("/GetLatestBlock", tonic::Status::unavailable("offline"));
+    primary.reply(
+        "/GetLatestBlock",
+        vec![service::BlockId {
+            height: (start + 2).into(),
+            ..Default::default()
+        }],
+    );
+    assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(start + 2));
+    backup.reply("/SendTransaction", vec![service::SendResponse::default()]);
+    let response = wallet
+        .submit_to_lightwalletd(service::RawTransaction::default(), true, Some(verified))
+        .await
+        .unwrap();
+    assert_eq!(response.error_code, 0);
+    assert!(backup.0.lock().unwrap().is_empty());
+
     ready(&primary, 1);
-    primary.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
-    let height = wallet
+    primary.fail::<service::GetAddressUtxosReplyList>("/GetAddressUtxos", tonic::Status::deadline_exceeded("timeout"));
+    ready(&backup, 1);
+    backup.reply("/GetAddressUtxos", vec![service::GetAddressUtxosReplyList::default()]);
+    let (height, _) = wallet
         .with_bonsai_scanned_read(true, async |mut client, height| {
             client.get_address_utxos(service::GetAddressUtxosArg::default()).await?;
             Ok(height)

@@ -494,6 +494,7 @@ pub(super) mod spend {
     }
 
     pub(crate) struct PreparedTransfer {
+        pub(crate) endpoint: crate::wallet::VerifiedEndpoint,
         pub(crate) recipient: PaymentRecipient,
         pub(crate) amounts: PaymentAmounts,
         pub(crate) quote: TransferQuote,
