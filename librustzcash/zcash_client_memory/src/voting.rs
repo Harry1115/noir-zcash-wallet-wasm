@@ -206,7 +206,7 @@ impl<P: Parameters> MemoryWalletDb<P> {
             MemoryShardStore<MerkleHashOrchard, BlockHeight>,
             { orchard::NOTE_COMMITMENT_TREE_DEPTH as u8 },
             ORCHARD_SHARD_HEIGHT,
-        > = tree_from_protobuf(encoded, 1, ORCHARD_SHARD_HEIGHT.into())?;
+        > = tree_from_protobuf(encoded, 1, ORCHARD_SHARD_HEIGHT.into(), |_| None)?;
         tree.insert_frontier_nodes(
             frontier,
             Retention::Checkpoint {

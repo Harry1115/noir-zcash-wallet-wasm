@@ -536,6 +536,7 @@ pub(crate) mod serialization {
         proto_tree: proto::ShardTree,
         max_checkpoints: usize,
         shard_root_level: Level,
+        tree_size_at: impl Fn(BlockHeight) -> Option<u32>,
     ) -> Result<ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>, Error> {
         let mut tree = ShardTree::new(MemoryShardStore::empty(), max_checkpoints);
 
@@ -551,10 +552,14 @@ pub(crate) mod serialization {
         }
 
         for proto_checkpoint in proto_tree.checkpoints {
-            tree.store_mut().add_checkpoint(
-                BlockHeight::from(proto_checkpoint.checkpoint_id),
-                Checkpoint::at_position(proto_checkpoint.position.into()),
-            )?;
+            let height = BlockHeight::from(proto_checkpoint.checkpoint_id);
+            // Snapshots encode both an empty tree and its first leaf at position zero.
+            let checkpoint = if proto_checkpoint.position == 0 && tree_size_at(height) == Some(0) {
+                Checkpoint::tree_empty()
+            } else {
+                Checkpoint::at_position(proto_checkpoint.position.into())
+            };
+            tree.store_mut().add_checkpoint(height, checkpoint)?;
         }
 
         Ok(tree)

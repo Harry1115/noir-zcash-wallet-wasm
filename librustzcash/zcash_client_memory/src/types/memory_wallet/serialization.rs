@@ -558,8 +558,12 @@ impl<P: Parameters> MemoryWalletDb<P> {
                 .collect(),
         );
 
-        wallet.sapling_tree =
-            tree_from_protobuf(read_optional!(proto_wallet, sapling_tree)?, 100, 16.into())?;
+        wallet.sapling_tree = tree_from_protobuf(
+            read_optional!(proto_wallet, sapling_tree)?,
+            100,
+            16.into(),
+            |height| wallet.blocks.get(&height)?.sapling_commitment_tree_size,
+        )?;
 
         wallet.sapling_tree_shard_end_heights = proto_wallet
             .sapling_tree_shard_end_heights
@@ -576,8 +580,12 @@ impl<P: Parameters> MemoryWalletDb<P> {
 
         #[cfg(feature = "orchard")]
         {
-            wallet.orchard_tree =
-                tree_from_protobuf(read_optional!(proto_wallet, orchard_tree)?, 100, 16.into())?;
+            wallet.orchard_tree = tree_from_protobuf(
+                read_optional!(proto_wallet, orchard_tree)?,
+                100,
+                16.into(),
+                |height| wallet.blocks.get(&height)?.orchard_commitment_tree_size,
+            )?;
         };
 
         #[cfg(feature = "orchard")]
@@ -599,7 +607,9 @@ impl<P: Parameters> MemoryWalletDb<P> {
         #[cfg(feature = "orchard")]
         {
             if let Some(tree) = proto_wallet.ironwood_tree {
-                wallet.ironwood_tree = tree_from_protobuf(tree, 100, 16.into())?;
+                wallet.ironwood_tree = tree_from_protobuf(tree, 100, 16.into(), |height| {
+                    wallet.blocks.get(&height)?.ironwood_commitment_tree_size
+                })?;
             }
             wallet.ironwood_tree_shard_end_heights = proto_wallet
                 .ironwood_tree_shard_end_heights

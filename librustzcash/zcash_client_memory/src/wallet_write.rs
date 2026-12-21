@@ -2067,6 +2067,17 @@ mod tests {
                 assert!(db.ironwood_tree.store().get_checkpoint(&height).unwrap().is_some());
             }
         }
+        let mut snapshot = Vec::new();
+        db.encode(&mut snapshot).unwrap();
+        let mut restored = MemoryWalletDb::decode_new(snapshot.as_slice(), network, 100).unwrap();
+        assert_eq!(restored.truncate_to_height(birthday + 3).unwrap(), birthday + 3);
+        assert!(
+            restored.sapling_tree
+                .witness_at_checkpoint_id(note_position, &(birthday + 3))
+                .unwrap()
+                .is_some()
+        );
+
         assert_eq!(db.truncate_to_height(birthday + 3).unwrap(), birthday + 3);
         assert!(db.get_block_hash(birthday + 4).unwrap().is_none());
         assert!(
