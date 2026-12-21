@@ -76,7 +76,9 @@ use zcash_protocol::memo::MemoBytes;
 use zcash_protocol::value::Zatoshis;
 use zip32::fingerprint::SeedFingerprint;
 
-use zcash_client_backend::data_api::chain::{BlockCache, ChainState, ScanInputs, ScannedBatch, error::Error as ChainError, scan_blocks_from_inputs};
+use zcash_client_backend::data_api::chain::{
+    BlockCache, ChainState, ScanInputs, ScannedBatch, error::Error as ChainError, scan_blocks_from_inputs, scan_downloaded_blocks,
+};
 use zcash_client_memory::{MemBlockCache, MemoryWalletDb, TransparentHistoryRequestKind};
 
 // Measure in the caller so instrumentation does not wrap the sync futures in another future.
@@ -2202,12 +2204,17 @@ where
             };
             let journal_started = Instant::now();
             let journal_data = journal.then(|| encode_sync_journal(&range, &tree, &blocks, Some(&roots))).transpose()?;
-            let count = blocks.len();
             let scan_started = Instant::now();
-            let cache = MemBlockCache::new();
-            cache.insert(blocks).await.unwrap_or_else(|never| match never {});
-            let scanned = scan_blocks_from_inputs::<_, _, _, <W as WalletRead>::Error>(&self.network, &cache, &inputs, &state, count)
-                .map_err(|error| Error::Sync(error.to_string()))?;
+            #[cfg(all(target_arch = "wasm32", feature = "wasm-parallel"))]
+            let mut next_prefetch = next_prefetch;
+            let scanned = scan_downloaded_blocks::<_, _, <W as WalletRead>::Error>(&self.network, blocks, &inputs, &state, async {
+                #[cfg(all(target_arch = "wasm32", feature = "wasm-parallel"))]
+                if let Some(prefetch) = &mut next_prefetch {
+                    prefetch.progress_during_scan().await;
+                }
+            })
+            .await
+            .map_err(|error| Error::Sync(error.to_string()))?;
             if scanned.scanned_range() != range {
                 return Err(Error::Sync("Historical scan did not complete its full range".into()));
             }

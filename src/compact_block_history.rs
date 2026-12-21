@@ -1,5 +1,5 @@
 use super::*;
-use futures_util::future::{AbortHandle, Abortable};
+use futures_util::future::{AbortHandle, Abortable, MaybeDone, maybe_done};
 use incrementalmerkletree::{
     Address, Hashable, Level, Position, Source,
     frontier::{CommitmentTree, Frontier},
@@ -81,13 +81,28 @@ pub(crate) struct HistoricalPrefetch {
     range: Range<BlockHeight>,
     target_bytes: Option<usize>,
     predecessor: BlockHash,
-    result: oneshot::Receiver<Result<Option<PrefetchedBlocks>, CdnError>>,
+    result: MaybeDone<oneshot::Receiver<Result<Option<PrefetchedBlocks>, CdnError>>>,
     abort: AbortHandle,
 }
 
 impl HistoricalPrefetch {
     pub(crate) fn matches(&self, range: &Range<BlockHeight>, target_bytes: Option<usize>, predecessor: Option<BlockHash>) -> bool {
         &self.range == range && self.target_bytes == target_bytes && predecessor == Some(self.predecessor)
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "wasm-parallel"))]
+    pub(crate) async fn progress_during_scan(&mut self) {
+        if rayon::current_num_threads() <= 1 || rayon::current_thread_index().is_some() {
+            return;
+        }
+        // Let the browser process fetch callbacks while workers decrypt this batch.
+        // The FIFO marker is only a scheduling hint. The scanner still collects
+        // every result, even when the marker runs before a decryption finishes.
+        let (send, ready) = oneshot::channel();
+        rayon::spawn_fifo(move || {
+            let _ = send.send(());
+        });
+        let _ = futures_util::future::select(&mut self.result, ready).await;
     }
 }
 
@@ -241,7 +256,7 @@ impl HistoricalSource {
             range,
             target_bytes,
             predecessor,
-            result,
+            result: maybe_done(result),
             abort,
         })
     }
@@ -354,17 +369,20 @@ impl HistoricalSource {
     ) -> Result<(service::TreeState, Vec<CompactBlock>, Duration), CdnError> {
         let download = if let Some(mut prefetch) = prefetch {
             let waiting = Instant::now();
-            let result = (&mut prefetch.result).await;
-            let (outcome, elapsed) = match &result {
-                Ok(Ok(Some(batch))) => ("used", batch.elapsed),
-                Ok(Ok(None)) => ("byte_limit", Duration::ZERO),
-                Ok(Err(_)) => ("failed", Duration::ZERO),
-                Err(_) => ("cancelled", Duration::ZERO),
+            let mut pending = std::pin::Pin::new(&mut prefetch.result);
+            pending.as_mut().await;
+            let result = pending.take_output().expect("prefetch is consumed only once");
+            let requested_end = u64::from(range.end);
+            let (outcome, elapsed, end) = match &result {
+                Ok(Ok(Some(batch))) => ("used", batch.elapsed, batch.blocks.end),
+                Ok(Ok(None)) => ("byte_limit", Duration::ZERO, requested_end),
+                Ok(Err(_)) => ("failed", Duration::ZERO, requested_end),
+                Err(_) => ("cancelled", Duration::ZERO, requested_end),
             };
             tracing::info!(
                 target: "zcash_sync_timing",
                 from_height = u32::from(range.start),
-                end_height_exclusive = u32::from(range.end),
+                end_height_exclusive = end,
                 outcome,
                 prefetch_wait_ms = waiting.elapsed().as_millis() as u64,
                 prefetch_elapsed_ms = elapsed.as_millis() as u64,

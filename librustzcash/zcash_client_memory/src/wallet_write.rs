@@ -170,6 +170,47 @@ fn build_scanned_tree<H: Hashable + Clone + PartialEq + Send + Sync>(
     }
 }
 
+// Combine ephemeral siblings only where a rescan has no stored descendants
+// to compare against. The final insert still checks the shard and cap roots.
+fn coalesce_scanned_subtrees<H: Hashable + Clone + PartialEq, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
+    subtrees: Vec<ScannedSubtree<H>>,
+) -> Result<Vec<ScannedSubtree<H>>, Error> {
+    fn ephemeral<H>(subtree: &LocatedPrunableTree<H>) -> Option<&H> {
+        match &**subtree.root() {
+            shardtree::Node::Leaf { value: (hash, flags) } if *flags == RetentionFlags::EPHEMERAL => Some(hash),
+            _ => None,
+        }
+    }
+
+    let mut pending: Vec<ScannedSubtree<H>> = Vec::new();
+    for (mut subtree, checkpoints) in subtrees {
+        while checkpoints.is_empty() && subtree.root_addr().is_right_child() {
+            let Some((left, ids)) = pending.last() else { break };
+            let addr = subtree.root_addr();
+            if !ids.is_empty() || addr.level() >= SHARD_HEIGHT.into() || left.root_addr() != addr.sibling() {
+                break;
+            }
+            let Some((l, r)) = ephemeral(left).zip(ephemeral(&subtree)) else { break };
+            let shard = Address::above_position(SHARD_HEIGHT.into(), addr.position_range_start());
+            if tree.store().get_shard(shard)?
+                .and_then(|stored| stored.subtree(addr.parent()))
+                .is_some_and(|stored| !stored.root().is_empty())
+            {
+                break;
+            }
+            let parent = H::combine(addr.level(), l, r);
+            pending.pop();
+            subtree = LocatedPrunableTree::from_parts(
+                addr.parent(),
+                Tree::leaf((parent, RetentionFlags::EPHEMERAL)),
+            ).expect("paired subtrees fit their parent");
+        }
+        pending.push((subtree, checkpoints));
+    }
+    Ok(pending)
+}
+
 fn apply_scanned_tree<H: Hashable + Clone + PartialEq, const DEPTH: u8, const SHARD_HEIGHT: u8>(
     tree: &mut ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
     frontier: &Frontier<H, DEPTH>,
@@ -200,7 +241,7 @@ fn apply_scanned_tree<H: Hashable + Clone + PartialEq, const DEPTH: u8, const SH
         let root = Address::from_parts(SHARD_HEIGHT.into(), 0);
         tree.insert_tree(LocatedPrunableTree::empty(root), BTreeMap::new())?;
     }
-    for (subtree, checkpoints) in scanned.subtrees {
+    for (subtree, checkpoints) in coalesce_scanned_subtrees(tree, scanned.subtrees)? {
         for height in checkpoints.keys().filter(|height| retained.contains(height)) {
             tree.ensure_retained(*height)?;
         }
@@ -1871,7 +1912,7 @@ mod tests {
     fn aligned_subtree_preserves_witnesses_and_checks_the_stored_root() {
         use orchard::tree::MerkleHashOrchard as Node;
 
-        type TestTree = ShardTree<MemoryShardStore<Node, BlockHeight>, 12, 11>;
+        type TestTree = ShardTree<MemoryShardStore<Node, BlockHeight>, 13, 11>;
         let leaf = |i: u32| {
             let mut bytes = [0; 32];
             bytes[..4].copy_from_slice(&i.to_le_bytes());
@@ -1879,17 +1920,17 @@ mod tests {
         };
         let before = BlockHeight::from_u32(100);
         let marked = Position::from(1023);
-        let mut initial = Frontier::<Node, 12>::empty();
+        let mut initial = Frontier::<Node, 13>::empty();
         assert!(initial.append_batch(&(0..1023).map(leaf).collect::<Vec<_>>()));
         let mut expected = initial.clone();
         expected.append(leaf(1023));
         let at_note = expected.root();
-        for i in 1024..2049 {
+        for i in 1024..4097 {
             expected.append(leaf(i));
         }
 
         let apply = |tree: &mut TestTree| {
-            let leaves = (1023..2049)
+            let leaves = (1023..4097)
                 .map(|i| {
                     let retention = Retention::Checkpoint {
                         id: before + (i - 1022),
@@ -1898,13 +1939,13 @@ mod tests {
                     Some((leaf(i), retention))
                 })
                 .collect();
-            let heights = BTreeMap::from([(before + 1, 1024), (before + 1026, 2049)]);
+            let heights = BTreeMap::from([(before + 1, 1024), (before + 3074, 4097)]);
             let scanned = build_scanned_tree(leaves, marked, 11, heights);
             apply_scanned_tree(tree, &initial, before, &BTreeSet::new(), scanned)
         };
         let mut tree = TestTree::new(MemoryShardStore::empty(), 10);
         apply(&mut tree).unwrap();
-        let witness = tree.witness_at_checkpoint_id(marked, &(before + 1026)).unwrap().unwrap();
+        let witness = tree.witness_at_checkpoint_id(marked, &(before + 3074)).unwrap().unwrap();
         assert_eq!(witness.root(leaf(1023)), expected.root());
         tree.truncate_to_checkpoint(&(before + 1)).unwrap();
         let witness = tree.witness_at_checkpoint_id(marked, &(before + 1)).unwrap().unwrap();
@@ -1913,6 +1954,12 @@ mod tests {
         let mut conflicting = TestTree::new(MemoryShardStore::empty(), 10);
         conflicting.insert(Address::from_parts(11.into(), 0), leaf(0)).unwrap();
         assert!(apply(&mut conflicting).is_err());
+
+        // The next shard is incomplete, so a parent hash alone cannot reveal
+        // the conflict with its stored left child.
+        let mut partial = TestTree::new(MemoryShardStore::empty(), 10);
+        partial.insert(Address::from_parts(10.into(), 2), leaf(0)).unwrap();
+        assert!(apply(&mut partial).is_err());
     }
 
     #[test]

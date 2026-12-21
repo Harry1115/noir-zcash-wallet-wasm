@@ -828,88 +828,154 @@ where
     AccountId: ConditionallySelectable + Default + Send + Sync + 'static + Copy + Eq + std::hash::Hash,
     BlockSourceT: BlockSource,
 {
-    let from_height = inputs.from_height;
-    assert_eq!(from_height, from_state.block_height + 1);
-    let mut prior_block_metadata = inputs.prior_block_metadata;
-    let mut spend_ids = inputs.spend_ids.clone();
-    let account_ufvks = || inputs.account_ufvks.iter().map(|(id, ufvk)| (*id, ufvk.clone()));
-    let timing = ScanTiming::start();
-    let scanning_keys = if inputs.is_contiguous {
-        ScanningKeys::from_account_ufvks_with_scopes(
-            account_ufvks(),
-            &[Scope::External],
-        )
-    } else {
-        ScanningKeys::from_account_ufvks(account_ufvks())
-    };
-    let internal_keys = if inputs.is_contiguous {
-        ScanningKeys::from_account_ufvks_with_scopes(account_ufvks(), &[Scope::Internal])
-    } else {
-        ScanningKeys::empty()
-    };
-    let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys);
-    if let Some(timing) = &timing {
-        runners.set_timing(&timing.trial_decryption);
+    let mut scan = BlockScan::new(inputs, from_state);
+    block_source.with_blocks::<_, WalletErr>(
+        Some(inputs.from_height),
+        Some(limit),
+        |block| scan.runners.add_block(params, &block).map_err(Error::Scan),
+    )?;
+    scan.flush();
+    block_source.with_blocks::<_, WalletErr>(
+        Some(inputs.from_height),
+        Some(limit),
+        |block| scan.match_block(params, block),
+    )?;
+    Ok(scan.finish())
+}
+
+/// Scans a contiguous, ordered download without copying it into a block cache.
+/// The caller can drive other work while the queued trial decryptions run.
+pub async fn scan_downloaded_blocks<ParamsT, AccountId, WalletErr>(
+    params: &ParamsT,
+    blocks: Vec<CompactBlock>,
+    inputs: &ScanInputs<AccountId>,
+    from_state: &ChainState,
+    while_decrypting: impl std::future::Future<Output = ()>,
+) -> Result<ScannedBatch<AccountId>, Error<WalletErr, std::convert::Infallible>>
+where
+    ParamsT: consensus::Parameters + Send + 'static,
+    AccountId: ConditionallySelectable + Default + Send + Sync + 'static + Copy + Eq + std::hash::Hash,
+{
+    let mut scan = BlockScan::new(inputs, from_state);
+    for block in &blocks {
+        scan.runners.add_block(params, block).map_err(Error::Scan)?;
+    }
+    scan.flush();
+    while_decrypting.await;
+    scan.scanned_blocks.reserve(blocks.len());
+    for block in blocks {
+        scan.match_block(params, block)?;
+    }
+    Ok(scan.finish())
+}
+
+struct BlockScan<'a, AccountId: Clone + Send + 'static> {
+    inputs: &'a ScanInputs<AccountId>,
+    scanning_keys: ScanningKeys<AccountId, (AccountId, Scope)>,
+    internal_keys: ScanningKeys<AccountId, (AccountId, Scope)>,
+    runners: BatchRunners<(AccountId, Scope), (), (), ()>,
+    prior_block_metadata: Option<BlockMetadata>,
+    spend_ids: SpendIdentifiers<AccountId>,
+    scanned_blocks: Vec<ScannedBlock<AccountId>>,
+    scan_summary: ScanSummary,
+    timing: Option<ScanTiming>,
+    queued: Option<Instant>,
+}
+
+impl<'a, AccountId> BlockScan<'a, AccountId>
+where
+    AccountId: ConditionallySelectable + Default + Send + Sync + 'static + Copy + Eq + std::hash::Hash,
+{
+    fn new(inputs: &'a ScanInputs<AccountId>, from_state: &ChainState) -> Self {
+        let from_height = inputs.from_height;
+        assert_eq!(from_height, from_state.block_height + 1);
+        let account_ufvks = || inputs.account_ufvks.iter().map(|(id, ufvk)| (*id, ufvk.clone()));
+        let timing = ScanTiming::start();
+        let scanning_keys = if inputs.is_contiguous {
+            ScanningKeys::from_account_ufvks_with_scopes(
+                account_ufvks(),
+                &[Scope::External],
+            )
+        } else {
+            ScanningKeys::from_account_ufvks(account_ufvks())
+        };
+        let internal_keys = if inputs.is_contiguous {
+            ScanningKeys::from_account_ufvks_with_scopes(account_ufvks(), &[Scope::Internal])
+        } else {
+            ScanningKeys::empty()
+        };
+        let mut runners = BatchRunners::<_, (), (), ()>::for_keys(100, &scanning_keys);
+        if let Some(timing) = &timing {
+            runners.set_timing(&timing.trial_decryption);
+        }
+        Self {
+            inputs,
+            scanning_keys,
+            internal_keys,
+            runners,
+            prior_block_metadata: inputs.prior_block_metadata,
+            spend_ids: inputs.spend_ids.clone(),
+            scanned_blocks: vec![],
+            scan_summary: ScanSummary::for_range(from_height..from_height),
+            timing,
+            queued: None,
+        }
     }
 
-    block_source.with_blocks::<_, WalletErr>(
-        Some(from_height),
-        Some(limit),
-        |block| runners.add_block(params, block).map_err(|e| e.into()),
-    )?;
-    runners.flush();
-    let queued = timing.as_ref().map(|_| Instant::now());
+    fn flush(&mut self) {
+        self.runners.flush();
+        self.queued = self.timing.as_ref().map(|_| Instant::now());
+    }
 
-    let mut scanned_blocks = vec![];
-    let mut scan_summary = ScanSummary::for_range(from_height..from_height);
-    block_source.with_blocks::<_, WalletErr>(
-        Some(from_height),
-        Some(limit),
-        |block: CompactBlock| {
-            scan_summary.scanned_range.end = block.height() + 1;
-            let scanned_block = scan_block_with_runners::<_, _, _, (), (), (), _>(
-                params,
-                block,
-                &scanning_keys,
-                &internal_keys,
-                &spend_ids,
-                prior_block_metadata.as_ref(),
-                Some(&mut runners),
-                #[cfg(feature = "transparent-inputs")]
-                |address| {
-                    Ok::<_, WalletErr>(inputs.transparent_receivers.get(address).copied())
-                },
-            )
-            .map_err(|e| match e {
-                ScanBlockError::Scan(e) => Error::Scan(e),
-                ScanBlockError::AddressLookup(e) => Error::Wallet(e),
-            })?;
+    fn match_block<WalletErr, SourceErr>(
+        &mut self,
+        params: &(impl consensus::Parameters + Send + 'static),
+        block: CompactBlock,
+    ) -> Result<(), Error<WalletErr, SourceErr>> {
+        self.scan_summary.scanned_range.end = block.height() + 1;
+        let scanned_block = scan_block_with_runners::<_, _, _, (), (), (), _>(
+            params,
+            block,
+            &self.scanning_keys,
+            &self.internal_keys,
+            &self.spend_ids,
+            self.prior_block_metadata.as_ref(),
+            Some(&mut self.runners),
+            #[cfg(feature = "transparent-inputs")]
+            |address| {
+                Ok::<_, WalletErr>(self.inputs.transparent_receivers.get(address).copied())
+            },
+        )
+        .map_err(|e| match e {
+            ScanBlockError::Scan(e) => Error::Scan(e),
+            ScanBlockError::AddressLookup(e) => Error::Wallet(e),
+        })?;
 
-            for wtx in &scanned_block.transactions {
-                scan_summary.spent_sapling_note_count += wtx.sapling_spends().len();
-                scan_summary.received_sapling_note_count += wtx.sapling_outputs().len();
-                #[cfg(feature = "orchard")]
-                {
-                    scan_summary.spent_orchard_note_count += wtx.orchard_spends().len();
-                    scan_summary.received_orchard_note_count += wtx.orchard_outputs().len();
-                }
+        for wtx in &scanned_block.transactions {
+            self.scan_summary.spent_sapling_note_count += wtx.sapling_spends().len();
+            self.scan_summary.received_sapling_note_count += wtx.sapling_outputs().len();
+            #[cfg(feature = "orchard")]
+            {
+                self.scan_summary.spent_orchard_note_count += wtx.orchard_spends().len();
+                self.scan_summary.received_orchard_note_count += wtx.orchard_outputs().len();
             }
+        }
 
-            spend_ids.update_with(&scanned_block);
-            prior_block_metadata = Some(scanned_block.to_block_metadata());
-            scanned_blocks.push(scanned_block);
-            Ok(())
-        },
-    )?;
+        self.spend_ids.update_with(&scanned_block);
+        self.prior_block_metadata = Some(scanned_block.to_block_metadata());
+        self.scanned_blocks.push(scanned_block);
+        Ok(())
+    }
 
-    let matched = timing.as_ref().map(|_| Instant::now());
-    Ok(ScannedBatch {
-        blocks: scanned_blocks,
-        summary: scan_summary,
-        timing,
-        queued,
-        matched,
-    })
+    fn finish(self) -> ScannedBatch<AccountId> {
+        ScannedBatch {
+            blocks: self.scanned_blocks,
+            summary: self.scan_summary,
+            matched: self.timing.as_ref().map(|_| Instant::now()),
+            timing: self.timing,
+            queued: self.queued,
+        }
+    }
 }
 
 #[cfg(feature = "test-dependencies")]
