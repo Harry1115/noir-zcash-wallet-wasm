@@ -65,6 +65,7 @@ pub(crate) struct HistoricalSource {
 
 struct HistoricalBlocks {
     first_chunk: u64,
+    end: u64,
     checkpoint: ObjectRef,
     blocks: Vec<CompactBlock>,
     last_chunk: Option<Arc<(CompactBlockChunk, ObjectRef)>>,
@@ -78,14 +79,15 @@ struct PrefetchedBlocks {
 
 pub(crate) struct HistoricalPrefetch {
     range: Range<BlockHeight>,
+    target_bytes: Option<usize>,
     predecessor: BlockHash,
     result: oneshot::Receiver<Result<Option<PrefetchedBlocks>, CdnError>>,
     abort: AbortHandle,
 }
 
 impl HistoricalPrefetch {
-    pub(crate) fn matches(&self, range: &Range<BlockHeight>, predecessor: Option<BlockHash>) -> bool {
-        &self.range == range && predecessor == Some(self.predecessor)
+    pub(crate) fn matches(&self, range: &Range<BlockHeight>, target_bytes: Option<usize>, predecessor: Option<BlockHash>) -> bool {
+        &self.range == range && self.target_bytes == target_bytes && predecessor == Some(self.predecessor)
     }
 }
 
@@ -199,7 +201,7 @@ impl HistoricalSource {
         Ok(HistoricalRoots { pools })
     }
 
-    pub(crate) async fn start_prefetch(&self, range: Range<BlockHeight>, predecessor: BlockHash) -> Option<HistoricalPrefetch> {
+    pub(crate) async fn start_prefetch(&self, range: Range<BlockHeight>, target_bytes: Option<usize>, predecessor: BlockHash) -> Option<HistoricalPrefetch> {
         #[cfg(not(target_arch = "wasm32"))]
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let mut source = self.source.clone();
@@ -209,7 +211,7 @@ impl HistoricalSource {
         let (abort, registration) = AbortHandle::new_pair();
         let work = async move {
             let started = Instant::now();
-            let blocks = Self::fetch_blocks(&mut source, cached_chunk.as_deref(), requested, Some(MAX_PREFETCH_BYTES)).await?;
+            let blocks = Self::fetch_blocks(&mut source, cached_chunk.as_deref(), requested, target_bytes, Some(MAX_PREFETCH_BYTES)).await?;
             Ok(blocks.map(|blocks| PrefetchedBlocks {
                 blocks,
                 indexes: source.indexes,
@@ -237,6 +239,7 @@ impl HistoricalSource {
         }
         Some(HistoricalPrefetch {
             range,
+            target_bytes,
             predecessor,
             result,
             abort,
@@ -247,10 +250,11 @@ impl HistoricalSource {
         source: &mut CdnFallbackBlockSource,
         cached_chunk: Option<&(CompactBlockChunk, ObjectRef)>,
         range: Range<BlockHeight>,
+        target_bytes: Option<usize>,
         byte_limit: Option<usize>,
     ) -> Result<Option<HistoricalBlocks>, CdnError> {
         let start = u64::from(range.start);
-        let end = u64::from(range.end);
+        let mut end = u64::from(range.end);
         let manifest = source.manifest.as_ref().expect("manifest was loaded");
         if start >= end || start == 0 || start < manifest.first_height || end - 1 > manifest.published_through {
             return Err(invalid("requested range is outside verified history"));
@@ -270,13 +274,19 @@ impl HistoricalSource {
             let (chunk_ref, size) = if let Some((chunk, _)) =
                 cached_chunk.filter(|(chunk, _)| chunk.start_height == chunk_start && chunk.end_height_exclusive == chunk_end_exclusive)
             {
-                (None, byte_limit.map_or(0, |_| chunk.encoded_len()))
+                (None, byte_limit.or(target_bytes).map_or(0, |_| chunk.encoded_len()))
             } else {
                 let chunk_ref = source.prepare_chunk(chunk_start, chunk_end_exclusive).await?;
                 let size = chunk_ref.uncompressed_size;
                 (Some(chunk_ref), size)
             };
             bytes = bytes.saturating_add(size);
+            // Stop at a chunk boundary before scheduling downloads. Always take the
+            // first chunk so a single dense chunk cannot stall a forward scan.
+            if !chunk_refs.is_empty() && target_bytes.is_some_and(|target| bytes > target) {
+                end = start;
+                break;
+            }
             if byte_limit.is_some_and(|limit| bytes > limit) {
                 return Ok(None);
             }
@@ -329,6 +339,7 @@ impl HistoricalSource {
         validate_sequence(&blocks, first_chunk, end, None)?;
         Ok(Some(HistoricalBlocks {
             first_chunk,
+            end,
             checkpoint,
             blocks,
             last_chunk,
@@ -338,6 +349,7 @@ impl HistoricalSource {
     pub(crate) async fn download(
         &mut self,
         range: Range<BlockHeight>,
+        target_bytes: Option<usize>,
         prefetch: Option<HistoricalPrefetch>,
     ) -> Result<(service::TreeState, Vec<CompactBlock>, Duration), CdnError> {
         let download = if let Some(mut prefetch) = prefetch {
@@ -369,17 +381,17 @@ impl HistoricalSource {
         };
         let HistoricalBlocks {
             first_chunk,
+            end,
             checkpoint,
             mut blocks,
             last_chunk,
         } = match download {
             Some(blocks) => blocks,
-            None => Self::fetch_blocks(&mut self.source, self.last_chunk.as_deref(), range.clone(), None)
+            None => Self::fetch_blocks(&mut self.source, self.last_chunk.as_deref(), range.clone(), target_bytes, None)
                 .await?
                 .expect("on-demand fetch has no prefetch byte limit"),
         };
         let start = u64::from(range.start);
-        let end = u64::from(range.end);
         let offset = (start - first_chunk) as usize;
         let mut frontier_time = Duration::ZERO;
         let tree = match &self.predecessor {

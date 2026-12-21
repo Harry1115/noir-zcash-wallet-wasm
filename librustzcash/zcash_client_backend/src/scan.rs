@@ -589,8 +589,12 @@ where
         block_tag: BlockHash,
         txid: TxId,
         domain: impl Fn(&Output) -> D,
-        outputs: impl IntoIterator<Item = Output>,
+        outputs: Vec<Output>,
     ) {
+        // collect_results already treats a missing receiver as an empty result.
+        if outputs.is_empty() {
+            return;
+        }
         let batch_receiver = self.process_outputs(domain, outputs);
         self.pending_results
             .insert(ResultKey(block_tag, txid), batch_receiver);

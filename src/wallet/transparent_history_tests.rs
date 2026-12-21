@@ -1501,6 +1501,20 @@ async fn check_cdn_history_and_rpc_tail(version: u8) {
     let base_url = format!("https://history.fixture.invalid/compact-blocks/v{version}");
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(base_url.clone(), None, None, None).unwrap());
 
+    // Even if every chunk exceeds the target, consume one whole chunk at a time.
+    let mut source = super::HistoricalSource::load(Network::MainNetwork, wallet.compact_block_cdn.clone().unwrap()).await.unwrap();
+    let limit = Some(1);
+    let (_, blocks, _) = source.download(BIRTHDAY..BIRTHDAY + 6, limit, None).await.unwrap();
+    let next = BIRTHDAY + if version == 2 { 2 } else { 4 };
+    let predecessor = blocks.last().unwrap();
+    assert_eq!(predecessor.height() + 1, next);
+    let range = next..BIRTHDAY + 6;
+    let prefetch = source.start_prefetch(range.clone(), limit, predecessor.hash()).await.unwrap();
+    assert!(!prefetch.matches(&range, None, Some(predecessor.hash())));
+    let (_, following, _) = source.download(range, limit, Some(prefetch)).await.unwrap();
+    assert_eq!(following.first().unwrap().height(), next);
+    assert_eq!(following.last().unwrap().height(), next + 1);
+
     let rpc = HistoryRpc::default();
     wallet.client = super::CompactTxStreamerClient::new(rpc.clone());
     let first = Box::pin(wallet.prepare_sync_batch(Some(3), false))
@@ -1549,18 +1563,18 @@ async fn check_cdn_history_and_rpc_tail(version: u8) {
     *wallet.db.write().await = restored;
     wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(format!("{base_url}/corrupt"), None, None, None).unwrap());
     let requests_before_corrupt_chunk = rpc.2.load(std::sync::atomic::Ordering::Relaxed);
-    assert!(Box::pin(wallet.prepare_historical_batch(3, false, true, None)).await.unwrap().is_none());
+    assert!(Box::pin(wallet.prepare_historical_batch(Some(3), false, true, None)).await.unwrap().is_none());
     assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY).unwrap(), None);
     assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
 
     if version == 2 {
         wallet.compact_block_cdn = Some(CompactBlockCdnConfig::new(format!("{base_url}/corrupt"), None, None, None).unwrap());
-        Box::pin(wallet.prepare_historical_batch(2, false, true, None))
+        Box::pin(wallet.prepare_historical_batch(Some(2), false, true, None))
             .await
             .unwrap()
             .expect("the first batch can commit while prefetching a corrupt successor");
         assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 1).unwrap(), Some(BlockHash([2; 32])));
-        assert!(Box::pin(wallet.prepare_historical_batch(2, false, true, None)).await.unwrap().is_none());
+        assert!(Box::pin(wallet.prepare_historical_batch(Some(2), false, true, None)).await.unwrap().is_none());
         assert_eq!(wallet.db.read().await.get_block_hash(BIRTHDAY + 2).unwrap(), None);
         assert_eq!(rpc.2.load(std::sync::atomic::Ordering::Relaxed), requests_before_corrupt_chunk);
     }

@@ -116,6 +116,8 @@ mod confirmations_tests;
 #[cfg(test)]
 mod fee_tests;
 const BATCH_SIZE: u32 = 10000;
+const MAX_HISTORY_BATCH_SIZE: u32 = 40_000;
+const HISTORY_BYTES_PER_WORKER: usize = 3 * 1024 * 1024;
 
 /// How many blocks a re-scan of a caller-chosen range reads in one pass.
 const RESCAN_CHUNK_BLOCKS: u32 = 500;
@@ -2103,7 +2105,7 @@ where
 
     async fn prepare_historical_batch(
         &self,
-        batch_size: u32,
+        batch_size: Option<u32>,
         optimized: bool,
         journal: bool,
         timings: Option<&mut [f64; 4]>,
@@ -2151,6 +2153,11 @@ where
             return Ok(None);
         };
         let available_end = suggested.block_range().end.min(coverage_end);
+        // Indexed payload size tracks trial decryption work more closely than height.
+        // Keep caller-specified ranges and verification scans on their original limits.
+        let target_bytes = (optimized && batch_size.is_none() && suggested.priority() != ScanPriority::Verify)
+            .then(|| rayon::current_num_threads().min(8) * HISTORY_BYTES_PER_WORKER);
+        let batch_size = batch_size.unwrap_or(if target_bytes.is_some() { MAX_HISTORY_BATCH_SIZE } else { BATCH_SIZE });
         let range = start..start + (available_end - start).min(batch_size);
         if range.is_empty() {
             return Ok(None);
@@ -2160,12 +2167,13 @@ where
             let roots_started = Instant::now();
             source.load_roots().await.map_err(historical_data_error)?;
             let fetch_started = Instant::now();
-            let prefetch = prefetch.filter(|prefetch| suggested.priority() != ScanPriority::Verify && prefetch.matches(&range, predecessor_hash));
-            let (tree, blocks, initial_frontier) = source.download(range.clone(), prefetch).await.map_err(historical_data_error)?;
+            let prefetch = prefetch.filter(|prefetch| suggested.priority() != ScanPriority::Verify && prefetch.matches(&range, target_bytes, predecessor_hash));
+            let (tree, blocks, initial_frontier) = source.download(range, target_bytes, prefetch).await.map_err(historical_data_error)?;
+            let range = start..start + blocks.len() as u32;
             let next_prefetch = if range.end < available_end && suggested.priority() != ScanPriority::Verify {
                 let next_end = range.end + (available_end - range.end).min(batch_size);
                 let last_hash = blocks.last().expect("download validated a non-empty range").hash();
-                source.start_prefetch(range.end..next_end, last_hash).await
+                source.start_prefetch(range.end..next_end, target_bytes, last_hash).await
             } else {
                 None
             };
@@ -2248,11 +2256,11 @@ where
                 enhance: Duration::ZERO,
             };
             let batch = journal_data.map_or(PreparedSyncBatch::Scanned { rewound: false }, PreparedSyncBatch::Journal);
-            Ok(Some((batch, timing, next_prefetch)))
+            Ok(Some((batch, timing, next_prefetch, range)))
         }
         .await;
         match result {
-            Ok(Some((batch, timing, next_prefetch))) => {
+            Ok(Some((batch, timing, next_prefetch, range))) => {
                 session.refresh_after_history = true;
                 session.prefetch = next_prefetch;
                 if let Some(t) = timings {
@@ -3104,7 +3112,7 @@ where
             let roots = source
                 .roots(&*self.sync_db_read("read_rescan_roots").await, tip)
                 .map_err(historical_data_error)?;
-            let (tree, blocks, _) = source.download(start..end, None).await.map_err(historical_data_error)?;
+            let (tree, blocks, _) = source.download(start..end, None, None).await.map_err(historical_data_error)?;
             let state = tree.to_chain_state()?;
             source.set_predecessor(
                 FrontierUpdate::new(&tree, &blocks)
@@ -3533,7 +3541,7 @@ where
         let mut refresh = refresh;
         if let Some((_, history)) = self.history_config() {
             let historical = await_sync_stage(
-                self.prepare_historical_batch(batch_size.unwrap_or(BATCH_SIZE), optimized, mode == SyncMode::Journal, timings.as_deref_mut()),
+                self.prepare_historical_batch(batch_size, optimized, mode == SyncMode::Journal, timings.as_deref_mut()),
                 #[cfg(target_arch = "wasm32")]
                 interruption.as_ref().map(|context| context.signal),
             )
