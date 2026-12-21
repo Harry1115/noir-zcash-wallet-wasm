@@ -322,53 +322,60 @@ fn classify_send_response(response: service::SendResponse, has_pq_inputs: bool) 
     Ok(response)
 }
 
-async fn submit_to_first_accepting_endpoint<F, Fut>(
-    endpoint_count: usize,
-    raw: service::RawTransaction,
-    request_timeout: Duration,
-    mut submit: F,
-) -> Result<service::SendResponse, tonic::Status>
-where
-    F: FnMut(usize, service::RawTransaction) -> Fut,
-    Fut: Future<Output = Result<service::SendResponse, tonic::Status>>,
-{
-    if endpoint_count == 0 {
-        return Err(tonic::Status::failed_precondition("No zero-indexer endpoints configured"));
-    }
-    let mut failures = Vec::with_capacity(endpoint_count);
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BroadcastPolicy {
+    max_endpoints: NonZeroUsize,
+}
+
+type SendResult = Result<service::SendResponse, tonic::Status>;
+
+async fn timed_submission(request_timeout: Duration, request: impl Future<Output = SendResult>) -> SendResult {
+    tokio_with_wasm::alias::time::timeout(request_timeout, request)
+        .await
+        .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded(format!("timed out after {} ms", request_timeout.as_millis()))))
+}
+
+async fn submit_to_first_accepting_endpoint(
+    pool: &str,
+    policy: Option<BroadcastPolicy>,
+    attempts: impl Iterator<Item = impl Future<Output = Option<SendResult>>>,
+) -> SendResult {
+    let limit = policy.map_or(usize::MAX, |policy| policy.max_endpoints.get());
+    let active = futures_util::stream::iter(attempts.take(limit).enumerate())
+        .map(|(index, attempt)| async move { (index + 1, attempt.await) })
+        .buffer_unordered(if policy.is_some() { limit } else { 1 });
+    futures_util::pin_mut!(active);
+    let mut failures = Vec::new();
     let mut last_rejection = None;
     let mut ambiguous = false;
-    for index in 0..endpoint_count {
-        match tokio_with_wasm::alias::time::timeout(request_timeout, submit(index, raw.clone())).await {
-            Ok(Ok(response)) if response.error_code == 0 => return Ok(response),
-            Ok(Ok(response)) => {
+    while let Some((number, outcome)) = active.next().await {
+        match outcome {
+            Some(Ok(response)) if response.error_code == 0 => return Ok(response),
+            Some(Ok(response)) => {
                 failures.push(format!(
-                    "endpoint {} rejected with code {}: {}",
-                    index + 1,
-                    response.error_code,
-                    response.error_message
+                    "endpoint {number} rejected with code {}: {}",
+                    response.error_code, response.error_message
                 ));
                 last_rejection = Some(response);
             }
-            Ok(Err(status)) => {
+            Some(Err(status)) => {
                 ambiguous = true;
-                failures.push(format!("endpoint {}: {status}", index + 1));
+                failures.push(format!("endpoint {number}: {status}"));
             }
-            Err(_) => {
-                ambiguous = true;
-                failures.push(format!("endpoint {} timed out after {} ms", index + 1, request_timeout.as_millis()));
-            }
+            None => continue,
         }
     }
     let details = failures.join("; ");
     if ambiguous {
-        Err(tonic::Status::unavailable(format!("All zero-indexer endpoints failed: {details}")))
-    } else {
-        let response = last_rejection.expect("at least one endpoint rejected");
+        Err(tonic::Status::unavailable(format!("All {pool} endpoints failed: {details}")))
+    } else if let Some(response) = last_rejection {
         Ok(service::SendResponse {
             error_code: response.error_code,
-            error_message: format!("All zero-indexer endpoints rejected the transaction: {details}"),
+            error_message: format!("All {pool} endpoints rejected the transaction: {details}"),
         })
+    } else {
+        Err(tonic::Status::failed_precondition(format!("No usable {pool} endpoints")))
     }
 }
 
@@ -376,7 +383,8 @@ async fn submit_to_zero_indexers_with_fallback<ZF, ZFut, LF, LFut>(
     endpoint_count: usize,
     raw: service::RawTransaction,
     request_timeout: Duration,
-    submit_to_zero_indexer: ZF,
+    policy: Option<BroadcastPolicy>,
+    mut submit_to_zero_indexer: ZF,
     submit_to_lightwalletd: LF,
 ) -> Result<service::SendResponse, tonic::Status>
 where
@@ -385,7 +393,11 @@ where
     LF: FnOnce(service::RawTransaction) -> LFut,
     LFut: Future<Output = Result<service::SendResponse, tonic::Status>>,
 {
-    let zero_result = submit_to_first_accepting_endpoint(endpoint_count, raw.clone(), request_timeout, submit_to_zero_indexer).await;
+    let attempts = (0..endpoint_count).map(|index| {
+        let request = submit_to_zero_indexer(index, raw.clone());
+        async move { Some(timed_submission(request_timeout, request).await) }
+    });
+    let zero_result = submit_to_first_accepting_endpoint("zero-indexer", policy, attempts).await;
     if matches!(&zero_result, Ok(response) if response.error_code == 0) {
         return zero_result;
     }
@@ -1279,6 +1291,7 @@ pub struct Wallet<W, T> {
     transparent_history_lock: Arc<tokio::sync::Mutex<()>>,
     zero_indexer_clients: Vec<CompactTxStreamerClient<T>>,
     zero_indexer_send_timeout: Duration,
+    pub(crate) broadcast_policy: Arc<std::sync::Mutex<Option<BroadcastPolicy>>>,
     pub(crate) network: Network,
     /// The policy used for balance and status queries. Input selection derives a symmetrical
     /// policy from its minimum confirmation count.
@@ -1378,6 +1391,7 @@ impl<W, T: Clone> Clone for Wallet<W, T> {
             transparent_history_lock: self.transparent_history_lock.clone(),
             zero_indexer_clients: self.zero_indexer_clients.clone(),
             zero_indexer_send_timeout: self.zero_indexer_send_timeout,
+            broadcast_policy: self.broadcast_policy.clone(),
             network: self.network,
             confirmations_policy: self.confirmations_policy,
             compact_block_cdn: self.compact_block_cdn.clone(),
@@ -2019,6 +2033,7 @@ where
             transparent_history_lock: Default::default(),
             zero_indexer_clients: zero_indexer_clients.into_iter().map(CompactTxStreamerClient::new).collect(),
             zero_indexer_send_timeout,
+            broadcast_policy: Default::default(),
             network,
             confirmations_policy,
             compact_block_cdn,
@@ -4298,47 +4313,74 @@ where
         Ok(NonEmpty::from_vec(transactions).expect("txids is non-empty"))
     }
 
-    async fn submit_raw_transaction(&self, transaction: TransactionToSubmit) -> Result<service::SendResponse, tonic::Status> {
-        let TransactionToSubmit { raw, requires_zero_indexer, has_pq_inputs, .. } = transaction;
+    async fn submit_raw_transaction(&self, transaction: TransactionToSubmit, policy: Option<BroadcastPolicy>) -> SendResult {
+        let TransactionToSubmit {
+            raw,
+            requires_zero_indexer,
+            has_pq_inputs,
+            ..
+        } = transaction;
         if requires_zero_indexer && !self.zero_indexer_clients.is_empty() {
-            let clients = self.zero_indexer_clients.clone();
             submit_to_zero_indexers_with_fallback(
-                clients.len(),
+                self.zero_indexer_clients.len(),
                 raw,
                 self.zero_indexer_send_timeout,
+                policy,
                 move |index, raw| {
-                    let mut client = clients[index].clone();
+                    let mut client = self.zero_indexer_clients[index].clone();
                     async move { classify_send_response(client.send_transaction(raw).await?.into_inner(), has_pq_inputs) }
                 },
-                |raw| self.submit_to_lightwalletd(raw, has_pq_inputs),
+                |raw| self.submit_to_lightwalletd(raw, has_pq_inputs, policy),
             )
             .await
         } else {
-            self.submit_to_lightwalletd(raw, has_pq_inputs).await
+            self.submit_to_lightwalletd(raw, has_pq_inputs, policy).await
         }
     }
 
-    async fn submit_to_lightwalletd(&self, raw: service::RawTransaction, has_pq_inputs: bool) -> Result<service::SendResponse, tonic::Status> {
+    async fn send_to_lightwalletd(mut client: CompactTxStreamerClient<T>, raw: service::RawTransaction, has_pq_inputs: bool) -> SendResult {
+        let response = classify_send_response(client.send_transaction(raw).await?.into_inner(), has_pq_inputs)?;
+        if response.error_code != 0 {
+            LightwalletdRpc::log_current_failure(&tonic::Status::failed_precondition(format!(
+                "Transaction rejected (code {}): {}",
+                response.error_code, response.error_message
+            )));
+        }
+        Ok(response)
+    }
+
+    async fn submit_to_lightwalletd(&self, raw: service::RawTransaction, has_pq_inputs: bool, policy: Option<BroadcastPolicy>) -> SendResult {
+        if let Some(policy) = policy {
+            let fallback = self.lightwalletd_fallback.as_ref();
+            let preferred = fallback.map_or(0, |fallback| fallback.preferred.load(Ordering::Relaxed));
+            let groups = fallback.map_or(&[][..], |fallback| fallback.nu8_rpc_groups.as_slice());
+            let mut seen = BTreeSet::new();
+            let (distinct, remaining): (Vec<_>, Vec<_>) = self.lightwalletd_candidates(preferred).partition(|(index, _)| {
+                groups
+                    .iter()
+                    .position(|group| group.contains(index))
+                    .is_none_or(|provider| seen.insert(provider))
+            });
+            let attempts = distinct.into_iter().chain(remaining).map(|(index, client)| {
+                let raw = &raw;
+                async move {
+                    if index != 0 && self.check_lightwalletd_network(client.clone()).await.is_err() {
+                        return None;
+                    }
+                    let request = Self::send_to_lightwalletd(client, raw.clone(), has_pq_inputs);
+                    let result = log_lightwalletd_failure(async { timed_submission(self.chain_data_timeout(), request).await.map_err(Error::Grpc) }).await;
+                    Some(result.map_err(lightwalletd_status))
+                }
+            });
+            return submit_to_first_accepting_endpoint("lightwalletd", Some(policy), attempts).await;
+        }
         let mut uncertain = None;
         let result = self
-            .with_lightwalletd(async |mut client, _, _| match client
-                .send_transaction(raw.clone())
-                .await
-                .and_then(|response| classify_send_response(response.into_inner(), has_pq_inputs))
-            {
-                Ok(response) => {
-                    if response.error_code != 0 {
-                        LightwalletdRpc::log_current_failure(&tonic::Status::failed_precondition(format!(
-                            "Transaction rejected (code {}): {}",
-                            response.error_code, response.error_message
-                        )));
-                    }
-                    Ok(response)
-                }
-                Err(status) => {
+            .with_lightwalletd(async |client, _, _| {
+                Self::send_to_lightwalletd(client, raw.clone(), has_pq_inputs).await.map_err(|status| {
                     uncertain = Some(status.clone());
-                    Err(status.into())
-                }
+                    Error::Grpc(status)
+                })
             })
             .await;
         match (result, uncertain) {
@@ -4354,7 +4396,8 @@ where
     }
 
     async fn submit_loaded_transfer_transactions(&self, transactions: NonEmpty<TransactionToSubmit>) -> TransferResult {
-        submit_transfer_transactions_with(transactions, |transaction| self.submit_raw_transaction(transaction)).await
+        let policy = *self.broadcast_policy.lock().unwrap();
+        submit_transfer_transactions_with(transactions, |transaction| self.submit_raw_transaction(transaction, policy)).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4455,8 +4498,8 @@ mod tests {
     use super::{
         OvkPolicy, TransferEstimate, TransferFundingSource, TransferOverallStatus, TransferSubmissionStatus, UnifiedSpendingKey, allow_exact_send_max_fallback,
         dynamic_zip317_fee_rule, get_from_zero_indexers_with_fallback, hardware_orchard_ovk_policy, orchard_circuit_version_for_branch,
-        submit_to_first_accepting_endpoint, submit_to_zero_indexers_with_fallback, submit_transfer_transactions_with, transaction_request_is_due,
-        transaction_status_from_raw_height, transfer_expiry_height, transfer_policies, usk_from_seed_str, validate_expiry_delta_blocks,
+        submit_to_zero_indexers_with_fallback, submit_transfer_transactions_with, transaction_request_is_due, transaction_status_from_raw_height,
+        transfer_expiry_height, transfer_policies, usk_from_seed_str, validate_expiry_delta_blocks,
     };
     use crate::Network;
     use nonempty::NonEmpty;
@@ -4633,6 +4676,7 @@ mod tests {
             transparent_history_lock: Default::default(),
             zero_indexer_clients: vec![],
             zero_indexer_send_timeout: super::DEFAULT_ZERO_INDEXER_SEND_TIMEOUT,
+            broadcast_policy: Default::default(),
             network,
             confirmations_policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy::default(),
             compact_block_cdn: None,
@@ -4735,7 +4779,7 @@ mod tests {
             data: vec![42],
             ..Default::default()
         };
-        let response = submit_to_first_accepting_endpoint(3, raw, Duration::from_secs(1), |index, raw| {
+        let submit = |index, raw: service::RawTransaction| {
             attempts.push((index, raw.data));
             async move {
                 if index == 0 {
@@ -4749,9 +4793,10 @@ mod tests {
                     Ok(service::SendResponse::default())
                 }
             }
-        })
-        .await
-        .unwrap();
+        };
+        let response = submit_to_zero_indexers_with_fallback(3, raw, Duration::from_secs(1), None, submit, |_| async { panic!("accepted by zero-indexer") })
+            .await
+            .unwrap();
         assert_eq!(response.error_code, 0);
         assert_eq!(attempts, vec![(0, vec![42]), (1, vec![42]), (2, vec![42])]);
     }
@@ -4840,6 +4885,7 @@ mod tests {
             2,
             service::RawTransaction::default(),
             Duration::from_millis(1),
+            None,
             |index, _| {
                 attempts.push(index);
                 async move {
@@ -4872,6 +4918,7 @@ mod tests {
             2,
             raw,
             Duration::from_secs(1),
+            None,
             |index, raw| {
                 attempts.borrow_mut().push((index, raw.data));
                 async {
@@ -4898,6 +4945,7 @@ mod tests {
             1,
             service::RawTransaction::default(),
             Duration::from_secs(1),
+            None,
             |_, _| async { Err(tonic::Status::unavailable("offline")) },
             |_| async {
                 Ok(service::SendResponse {
