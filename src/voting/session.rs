@@ -40,6 +40,21 @@ fn conflict(_: impl Sized) -> VotingApiError {
     VotingApiError::new(VotingErrorCode::RecoveryConflict)
 }
 
+fn delegation_rejection_code(body: &[u8]) -> VotingErrorCode {
+    #[derive(serde::Deserialize)]
+    struct Rejection<'a> {
+        log: &'a str,
+    }
+    if let Ok(Rejection { log }) = serde_json::from_slice(body)
+        && let Some(nullifier) = log.strip_prefix("nullifier already spent: ")
+        && nullifier.len() == 64
+        && nullifier.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return VotingErrorCode::VotingPowerAlreadyUsed;
+    }
+    VotingErrorCode::SubmissionRejected
+}
+
 fn browser_step_kind(db: &VotingDb, round_id: &str, step: &NextStep) -> Result<&'static str, VotingApiError> {
     use zcash_voting::vote_submission::VoteSubmissionOutcome;
     Ok(match step {
@@ -172,10 +187,17 @@ impl VotingSessionInner {
                 checkpoint().await.map_err(|_| VotingApiError::new(VotingErrorCode::SubmissionUnknown))?;
                 self.validate_delegation_round(&id, &round, now()?)?;
                 // The request and its future are deliberately created after checkpoint resolution.
-                let outcome = self.submission_progress
+                let mut rejection = VotingErrorCode::SubmissionRejected;
+                let outcome = self
+                    .submission_progress
                     .measure("broadcast", transport.execute(delegation_request(base, &canonical)))
                     .await
-                    .and_then(|r| parse_delegation_result(r, &canonical));
+                    .and_then(|response| {
+                        if response.status == 422 {
+                            rejection = delegation_rejection_code(&response.body);
+                        }
+                        parse_delegation_result(response, &canonical)
+                    });
                 let recorded = match outcome {
                     Ok(outcome) => outcome,
                     Err(zcash_voting::platform::TransportError::Definite) => DelegationOutcome::Rejected,
@@ -189,9 +211,7 @@ impl VotingSessionInner {
                     DelegationOutcome::Ambiguous => {
                         return Err(VotingApiError::new(VotingErrorCode::SubmissionUnknown));
                     }
-                    DelegationOutcome::Rejected => {
-                        return Err(VotingApiError::new(VotingErrorCode::SubmissionRejected));
-                    }
+                    DelegationOutcome::Rejected => return Err(VotingApiError::new(rejection)),
                     _ => continue,
                 }
             }
@@ -1125,6 +1145,20 @@ impl VotingSessionInner {
             let roster = identity.proposals.iter().map(|p| p.proposal_id).collect::<Vec<_>>();
             let plan = resume_plan(&self.db, &id, &roster).map_err(conflict)?;
             status.completed_bundles = plan.delegation_statuses.iter().filter(|d| d.phase == DelegationPhase::Confirmed).count() as u32;
+            let mut delegation_rejected = false;
+            for bundle in &plan.delegation_statuses {
+                if bundle.phase == DelegationPhase::SubmissionRejected
+                    || (bundle.phase == DelegationPhase::Submitted
+                        && self
+                            .db
+                            .delegation_submission(&id, bundle.bundle_index)
+                            .map_err(conflict)?
+                            .is_some_and(|attempt| attempt.outcome == zcash_voting::delegation_submission::DelegationOutcome::Rejected))
+                {
+                    delegation_rejected = true;
+                    break;
+                }
+            }
             let votes = self.db.vote_phases(&id).map_err(conflict)?;
             status.confirmed_votes = votes
                 .iter()
@@ -1182,7 +1216,11 @@ impl VotingSessionInner {
             } else {
                 VotingRoundPhase::RoundPrepared
             };
-            if matches!(status.phase, VotingRoundPhase::RoundPrepared | VotingRoundPhase::DelegationPending)
+            if delegation_rejected {
+                status.phase = VotingRoundPhase::RoundRejected;
+                status.next_action = "delegation_rejected".into();
+                status.foreground_complete = false;
+            } else if matches!(status.phase, VotingRoundPhase::RoundPrepared | VotingRoundPhase::DelegationPending)
                 && zcash_voting::session::delegation_resume_steps(&self.db, &id, &roster)
                     .map_err(conflict)?
                     .iter()
@@ -2014,6 +2052,42 @@ mod tests {
         assert_eq!(error.code, VotingErrorCode::PersistenceFailed);
         assert!(transport.0.lock().unwrap().is_empty());
         let prepared_bytes = session.export_state().unwrap();
+        struct ChainRejection(Vec<u8>);
+        impl HttpTransport for ChainRejection {
+            fn execute(&self, request: OwnedHttpRequest) -> TransportFuture {
+                assert_eq!(request.method, "POST");
+                Box::pin(std::future::ready(Ok(OwnedHttpResponse {
+                    status: 422,
+                    content_type: None,
+                    body: self.0.clone(),
+                })))
+            }
+        }
+        let spent = format!("nullifier already spent: {}", "ab".repeat(32));
+        for (hash, log, expected) in [
+            (canonical.tx_hash(), spent.as_str(), VotingErrorCode::VotingPowerAlreadyUsed),
+            (canonical.tx_hash(), "other rejection", VotingErrorCode::SubmissionRejected),
+            ("invalid", spent.as_str(), VotingErrorCode::SubmissionUnknown),
+        ] {
+            let response = serde_json::json!({ "tx_hash": hash, "code": 1, "log": log });
+            let chain = ChainRejection(serde_json::to_vec(&response).unwrap());
+            let attempt = open(session.wallet.clone(), session.account_id, Some(&prepared_bytes)).unwrap();
+            let result = attempt
+                .submit_delegation_with(ID, usk.clone(), fingerprint, &chain, authenticate, build, || async { Ok(()) }, || Ok(1500))
+                .await
+                .unwrap_err();
+            assert_eq!(result.code, expected);
+            assert!(!result.message.contains(&spent));
+            let restored = open(session.wallet.clone(), session.account_id, Some(&attempt.export_state().unwrap())).unwrap();
+            let status = restored.round_status_at(ID, 1500).unwrap();
+            assert!(!status.foreground_complete);
+            if expected == VotingErrorCode::SubmissionUnknown {
+                assert_eq!(status.phase, VotingRoundPhase::DelegationPending);
+            } else {
+                assert_eq!(status.phase, VotingRoundPhase::RoundRejected);
+                assert_eq!(status.next_action, "delegation_rejected");
+            }
+        }
         struct RejectedTransport;
         impl HttpTransport for RejectedTransport {
             fn execute(&self, _: OwnedHttpRequest) -> TransportFuture {

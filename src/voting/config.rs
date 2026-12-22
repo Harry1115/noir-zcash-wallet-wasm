@@ -960,6 +960,7 @@ impl VotingApiError {
             VotingErrorCode::PersistenceFailed => "Voting state could not be saved. Export or retry saving this session.",
             VotingErrorCode::SubmissionUnknown => "Voting submission outcome is unknown. Resume from saved state.",
             VotingErrorCode::SubmissionRejected => "Voting submission was rejected.",
+            VotingErrorCode::VotingPowerAlreadyUsed => "Voting power already used in this round.",
             _ => "Voting inputs are unavailable.",
         };
         Self { code, message: message.into() }
