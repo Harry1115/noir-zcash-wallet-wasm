@@ -172,7 +172,8 @@ async fn mainnet_prepare_delegation_ballot_confirmation_and_reload_stay_bound() 
         )
         .await
         .unwrap();
-    assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+    assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
+    fixture.finish_tracking(&fixture.session, &transport, &durable).await;
     assert!(
         transport
             .requests
@@ -226,7 +227,8 @@ async fn mainnet_atomic_batch_confirmation_and_reload_use_the_stored_network() {
         )
         .await
         .unwrap();
-    assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+    assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
+    fixture.finish_tracking(&fixture.session, &transport, &durable).await;
     assert_eq!(
         fixture.reopen(&durable.lock().unwrap()).round_status_at(ID, 1500).unwrap().confirmed_helpers,
         32
@@ -310,7 +312,8 @@ async fn mainnet_unknown_vote_post_resumes_by_polling_without_reposting() {
         )
         .await
         .unwrap();
-    assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+    assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
+    fixture.finish_tracking(&reopened, &resumed, &durable).await;
     let requests = resumed.requests.lock().unwrap();
     assert_eq!(requests[0].method, "GET");
     assert!(

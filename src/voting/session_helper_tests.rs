@@ -13,19 +13,15 @@ async fn final_quorum_checkpoint_must_be_acknowledged(drop_checkpoint: bool) {
     let baseline_durable = Arc::new(Mutex::new(base.clone()));
     let baseline_transport = Helpers::new(&fixture, baseline_durable.clone());
     let baseline_checkpoints = Cell::new(0);
-    let baseline_result = baseline
-        .submit_ballot_with(
-            ID,
-            None,
+    let baseline_result = fixture
+        .recover_shares(
+            &baseline,
             &baseline_transport,
-            || std::future::ready(Ok(fixture.round.clone())),
-            |_, _, _| async { panic!("helper resume regenerated a vote") },
             || async {
                 baseline_checkpoints.set(baseline_checkpoints.get() + 1);
                 *baseline_durable.lock().unwrap() = baseline.db.serialize_bytes().unwrap();
                 Ok(())
             },
-            || Ok(1500),
         )
         .await
         .unwrap();
@@ -38,12 +34,9 @@ async fn final_quorum_checkpoint_must_be_acknowledged(drop_checkpoint: bool) {
     let checkpoints = Cell::new(0);
     let (reached, receiver) = tokio::sync::oneshot::channel();
     let reached = std::cell::RefCell::new(Some(reached));
-    let mut operation = Box::pin(session.submit_ballot_with(
-        ID,
-        None,
+    let mut operation = Box::pin(fixture.recover_shares(
+        &session,
         &transport,
-        || std::future::ready(Ok(fixture.round.clone())),
-        |_, _, _| async { panic!("helper resume regenerated a vote") },
         || async {
             checkpoints.set(checkpoints.get() + 1);
             if checkpoints.get() == final_checkpoint {
@@ -56,7 +49,6 @@ async fn final_quorum_checkpoint_must_be_acknowledged(drop_checkpoint: bool) {
             *durable.lock().unwrap() = session.db.serialize_bytes().unwrap();
             Ok(())
         },
-        || Ok(1500),
     ));
     if drop_checkpoint {
         tokio::select! {
@@ -153,7 +145,7 @@ async fn final_quorum_checkpoint_must_be_acknowledged(drop_checkpoint: bool) {
                 *restored_durable.lock().unwrap() = restored.db.serialize_bytes().unwrap();
                 Ok(())
             },
-            || Ok(1500),
+            || Ok(1950),
         )
         .await
         .unwrap();
@@ -385,12 +377,9 @@ async fn helper_recovery_reopens_every_plan_attempt_outcome_and_confirmation_che
             let durable = Arc::new(Mutex::new(base.clone()));
             let transport = Helpers::new(&fixture, durable.clone());
             let checkpoints = Cell::new(0);
-            let mut future = Box::pin(session.submit_ballot_with(
-                ID,
-                None,
+            let mut future = Box::pin(fixture.recover_shares(
+                &session,
                 &transport,
-                || std::future::ready(Ok(fixture.round.clone())),
-                |_, _, _| async { panic!("helper resume regenerated a vote") },
                 || async {
                     checkpoints.set(checkpoints.get() + 1);
                     if checkpoints.get() == boundary && !saved {
@@ -402,7 +391,6 @@ async fn helper_recovery_reopens_every_plan_attempt_outcome_and_confirmation_che
                     }
                     Ok(())
                 },
-                || Ok(1500),
             ));
             assert!(poll!(&mut future).is_pending(), "checkpoint {boundary}, saved {saved}");
             drop(future);
@@ -412,18 +400,14 @@ async fn helper_recovery_reopens_every_plan_attempt_outcome_and_confirmation_che
                 assert_eq!(transport.posts.lock().unwrap().len(), 0);
             }
             let reopened = fixture.reopen(&bytes);
-            let result = reopened
-                .submit_ballot_with(
-                    ID,
-                    None,
+            let result = fixture
+                .recover_shares(
+                    &reopened,
                     &transport,
-                    || std::future::ready(Ok(fixture.round.clone())),
-                    |_, _, _| async { panic!("helper resume regenerated a vote") },
                     || async {
                         *durable.lock().unwrap() = reopened.db.serialize_bytes().unwrap();
                         Ok(())
                     },
-                    || Ok(1500),
                 )
                 .await
                 .unwrap();
@@ -484,18 +468,14 @@ async fn helper_recovery_interruption_during_each_eager_post_preserves_payloads_
         if index == 1 {
             transport.pending_until_post.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        let result = reopened
-            .submit_ballot_with(
-                ID,
-                None,
+        let result = fixture
+            .recover_shares(
+                &reopened,
                 &transport,
-                || std::future::ready(Ok(fixture.round.clone())),
-                |_, _, _| async { panic!("helper resume regenerated a vote") },
                 || async {
                     *durable.lock().unwrap() = reopened.db.serialize_bytes().unwrap();
                     Ok(())
                 },
-                || Ok(1500),
             )
             .await
             .unwrap();
@@ -533,6 +513,7 @@ async fn helper_recovery_requires_two_configured_confirmations_not_placement_tar
         .unwrap();
     assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
     assert_eq!(session.round_status_at(ID, 1500).unwrap().confirmed_helpers, 0);
+    assert!(!session.round_status_at(ID, 1500).unwrap().foreground_complete);
     assert!(
         session
             .db
@@ -558,7 +539,8 @@ async fn helper_recovery_requires_two_configured_confirmations_not_placement_tar
         )
         .await
         .unwrap();
-    assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+    assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
+    fixture.finish_tracking(&reopened, &transport, &durable).await;
 }
 
 #[tokio::test]

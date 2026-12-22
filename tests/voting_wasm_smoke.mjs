@@ -19,7 +19,7 @@ try {
       const isLwd=url.origin===new URL(lwd).origin;
       const allowed=isLwd
         ? /\/(GetLatestBlock|GetTreeState)$/.test(url.pathname)
-        : method==='GET' && (url.pathname.endsWith('.json')||url.pathname.endsWith('/shielded-vote/v1/rounds/active'));
+        : method==='GET' && (url.pathname.endsWith('.json')||url.pathname.endsWith('/shielded-vote/v1/rounds'));
       if(!allowed) throw Object.assign(new Error('non-read-only request blocked'),{name:`BLOCKED_${method}_${url.pathname}`});
       requests.push({host:url.host,path:url.pathname,method});
       const response=await nativeFetch(input,options);

@@ -23,7 +23,7 @@ export interface VotingEligibility { roundId: string; eligible: boolean; snapsho
 export interface PreparedVotingRound { roundId: string; bundleCount: number; selectedNoteCount: number; votingPower: string; state: VotingRoundPhase; }
 export type BallotDecision = { kind: "choice"; proposalId: number; option: number } | { kind: "skip"; proposalId: number };
 export interface VotingActionResult { roundId: string; phase: VotingRoundPhase; completedBundles: number; totalBundles: number; nextAction: string; }
-export interface VotingRoundStatus extends VotingActionResult { confirmedVotes: number; totalVotes: number; confirmedHelpers: number; requiredHelpers: number; }
+export interface VotingRoundStatus extends VotingActionResult { confirmedVotes: number; totalVotes: number; confirmedHelpers: number; requiredHelpers: number; foregroundComplete: boolean; trackingPending: boolean; }
 export type VotingCheckpoint = (bytes: Uint8Array, revision: bigint) => Promise<void>;
 "#;
 

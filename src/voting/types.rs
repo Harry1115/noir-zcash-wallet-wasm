@@ -84,6 +84,8 @@ pub struct VotingRoundStatus {
     /// Confirmed helper-share records, each representing Valar's helper quorum.
     pub confirmed_helpers: u32,
     pub required_helpers: u32,
+    pub foreground_complete: bool,
+    pub tracking_pending: bool,
     pub next_action: String,
 }
 
