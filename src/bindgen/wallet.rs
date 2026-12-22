@@ -1136,6 +1136,8 @@ impl WebWallet {
     }
 
     #[cfg(target_arch = "wasm32")]
+    /// Omit the batch size for byte-based batching on historical CDN ranges.
+    /// An explicit block limit, verification scans and lightwalletd keep their usual sizing.
     pub async fn prepare_sync_batch_interruptible(
         &self,
         batch_size: Option<u32>,

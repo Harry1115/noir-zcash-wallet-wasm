@@ -2172,8 +2172,8 @@ where
         let available_end = suggested.block_range().end.min(coverage_end);
         // Indexed payload size tracks trial decryption work more closely than height.
         // Keep caller-specified ranges and verification scans on their original limits.
-        let target_bytes = (optimized && batch_size.is_none() && suggested.priority() != ScanPriority::Verify)
-            .then(|| rayon::current_num_threads().min(8) * HISTORY_BYTES_PER_WORKER);
+        let target_bytes =
+            (batch_size.is_none() && suggested.priority() != ScanPriority::Verify).then(|| rayon::current_num_threads().min(8) * HISTORY_BYTES_PER_WORKER);
         let batch_size = batch_size.unwrap_or(if target_bytes.is_some() { MAX_HISTORY_BATCH_SIZE } else { BATCH_SIZE });
         let range = start..start + (available_end - start).min(batch_size);
         if range.is_empty() {
@@ -3562,8 +3562,17 @@ where
         };
         let mut refresh = refresh;
         if let Some((_, history)) = self.history_config() {
+            // Interruptible batches can use the history byte budget while scanning both key scopes.
+            let adaptive_history = optimized;
+            #[cfg(target_arch = "wasm32")]
+            let adaptive_history = adaptive_history || interruption.is_some();
+            let history_batch_size = if adaptive_history {
+                batch_size
+            } else {
+                Some(batch_size.unwrap_or(BATCH_SIZE))
+            };
             let historical = await_sync_stage(
-                self.prepare_historical_batch(batch_size, optimized, mode == SyncMode::Journal, timings.as_deref_mut()),
+                self.prepare_historical_batch(history_batch_size, optimized, mode == SyncMode::Journal, timings.as_deref_mut()),
                 #[cfg(target_arch = "wasm32")]
                 interruption.as_ref().map(|context| context.signal),
             )
