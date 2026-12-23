@@ -37,7 +37,42 @@ use serde::{Deserialize, Serialize};
 pub struct VotingDiscovery {
     pub accepted: Vec<RoundSummary>,
     pub rejected: Vec<RejectedRound>,
+    pub history: Vec<VotingHistoryRound>,
+    pub display: Vec<VotingRoundDisplay>,
     pub config_fingerprint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VotingRoundDisplay {
+    pub round_id: String,
+    pub description: String,
+    pub proposal_descriptions: Vec<ProposalDescription>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalDescription {
+    pub proposal_id: u32,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VotingHistoryRound {
+    pub round_id: String,
+    pub name: String,
+    pub description: String,
+    pub ends_at: String,
+    pub proposal_count: u32,
+    pub status: HistoryStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistoryStatus {
+    Tallying,
+    Closed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,7 +272,11 @@ pub enum VotingErrorCode {
     NetworkMismatch,
     WalletNotSynced,
     NotEligible,
+    SnapshotFetchFailed,
+    SnapshotValidationFailed,
+    PirUnavailable,
     PirSnapshotMismatch,
+    PirQueryFailed,
     ProofFailed,
     PersistenceFailed,
     SubmissionRejected,
@@ -257,7 +296,11 @@ impl VotingErrorCode {
             Self::NetworkMismatch => "NETWORK_MISMATCH",
             Self::WalletNotSynced => "WALLET_NOT_SYNCED",
             Self::NotEligible => "NOT_ELIGIBLE",
+            Self::SnapshotFetchFailed => "SNAPSHOT_FETCH_FAILED",
+            Self::SnapshotValidationFailed => "SNAPSHOT_VALIDATION_FAILED",
+            Self::PirUnavailable => "PIR_UNAVAILABLE",
             Self::PirSnapshotMismatch => "PIR_SNAPSHOT_MISMATCH",
+            Self::PirQueryFailed => "PIR_QUERY_FAILED",
             Self::ProofFailed => "PROOF_FAILED",
             Self::PersistenceFailed => "PERSISTENCE_FAILED",
             Self::SubmissionRejected => "SUBMISSION_REJECTED",

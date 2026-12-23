@@ -404,6 +404,21 @@ async fn lightwalletd_failover_retries_a_sync_on_the_matching_network() {
     assert_eq!(wallet.get_latest_block_height().await.unwrap(), u64::from(TIP + 3));
 }
 
+#[cfg(feature = "voting")]
+#[tokio::test]
+async fn voting_snapshot_retries_timeouts_only_on_verified_endpoints() {
+    let main = HistoryRpc::default();
+    let backup = HistoryRpc::default();
+    let mut wallet = Wallet::new(MemoryWalletDb::new(Network::MainNetwork, 100), main.clone(), Network::MainNetwork).unwrap();
+    wallet.set_lightwalletd_options(vec![backup.clone()], Duration::from_secs(1), Duration::from_secs(1), vec![]);
+    main.fail::<service::TreeState>("/GetTreeState", tonic::Status::deadline_exceeded("timeout"));
+    backup.reply("/GetLightdInfo", vec![service::LightdInfo { chain_name: "main".into(), ..Default::default() }]);
+    backup.reply("/GetTreeState", vec![empty_range_anchor(BIRTHDAY, 1)]);
+    assert_eq!(wallet.voting_tree_state(BIRTHDAY).await.unwrap().height, u64::from(BIRTHDAY));
+    backup.fail::<service::TreeState>("/GetTreeState", tonic::Status::invalid_argument("invalid height"));
+    assert!(matches!(wallet.voting_tree_state(BIRTHDAY).await, Err(super::Error::Grpc(status)) if status.code() == tonic::Code::InvalidArgument));
+}
+
 #[tokio::test]
 async fn account_import_restarts_the_birthday_lookup_after_tree_state_failure() {
     let network = Network::MainNetwork;

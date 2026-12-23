@@ -155,6 +155,7 @@ impl BallotFixture {
         let drafts = round
             .proposals
             .iter()
+            .take(if batch { 2 } else { 1 })
             .map(|p| DraftVote {
                 proposal_id: p.proposal_id,
                 choice: 0,

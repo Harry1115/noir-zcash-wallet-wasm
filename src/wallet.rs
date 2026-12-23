@@ -1599,6 +1599,12 @@ where
             .map(move |index| (index, if index == 0 { self.client.clone() } else { backups[index - 1].clone() }))
     }
 
+    #[cfg(feature = "voting")]
+    pub(crate) async fn voting_tree_state(&self, height: BlockHeight) -> Result<service::TreeState, Error> {
+        self.with_lightwalletd(async |mut client, _, _| fetch_tree_state(&mut client, self.network, height, self.chain_data_timeout()).await)
+            .await
+    }
+
     async fn with_lightwalletd<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>) -> Result<R, Error> {
         self.with_lightwalletd_interruptible(
             None,

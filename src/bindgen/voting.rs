@@ -11,13 +11,15 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const VOTING_TYPES: &str = r#"
-export type VotingErrorCode = "CONFIG_FETCH_FAILED" | "CONFIG_UNTRUSTED" | "ROUND_UNAUTHENTICATED" | "ROUND_EXPIRED" | "NETWORK_MISMATCH" | "WALLET_NOT_SYNCED" | "NOT_ELIGIBLE" | "PIR_SNAPSHOT_MISMATCH" | "PROOF_FAILED" | "PERSISTENCE_FAILED" | "SUBMISSION_REJECTED" | "VOTING_POWER_ALREADY_USED" | "SUBMISSION_UNKNOWN" | "OPERATION_IN_PROGRESS" | "RECOVERY_CONFLICT";
+export type VotingErrorCode = "CONFIG_FETCH_FAILED" | "CONFIG_UNTRUSTED" | "ROUND_UNAUTHENTICATED" | "ROUND_EXPIRED" | "NETWORK_MISMATCH" | "WALLET_NOT_SYNCED" | "NOT_ELIGIBLE" | "SNAPSHOT_FETCH_FAILED" | "SNAPSHOT_VALIDATION_FAILED" | "PIR_UNAVAILABLE" | "PIR_SNAPSHOT_MISMATCH" | "PIR_QUERY_FAILED" | "PROOF_FAILED" | "PERSISTENCE_FAILED" | "SUBMISSION_REJECTED" | "VOTING_POWER_ALREADY_USED" | "SUBMISSION_UNKNOWN" | "OPERATION_IN_PROGRESS" | "RECOVERY_CONFLICT";
 export interface VotingApiError extends Error { name: VotingErrorCode; }
 export type VotingRoundPhase = "uninitialized" | "config_authenticated" | "eligible" | "round_prepared" | "delegation_pending" | "delegation_confirmed" | "vote_pending" | "vote_confirmed" | "shares_confirmed" | "not_eligible" | "round_rejected" | "expired";
 export interface VotingRoundSummary { roundId: string; name: string; snapshotHeight: number; startsAt: string; endsAt: string; proposalCount: number; }
 export interface VotingRejectedRound { roundId: string; code: VotingErrorCode; message: string; }
 export interface VotingProposal { proposalId: number; title: string; options: string[]; }
-export interface VotingDiscovery { accepted: VotingRoundSummary[]; rejected: VotingRejectedRound[]; configFingerprint: string; }
+export interface VotingHistoryRound { roundId: string; name: string; description: string; endsAt: string; proposalCount: number; status: "tallying" | "closed"; }
+export interface VotingRoundDisplay { roundId: string; description: string; proposalDescriptions: { proposalId: number; description: string }[]; }
+export interface VotingDiscovery { accepted: VotingRoundSummary[]; rejected: VotingRejectedRound[]; history: VotingHistoryRound[]; display: VotingRoundDisplay[]; configFingerprint: string; }
 export type VotingEligibilityReason = "INSUFFICIENT_SNAPSHOT_VALUE" | "INSUFFICIENT_VOTING_POWER";
 export interface VotingEligibility { roundId: string; eligible: boolean; snapshotVotingValueZats: string; minimumRequiredZats: string; reasonCode: VotingEligibilityReason | null; selectedValueZats: string; votingPower: string; selectedNoteCount: number; bundleCount: number; trimmedValueZats: string; }
 export interface PreparedVotingRound { roundId: string; bundleCount: number; selectedNoteCount: number; votingPower: string; state: VotingRoundPhase; }
