@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    future::{Future, ready},
+    sync::Arc,
+    time::Duration,
+};
 
 use futures_util::{StreamExt as _, future::join_all, stream};
 use prost::Message;
@@ -316,11 +322,11 @@ impl CdnFallbackBlockSource {
         }
     }
 
-    async fn fetch_range<ChT>(
+    pub(crate) async fn fetch_range<ChT>(
         &mut self,
         client: &mut CompactTxStreamerClient<ChT>,
         range: service::BlockRange,
-        expected_prev_hash: Option<BlockHash>,
+        expected_prev_hash: impl Future<Output = Result<Option<BlockHash>, tonic::Status>> + Clone,
     ) -> Result<Vec<CompactBlock>, tonic::Status>
     where
         ChT: GrpcService<TonicBody> + Clone,
@@ -341,8 +347,10 @@ impl CdnFallbackBlockSource {
             return fetch_lightwalletd(client, range, expected_prev_hash, self.lightwalletd).await;
         }
 
-        let result = self.fetch_mixed(client, start, end_exclusive).await.and_then(|blocks| {
-            validate_sequence(&blocks, start, end_exclusive, expected_prev_hash)?;
+        let result = self.fetch_mixed(client, start, end_exclusive).await;
+        let previous = expected_prev_hash.clone().await?;
+        let result = result.and_then(|blocks| {
+            validate_sequence(&blocks, start, end_exclusive, previous)?;
             Ok(blocks)
         });
 
@@ -616,7 +624,7 @@ where
         range: service::BlockRange,
         expected_prev_hash: Option<BlockHash>,
     ) -> Result<Vec<CompactBlock>, tonic::Status> {
-        self.fetch_range(client, range, expected_prev_hash).await
+        self.fetch_range(client, range, ready(Ok(expected_prev_hash))).await
     }
 }
 
@@ -682,7 +690,7 @@ fn chunk_range(range: &service::BlockRange, start: u64, end_exclusive: u64) -> s
 async fn fetch_lightwalletd<ChT>(
     client: &CompactTxStreamerClient<ChT>,
     range: service::BlockRange,
-    expected_prev_hash: Option<BlockHash>,
+    expected_prev_hash: impl Future<Output = Result<Option<BlockHash>, tonic::Status>> + Clone,
     options: BlockDownloadOptions,
 ) -> Result<Vec<CompactBlock>, tonic::Status>
 where
@@ -693,7 +701,7 @@ where
 {
     let (start, end_exclusive) = range_bounds(&range)?;
     let span = end_exclusive - start;
-    let validate = |blocks: Vec<CompactBlock>| {
+    let validate = |blocks: Vec<CompactBlock>, expected_prev_hash| {
         validate_sequence(&blocks, start, end_exclusive, expected_prev_hash)
             .map_err(|error| tonic::Status::unavailable(format!("Invalid Lightwalletd block range: {error}")))?;
         Ok(blocks)
@@ -718,7 +726,8 @@ where
             Some(Err(error)) => Err(error),
             None => Err(tonic::Status::deadline_exceeded("Lightwalletd block stream did not start")),
         };
-        match result.and_then(&validate) {
+        let previous = expected_prev_hash.clone().await?;
+        match result.and_then(|blocks| validate(blocks, previous)) {
             Ok(blocks) => return Ok(blocks),
             Err(error) if options.failover || matches!(error.code(), tonic::Code::Unauthenticated | tonic::Code::PermissionDenied) => return Err(error),
             Err(_) => {}
@@ -737,7 +746,7 @@ where
     while let Some(chunk) = chunks.next().await {
         collected.extend(chunk?);
     }
-    validate(collected)
+    validate(collected, expected_prev_hash.await?)
 }
 
 async fn fetch_lightwalletd_chunk_with_retry<ChT>(
@@ -823,7 +832,7 @@ where
             }),
             pool_types: vec![],
         },
-        None,
+        ready(Ok(None)),
         options,
     )
     .await
@@ -1164,7 +1173,7 @@ mod tests {
             ..Default::default()
         };
         let client = CompactTxStreamerClient::new(rpc.clone());
-        let download = fetch_lightwalletd(&client, range(1_000, 3_200), None, BlockDownloadOptions::default());
+        let download = fetch_lightwalletd(&client, range(1_000, 3_200), ready(Ok(None)), BlockDownloadOptions::default());
         futures_util::pin_mut!(download);
 
         assert!(futures_util::poll!(download.as_mut()).is_pending());
@@ -1191,7 +1200,7 @@ mod tests {
         };
         let client = CompactTxStreamerClient::new(rpc.clone());
 
-        let blocks = fetch_lightwalletd(&client, range(1_000, 2_200), None, BlockDownloadOptions::default())
+        let blocks = fetch_lightwalletd(&client, range(1_000, 2_200), ready(Ok(None)), BlockDownloadOptions::default())
             .await
             .expect("a chunk that fails once must be retried");
 
@@ -1214,7 +1223,7 @@ mod tests {
             ..Default::default()
         };
 
-        let error = fetch_lightwalletd(&client, range(1_000, 1_500), None, options).await.unwrap_err();
+        let error = fetch_lightwalletd(&client, range(1_000, 1_500), ready(Ok(None)), options).await.unwrap_err();
 
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(rpc.state.lock().unwrap().attempts, BTreeMap::from([((1_000, 1_500), 1)]));
@@ -1238,7 +1247,7 @@ mod tests {
                 },
             );
 
-            let error = source.fetch_range(&mut client, range(1_000, end_exclusive), None).await.unwrap_err();
+            let error = source.fetch_range(&mut client, range(1_000, end_exclusive), ready(Ok(None))).await.unwrap_err();
 
             assert_eq!(error.code(), tonic::Code::Unavailable);
             assert!(error.message().contains("received 1"));
@@ -1250,7 +1259,7 @@ mod tests {
     async fn a_healthy_large_range_uses_a_single_stream() {
         let rpc = ChunkRpc::default();
         let client = CompactTxStreamerClient::new(rpc.clone());
-        let blocks = fetch_lightwalletd(&client, range(1_000, 6_000), None, BlockDownloadOptions::default())
+        let blocks = fetch_lightwalletd(&client, range(1_000, 6_000), ready(Ok(None)), BlockDownloadOptions::default())
             .await
             .unwrap();
         validate_sequence(&blocks, 1_000, 6_000, None).unwrap();
@@ -1264,7 +1273,7 @@ mod tests {
             ..Default::default()
         };
         let client = CompactTxStreamerClient::new(rpc.clone());
-        let blocks = fetch_lightwalletd(&client, range(1_000, 3_500), None, BlockDownloadOptions::default())
+        let blocks = fetch_lightwalletd(&client, range(1_000, 3_500), ready(Ok(None)), BlockDownloadOptions::default())
             .await
             .unwrap();
         validate_sequence(&blocks, 1_000, 3_500, None).unwrap();
