@@ -92,24 +92,28 @@ mod serialization {
         }
     }
 
+    impl NullifierKey {
+        pub(crate) fn write_proto(self, out: &mut proto::Nullifier) {
+            out.nullifier.clear();
+            let (protocol, bytes) = match self {
+                Self::Sapling(n) => {
+                    out.protocol = proto::ShieldedProtocol::Sapling.into();
+                    out.nullifier.extend_from_slice(&n.0);
+                    return;
+                }
+                Self::Orchard(n) => (proto::ShieldedProtocol::Orchard, n),
+                Self::Ironwood(n) => (proto::ShieldedProtocol::Ironwood, n),
+            };
+            out.protocol = protocol.into();
+            out.nullifier.extend(bytes.into_iter().rev());
+        }
+    }
+
     impl From<NullifierKey> for proto::Nullifier {
         fn from(nullifier: NullifierKey) -> Self {
-            match nullifier {
-                NullifierKey::Sapling(n) => Self {
-                    protocol: proto::ShieldedProtocol::Sapling.into(),
-                    nullifier: n.to_vec(),
-                },
-                #[cfg(feature = "orchard")]
-                NullifierKey::Orchard(n) => Self {
-                    protocol: proto::ShieldedProtocol::Orchard.into(),
-                    nullifier: n.into_iter().rev().collect(),
-                },
-                #[cfg(feature = "orchard")]
-                NullifierKey::Ironwood(n) => Self {
-                    protocol: proto::ShieldedProtocol::Ironwood.into(),
-                    nullifier: n.into_iter().rev().collect(),
-                },
-            }
+            let mut out = Self::default();
+            nullifier.write_proto(&mut out);
+            out
         }
     }
 
