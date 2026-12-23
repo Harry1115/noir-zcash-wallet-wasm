@@ -8,7 +8,8 @@ license = "Apache-2.0"
 crate-type = ["cdylib", "rlib"]
 
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-O4", "-O4", "--enable-threads", "--enable-bulk-memory", "--enable-simd", "--enable-mutable-globals", "--enable-nontrapping-float-to-int"]
+# Allow wasm-opt to inline the integer multiplication helper used throughout scanning.
+wasm-opt = ["-O4", "-O4", "--flexible-inline-max-function-size=65", "--enable-threads", "--enable-bulk-memory", "--enable-simd", "--enable-mutable-globals", "--enable-nontrapping-float-to-int"]
 
 [features]
 default = ["wasm-parallel"]

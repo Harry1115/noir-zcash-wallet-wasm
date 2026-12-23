@@ -11,7 +11,7 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const VOTING_TYPES: &str = r#"
-export type VotingErrorCode = "CONFIG_FETCH_FAILED" | "CONFIG_UNTRUSTED" | "ROUND_UNAUTHENTICATED" | "ROUND_EXPIRED" | "NETWORK_MISMATCH" | "WALLET_NOT_SYNCED" | "NOT_ELIGIBLE" | "PIR_SNAPSHOT_MISMATCH" | "PROOF_FAILED" | "PERSISTENCE_FAILED" | "SUBMISSION_REJECTED" | "SUBMISSION_UNKNOWN" | "OPERATION_IN_PROGRESS" | "RECOVERY_CONFLICT";
+export type VotingErrorCode = "CONFIG_FETCH_FAILED" | "CONFIG_UNTRUSTED" | "ROUND_UNAUTHENTICATED" | "ROUND_EXPIRED" | "NETWORK_MISMATCH" | "WALLET_NOT_SYNCED" | "NOT_ELIGIBLE" | "PIR_SNAPSHOT_MISMATCH" | "PROOF_FAILED" | "PERSISTENCE_FAILED" | "SUBMISSION_REJECTED" | "VOTING_POWER_ALREADY_USED" | "SUBMISSION_UNKNOWN" | "OPERATION_IN_PROGRESS" | "RECOVERY_CONFLICT";
 export interface VotingApiError extends Error { name: VotingErrorCode; }
 export type VotingRoundPhase = "uninitialized" | "config_authenticated" | "eligible" | "round_prepared" | "delegation_pending" | "delegation_confirmed" | "vote_pending" | "vote_confirmed" | "shares_confirmed" | "not_eligible" | "round_rejected" | "expired";
 export interface VotingRoundSummary { roundId: string; name: string; snapshotHeight: number; startsAt: string; endsAt: string; proposalCount: number; }
@@ -23,7 +23,7 @@ export interface VotingEligibility { roundId: string; eligible: boolean; snapsho
 export interface PreparedVotingRound { roundId: string; bundleCount: number; selectedNoteCount: number; votingPower: string; state: VotingRoundPhase; }
 export type BallotDecision = { kind: "choice"; proposalId: number; option: number } | { kind: "skip"; proposalId: number };
 export interface VotingActionResult { roundId: string; phase: VotingRoundPhase; completedBundles: number; totalBundles: number; nextAction: string; }
-export interface VotingRoundStatus extends VotingActionResult { confirmedVotes: number; totalVotes: number; confirmedHelpers: number; requiredHelpers: number; }
+export interface VotingRoundStatus extends VotingActionResult { confirmedVotes: number; totalVotes: number; confirmedHelpers: number; requiredHelpers: number; foregroundComplete: boolean; trackingPending: boolean; }
 export type VotingCheckpoint = (bytes: Uint8Array, revision: bigint) => Promise<void>;
 "#;
 

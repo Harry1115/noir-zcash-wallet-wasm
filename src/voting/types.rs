@@ -84,6 +84,8 @@ pub struct VotingRoundStatus {
     /// Confirmed helper-share records, each representing Valar's helper quorum.
     pub confirmed_helpers: u32,
     pub required_helpers: u32,
+    pub foreground_complete: bool,
+    pub tracking_pending: bool,
     pub next_action: String,
 }
 
@@ -239,6 +241,7 @@ pub enum VotingErrorCode {
     ProofFailed,
     PersistenceFailed,
     SubmissionRejected,
+    VotingPowerAlreadyUsed,
     SubmissionUnknown,
     OperationInProgress,
     RecoveryConflict,
@@ -258,6 +261,7 @@ impl VotingErrorCode {
             Self::ProofFailed => "PROOF_FAILED",
             Self::PersistenceFailed => "PERSISTENCE_FAILED",
             Self::SubmissionRejected => "SUBMISSION_REJECTED",
+            Self::VotingPowerAlreadyUsed => "VOTING_POWER_ALREADY_USED",
             Self::SubmissionUnknown => "SUBMISSION_UNKNOWN",
             Self::OperationInProgress => "OPERATION_IN_PROGRESS",
             Self::RecoveryConflict => "RECOVERY_CONFLICT",

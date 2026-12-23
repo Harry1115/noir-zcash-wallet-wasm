@@ -328,28 +328,19 @@ where
             }
         }
 
-        let mut client = self.client.clone();
-        let birthday = match birthday_height {
-            Some(height) => height,
-            None => {
-                let chain_tip: u32 = client
-                    .get_latest_block(service::ChainSpec::default())
-                    .await?
-                    .into_inner()
-                    .height
-                    .try_into()
-                    .map_err(|_| Error::Birthday)?;
-                chain_tip.checked_sub(100).ok_or(Error::Birthday)?
-            }
-        };
-        // Construct an `AccountBirthday` for the account's birthday.
-        let birthday = {
-            // Fetch the tree state corresponding to the last block prior to the wallet's
-            // birthday height. NOTE: THIS APPROACH LEAKS THE BIRTHDAY TO THE SERVER!
-            let anchor_height = BlockHeight::from_u32(birthday.checked_sub(1).ok_or(Error::Birthday)?);
-            let treestate = fetch_tree_state(&mut client, self.network, anchor_height, self.chain_data_timeout()).await?;
-            AccountBirthday::from_treestate(treestate, None).map_err(|_| Error::Birthday)?
-        };
+        // A retry must derive the birthday and its tree state on the same server.
+        // The tree state request reveals the birthday to that server.
+        let birthday = self
+            .with_lightwalletd(async |mut client, _, _| {
+                let birthday = match birthday_height {
+                    Some(height) => height,
+                    None => u32::from(self.fetch_chain_tip(&mut client).await?).checked_sub(100).ok_or(Error::Birthday)?,
+                };
+                let anchor_height = BlockHeight::from_u32(birthday.checked_sub(1).ok_or(Error::Birthday)?);
+                let treestate = fetch_tree_state(&mut client, self.network, anchor_height, self.chain_data_timeout()).await?;
+                AccountBirthday::from_treestate(treestate, None).map_err(|_| Error::Birthday)
+            })
+            .await?;
 
         // Import the account first
         let account_id = {
@@ -518,24 +509,24 @@ where
             return Ok(Some(fee));
         }
 
-        let mut client = self.client.clone();
-        let recommended = tokio_with_wasm::alias::time::timeout(STANDARD_FEE_QUERY_TIMEOUT, client.get_standard_fee(service::Empty {})).await;
-        match recommended {
-            Ok(Ok(response)) => {
+        let recommended = self
+            .with_lightwalletd(async |mut client, _, _| {
+                let response = tokio_with_wasm::alias::time::timeout(STANDARD_FEE_QUERY_TIMEOUT, client.get_standard_fee(service::Empty {}))
+                    .await
+                    .map_err(|_| chain_data_call_timed_out("the standard fee"))?
+                    .map_err(|status| match status.code() {
+                        tonic::Code::Unimplemented => tonic::Status::unavailable("Standard fee RPC unsupported"),
+                        _ => status,
+                    })?;
                 let fee = response.into_inner().fee_zat;
-                if dynamic_zip317_fee_rule(fee).is_ok() {
-                    Ok(Some(fee))
-                } else {
-                    tracing::warn!(fee, "Invalid recommended marginal fee; using standard ZIP-317 fee");
-                    Ok(None)
-                }
-            }
-            Ok(Err(error)) => {
+                dynamic_zip317_fee_rule(fee).map_err(|_| tonic::Status::unavailable("Invalid recommended marginal fee"))?;
+                Ok(fee)
+            })
+            .await;
+        match recommended {
+            Ok(fee) => Ok(Some(fee)),
+            Err(error) => {
                 tracing::warn!(%error, "Standard fee RPC unavailable; using standard ZIP-317 fee");
-                Ok(None)
-            }
-            Err(_) => {
-                tracing::warn!("Standard fee RPC timed out; using standard ZIP-317 fee");
                 Ok(None)
             }
         }
@@ -554,13 +545,16 @@ where
     {
         let expiry = transfer_expiry_height(proposal.min_target_height(), expiry_delta_blocks)?;
         #[cfg(feature = "bonsai")]
-        let bonsai_height = if proposal.proposed_version() == Some(TxVersion::V7) {
-            Some(self.bonsai_status().await.height()?)
+        let (bonsai_height, first) = if proposal.proposed_version() == Some(TxVersion::V7) {
+            let (height, endpoint) = self
+                .with_bonsai_scanned_read(false, async |_, height| Ok(BlockHeight::from_u32(height)))
+                .await?;
+            (Some(height), Some(endpoint))
         } else {
-            None
+            (None, None)
         };
         #[cfg(not(feature = "bonsai"))]
-        let bonsai_height: Option<BlockHeight> = None;
+        let (bonsai_height, first) = (None, None);
         let consensus = if bonsai_height.is_none() { Some(self.nu8_consensus().await?) } else { None };
         let txids = {
             let mut db = self.db.write().await;
@@ -577,7 +571,7 @@ where
             }
             create_and_store_transfer(&mut *db, &params, usk, &proposal, expiry)?
         };
-        self.submit_stored_transfer_transactions(&txids).await
+        self.submit_stored_transfer_transactions(&txids, first).await
     }
 
     pub async fn pczt_create(&self, account_id: AccountId, to_address: ZcashAddress, value: u64, memo: Option<Vec<u8>>) -> Result<Pczt, Error> {
@@ -1377,7 +1371,7 @@ where
         drop(db);
 
         tracing::info!("📡 Broadcasting transaction to network...");
-        let submission = self.submit_stored_transfer_transactions(&NonEmpty::new(txid)).await?;
+        let submission = self.submit_stored_transfer_transactions(&NonEmpty::new(txid), None).await?;
         let transaction = submission
             .transactions
             .into_iter()

@@ -184,7 +184,7 @@ where
     }
 
     #[tracing::instrument(skip_all, fields(height = block.height))]
-    pub(crate) fn add_block<P>(&mut self, params: &P, block: CompactBlock) -> Result<(), ScanError>
+    pub(crate) fn add_block<P>(&mut self, params: &P, block: &CompactBlock) -> Result<(), ScanError>
     where
         P: consensus::Parameters + Send + 'static,
         IvkTag: Copy + Send + 'static,
@@ -193,7 +193,7 @@ where
         let block_height = block.height();
         let zip212_enforcement = zip212_enforcement(params, block_height);
 
-        for tx in block.vtx.into_iter() {
+        for tx in &block.vtx {
             let txid = tx.txid();
 
             self.sapling.add_outputs(
@@ -1115,7 +1115,7 @@ mod tests {
             let mut batch_runners = if scan_multithreaded {
                 let mut runners = BatchRunners::<_, (), (), ()>::for_keys(10, &scanning_keys);
                 runners
-                    .add_block(&Network::TestNetwork, cb.clone())
+                    .add_block(&Network::TestNetwork, &cb)
                     .unwrap();
                 runners.flush();
 
@@ -1276,7 +1276,7 @@ mod tests {
             });
 
             let mut runners = BatchRunners::<_, (), (), ()>::for_keys(10, &scanning_keys);
-            runners.add_block(&network, cb.clone()).unwrap();
+            runners.add_block(&network, &cb).unwrap();
             runners.flush();
 
             let scanned_block = scan_block_with_runners::<_, _, _, _, _, _, Infallible>(
@@ -1408,7 +1408,7 @@ mod tests {
             let mut batch_runners = if scan_multithreaded {
                 let mut runners = BatchRunners::<_, (), (), ()>::for_keys(10, &scanning_keys);
                 runners
-                    .add_block(&Network::TestNetwork, cb.clone())
+                    .add_block(&Network::TestNetwork, &cb)
                     .unwrap();
                 runners.flush();
 

@@ -9,7 +9,7 @@ use secrecy::{ExposeSecret, SecretVec};
 use ::transparent::bundle::OutPoint;
 use incrementalmerkletree::{Address, Hashable, Marking, Position, Retention, frontier::Frontier};
 use shardtree::{
-    LocatedPrunableTree, ShardTree,
+    LocatedPrunableTree, RetentionFlags, ShardTree, Tree,
     store::{Checkpoint, ShardStore, TreeState, memory::MemoryShardStore},
 };
 use web_time::Instant;
@@ -17,7 +17,7 @@ use zcash_client_backend::{
     TransferType,
     address::UnifiedAddress,
     data_api::{
-        AccountBirthday, DecryptedTransaction, ScannedBlock, SentTransaction,
+        AccountBirthday, DecryptedTransaction, ScannedBlock, ScannedBundles, SentTransaction,
         SentTransactionOutput, WalletRead, WalletWrite, error::RewindError,
     },
     data_api::{
@@ -51,6 +51,28 @@ struct ScannedTree<H> {
     frontier_checkpoints: Vec<(BlockHeight, Checkpoint)>,
 }
 
+fn build_pool_tree<H, N>(
+    blocks: &[ScannedBlock<AccountId>],
+    bundle: fn(&ScannedBlock<AccountId>) -> &ScannedBundles<H, N>,
+    shard_height: u8,
+    checkpoints: &[&ScannedBlock<AccountId>],
+) -> ScannedTree<H>
+where
+    H: Hashable + Clone + PartialEq + Send + Sync,
+{
+    let first = bundle(&blocks[0]);
+    let start = u64::from(first.final_tree_size()) - first.commitments().len() as u64;
+    let mut leaves = Vec::with_capacity(blocks.iter().map(|b| bundle(b).commitments().len()).sum());
+    for block in blocks {
+        leaves.extend(bundle(block).commitments().iter().cloned().map(Some));
+    }
+    let sizes = checkpoints
+        .iter()
+        .map(|block| (block.height(), bundle(block).final_tree_size()))
+        .collect();
+    build_scanned_tree(leaves, Position::from(start), shard_height, sizes)
+}
+
 fn build_scanned_tree<H: Hashable + Clone + PartialEq + Send + Sync>(
     mut commitments: Vec<Option<(H, Retention<BlockHeight>)>>,
     start: Position,
@@ -74,12 +96,19 @@ fn build_scanned_tree<H: Hashable + Clone + PartialEq + Send + Sync>(
         }
     }
 
-    const CHUNK_SIZE: usize = 1024;
-    let subtrees = commitments
+    // Align complete chunks to tree addresses even when a scan starts mid-shard.
+    const CHUNK_HEIGHT: u8 = 10;
+    const CHUNK_SIZE: usize = 1 << CHUNK_HEIGHT;
+    let misalignment = u64::from(start) as usize % CHUNK_SIZE;
+    let prefix = ((CHUNK_SIZE - misalignment) % CHUNK_SIZE).min(commitments.len());
+    let (head, rest) = commitments.split_at_mut(prefix);
+    let aligned = rest
         .par_chunks_mut(CHUNK_SIZE)
         .enumerate()
-        .filter_map(|(chunk_index, chunk)| {
-            let chunk_start = start + (chunk_index * CHUNK_SIZE) as u64;
+        .map(|(i, chunk)| (start + (prefix + i * CHUNK_SIZE) as u64, chunk));
+    let subtrees = rayon::iter::once((start, head))
+        .chain(aligned)
+        .filter_map(|(chunk_start, chunk)| {
             let chunk_end = chunk_start + chunk.len() as u64;
             let mut additional = BTreeMap::new();
             let leaves = chunk.iter_mut().enumerate().map(|(index, commitment)| {
@@ -107,9 +136,28 @@ fn build_scanned_tree<H: Hashable + Clone + PartialEq + Send + Sync>(
                     },
                 };
                 (node, retention)
-            });
+            }).collect::<Vec<_>>();
+
+            // Hash public commitments by level only when pruning would leave a
+            // single root. The normal insertion still checks it against the cap.
+            if leaves.len() == CHUNK_SIZE
+                && CHUNK_HEIGHT <= shard_height
+                && leaves.iter().all(|(_, r)| matches!(r, Retention::Ephemeral))
+            {
+                let mut nodes = H::combine_pairs(
+                    0.into(),
+                    leaves.chunks_exact(2).map(|pair| (&pair[0].0, &pair[1].0)),
+                );
+                for level in 1..CHUNK_HEIGHT {
+                    nodes = H::combine_pairs(level.into(), nodes.chunks_exact(2).map(|pair| (&pair[0], &pair[1])));
+                }
+                let addr = Address::above_position(CHUNK_HEIGHT.into(), chunk_start);
+                let root = Tree::leaf((nodes.pop().expect("complete subtree"), RetentionFlags::EPHEMERAL));
+                let subtree = LocatedPrunableTree::from_parts(addr, root).expect("leaf fits its subtree");
+                return Some((subtree, BTreeMap::new()));
+            }
             let (subtree, mut checkpoints) =
-                shardtree::LocatedTree::from_iter(chunk_start..chunk_end, shard_height.into(), leaves)
+                shardtree::LocatedTree::from_iter(chunk_start..chunk_end, shard_height.into(), leaves.into_iter())
                     .map(|built| (built.subtree, built.checkpoints))?;
             checkpoints.append(&mut additional);
             Some((subtree, checkpoints))
@@ -120,6 +168,47 @@ fn build_scanned_tree<H: Hashable + Clone + PartialEq + Send + Sync>(
         subtrees,
         frontier_checkpoints,
     }
+}
+
+// Combine ephemeral siblings only where a rescan has no stored descendants
+// to compare against. The final insert still checks the shard and cap roots.
+fn coalesce_scanned_subtrees<H: Hashable + Clone + PartialEq, const DEPTH: u8, const SHARD_HEIGHT: u8>(
+    tree: &ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>,
+    subtrees: Vec<ScannedSubtree<H>>,
+) -> Result<Vec<ScannedSubtree<H>>, Error> {
+    fn ephemeral<H>(subtree: &LocatedPrunableTree<H>) -> Option<&H> {
+        match &**subtree.root() {
+            shardtree::Node::Leaf { value: (hash, flags) } if *flags == RetentionFlags::EPHEMERAL => Some(hash),
+            _ => None,
+        }
+    }
+
+    let mut pending: Vec<ScannedSubtree<H>> = Vec::new();
+    for (mut subtree, checkpoints) in subtrees {
+        while checkpoints.is_empty() && subtree.root_addr().is_right_child() {
+            let Some((left, ids)) = pending.last() else { break };
+            let addr = subtree.root_addr();
+            if !ids.is_empty() || addr.level() >= SHARD_HEIGHT.into() || left.root_addr() != addr.sibling() {
+                break;
+            }
+            let Some((l, r)) = ephemeral(left).zip(ephemeral(&subtree)) else { break };
+            let shard = Address::above_position(SHARD_HEIGHT.into(), addr.position_range_start());
+            if tree.store().get_shard(shard)?
+                .and_then(|stored| stored.subtree(addr.parent()))
+                .is_some_and(|stored| !stored.root().is_empty())
+            {
+                break;
+            }
+            let parent = H::combine(addr.level(), l, r);
+            pending.pop();
+            subtree = LocatedPrunableTree::from_parts(
+                addr.parent(),
+                Tree::leaf((parent, RetentionFlags::EPHEMERAL)),
+            ).expect("paired subtrees fit their parent");
+        }
+        pending.push((subtree, checkpoints));
+    }
+    Ok(pending)
 }
 
 fn apply_scanned_tree<H: Hashable + Clone + PartialEq, const DEPTH: u8, const SHARD_HEIGHT: u8>(
@@ -152,7 +241,7 @@ fn apply_scanned_tree<H: Hashable + Clone + PartialEq, const DEPTH: u8, const SH
         let root = Address::from_parts(SHARD_HEIGHT.into(), 0);
         tree.insert_tree(LocatedPrunableTree::empty(root), BTreeMap::new())?;
     }
-    for (subtree, checkpoints) in scanned.subtrees {
+    for (subtree, checkpoints) in coalesce_scanned_subtrees(tree, scanned.subtrees)? {
         for height in checkpoints.keys().filter(|height| retained.contains(height)) {
             tree.ensure_retained(*height)?;
         }
@@ -240,54 +329,124 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
             retained.extend(self.ironwood_tree.store().retained_checkpoints()?);
             retained
         };
-        let mut last_scanned_height = None;
-        struct BlockPositions {
-            height: BlockHeight,
-            sapling_start_position: Position,
-            #[cfg(feature = "orchard")]
-            orchard_start_position: Position,
-            #[cfg(feature = "orchard")]
-            ironwood_start_position: Position,
+        let batch_start = blocks[0].height();
+        if blocks.windows(2).any(|pair| pair[1].height() != pair[0].height() + 1) {
+            return Err(Error::NonSequentialBlocks);
         }
-        let start_positions = blocks.first().map(|block| BlockPositions {
-            height: block.height(),
-            sapling_start_position: Position::from(
-                u64::from(block.sapling().final_tree_size())
-                    - u64::try_from(block.sapling().commitments().len()).unwrap(),
-            ),
-            #[cfg(feature = "orchard")]
-            orchard_start_position: Position::from(
-                u64::from(block.orchard().final_tree_size())
-                    - u64::try_from(block.orchard().commitments().len()).unwrap(),
-            ),
-            #[cfg(feature = "orchard")]
-            ironwood_start_position: Position::from(
-                u64::from(block.ironwood().final_tree_size())
-                    - u64::try_from(block.ironwood().commitments().len()).unwrap(),
-            ),
-        });
 
-        let mut sapling_commitments = vec![];
-        let mut sapling_checkpoints = BTreeMap::new();
+        // Keep batch boundaries in deep history and exact pool sizes near the tip.
+        let checkpoints: Vec<_> = blocks
+            .iter()
+            .filter(|block| {
+                let height = block.height();
+                height > checkpoint_floor || height == batch_end || retained.contains(&height)
+            })
+            .collect();
+        let checkpoint_heights = checkpoints.len() + 1; // Include the batch-start frontier.
+
+        // Workers only read the scanned blocks. Keep wallet mutations on the caller
+        // and merge the trees in order once the block writes have succeeded.
+        let mut sapling = None;
         #[cfg(feature = "orchard")]
-        let mut orchard_commitments = vec![];
+        let (mut orchard, mut ironwood) = (None, None);
+        let (note_positions, state_finished) = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| {
+                sapling = Some(build_pool_tree(
+                    &blocks, ScannedBlock::sapling, SAPLING_SHARD_HEIGHT, &checkpoints,
+                ));
+            });
+            #[cfg(feature = "orchard")]
+            {
+                scope.spawn(|_| {
+                    orchard = Some(build_pool_tree(
+                        &blocks, ScannedBlock::orchard, ORCHARD_SHARD_HEIGHT, &checkpoints,
+                    ));
+                });
+                scope.spawn(|_| {
+                    ironwood = Some(build_pool_tree(
+                        &blocks, ScannedBlock::ironwood, ORCHARD_SHARD_HEIGHT, &checkpoints,
+                    ));
+                });
+            }
+            self.store_scanned_blocks(&blocks)
+                .map(|positions| (positions, started.map(|_| Instant::now())))
+        })?;
+
+        let merge_started = started.map(|_| Instant::now());
+        let merge_span = tracing::info_span!(
+            target: SYNC_TIMING_TARGET,
+            "put_blocks_tree_merge",
+            from_height = u32::from(batch_start),
+            end_height_exclusive = u32::from(batch_end + 1),
+            complete = tracing::field::Empty,
+        );
+        let merge_scope = merge_span.enter();
+        let frontier_height = from_state.block_height();
+        apply_scanned_tree(
+            &mut self.sapling_tree,
+            from_state.final_sapling_tree(),
+            frontier_height,
+            &retained,
+            sapling.expect("scoped tree build completed"),
+        )?;
         #[cfg(feature = "orchard")]
-        let mut orchard_checkpoints = BTreeMap::new();
-        #[cfg(feature = "orchard")]
-        let mut ironwood_commitments = vec![];
-        #[cfg(feature = "orchard")]
-        let mut ironwood_checkpoints = BTreeMap::new();
+        {
+            apply_scanned_tree(
+                &mut self.ironwood_tree,
+                from_state.final_ironwood_tree(),
+                frontier_height,
+                &retained,
+                ironwood.expect("scoped tree build completed"),
+            )?;
+            apply_scanned_tree(
+                &mut self.orchard_tree,
+                from_state.final_orchard_tree(),
+                frontier_height,
+                &retained,
+                orchard.expect("scoped tree build completed"),
+            )?;
+        }
+
+        self.scan_complete(
+            Range {
+                start: batch_start,
+                end: batch_end + 1,
+            },
+            &note_positions,
+        )?;
+        merge_span.record("complete", true);
+        drop(merge_scope);
+        drop(blocks);
+
+        if let (Some(started), Some(state_finished), Some(merge_started)) =
+            (started, state_finished, merge_started)
+        {
+            let finished = Instant::now();
+            tracing::info!(
+                target: SYNC_TIMING_TARGET,
+                from_height = u32::from(batch_start),
+                end_height_exclusive = u32::from(batch_end + 1),
+                block_state_ms = state_finished.duration_since(started).as_millis() as u64,
+                subtree_wait_ms = merge_started.duration_since(state_finished).as_millis() as u64,
+                checkpoint_floor = u32::from(checkpoint_floor),
+                checkpoint_heights,
+                merge_and_checkpoint_ms = finished.duration_since(merge_started).as_millis() as u64,
+                total_ms = finished.duration_since(started).as_millis() as u64,
+                "[SYNC PUT BLOCKS TIMING]"
+            );
+        }
+
+        Ok(())
+    }
+
+    fn store_scanned_blocks(
+        &mut self,
+        blocks: &[ScannedBlock<AccountId>],
+    ) -> Result<Vec<(ShieldedPool, Position)>, Error> {
         let mut note_positions = vec![];
-        for block in blocks.into_iter() {
+        for block in blocks {
             let mut transactions = HashMap::new();
             let mut memos = HashMap::new();
-            if last_scanned_height
-                .iter()
-                .any(|prev| block.height() != *prev + 1)
-            {
-                return Err(Error::NonSequentialBlocks);
-            }
-
             for transaction in block.transactions().iter() {
                 let txid = transaction.txid();
 
@@ -445,119 +604,8 @@ impl<P: consensus::Parameters> MemoryWalletDb<P> {
                 None => memory_block,
             };
             self.blocks.insert(block.height(), memory_block);
-            last_scanned_height = Some(block.height());
-
-            // Deep history keeps batch boundaries for recovery. Near the tip, record the
-            // exact state of all pools at each height, even if no commitment was appended.
-            let height = block.height();
-            if height > checkpoint_floor || height == batch_end || retained.contains(&height) {
-                sapling_checkpoints.insert(height, block.sapling().final_tree_size());
-                #[cfg(feature = "orchard")]
-                {
-                    orchard_checkpoints.insert(height, block.orchard().final_tree_size());
-                    ironwood_checkpoints.insert(height, block.ironwood().final_tree_size());
-                }
-            }
-
-            let block_commitments = block.into_commitments();
-            sapling_commitments.extend(block_commitments.sapling.into_iter().map(Some));
-            #[cfg(feature = "orchard")]
-            orchard_commitments.extend(block_commitments.orchard.into_iter().map(Some));
-            #[cfg(feature = "orchard")]
-            ironwood_commitments.extend(block_commitments.ironwood.into_iter().map(Some));
         }
-
-        if let Some((start_positions, last_scanned_height)) =
-            start_positions.zip(last_scanned_height)
-        {
-            let build_started = started.map(|_| Instant::now());
-            let checkpoint_heights = sapling_checkpoints.len() + 1; // Include the batch-start frontier.
-            let sapling = build_scanned_tree(
-                sapling_commitments,
-                start_positions.sapling_start_position,
-                SAPLING_SHARD_HEIGHT,
-                sapling_checkpoints,
-            );
-            #[cfg(feature = "orchard")]
-            let orchard = build_scanned_tree(
-                orchard_commitments,
-                start_positions.orchard_start_position,
-                ORCHARD_SHARD_HEIGHT,
-                orchard_checkpoints,
-            );
-            #[cfg(feature = "orchard")]
-            let ironwood = build_scanned_tree(
-                ironwood_commitments,
-                start_positions.ironwood_start_position,
-                ORCHARD_SHARD_HEIGHT,
-                ironwood_checkpoints,
-            );
-
-            let merge_started = started.map(|_| Instant::now());
-            let merge_span = tracing::info_span!(
-                target: SYNC_TIMING_TARGET,
-                "put_blocks_tree_merge",
-                from_height = u32::from(start_positions.height),
-                end_height_exclusive = u32::from(last_scanned_height + 1),
-                complete = tracing::field::Empty,
-            );
-            let merge_scope = merge_span.enter();
-            let frontier_height = from_state.block_height();
-            apply_scanned_tree(
-                &mut self.sapling_tree,
-                from_state.final_sapling_tree(),
-                frontier_height,
-                &retained,
-                sapling,
-            )?;
-            #[cfg(feature = "orchard")]
-            {
-                apply_scanned_tree(
-                    &mut self.ironwood_tree,
-                    from_state.final_ironwood_tree(),
-                    frontier_height,
-                    &retained,
-                    ironwood,
-                )?;
-                apply_scanned_tree(
-                    &mut self.orchard_tree,
-                    from_state.final_orchard_tree(),
-                    frontier_height,
-                    &retained,
-                    orchard,
-                )?;
-            }
-
-            self.scan_complete(
-                Range {
-                    start: start_positions.height,
-                    end: last_scanned_height + 1,
-                },
-                &note_positions,
-            )?;
-            merge_span.record("complete", true);
-            drop(merge_scope);
-
-            if let (Some(started), Some(build_started), Some(merge_started)) =
-                (started, build_started, merge_started)
-            {
-                let finished = Instant::now();
-                tracing::info!(
-                    target: SYNC_TIMING_TARGET,
-                    from_height = u32::from(start_positions.height),
-                    end_height_exclusive = u32::from(last_scanned_height + 1),
-                    block_state_ms = build_started.duration_since(started).as_millis() as u64,
-                    build_subtrees_ms = merge_started.duration_since(build_started).as_millis() as u64,
-                    checkpoint_floor = u32::from(checkpoint_floor),
-                    checkpoint_heights,
-                    merge_and_checkpoint_ms = finished.duration_since(merge_started).as_millis() as u64,
-                    total_ms = finished.duration_since(started).as_millis() as u64,
-                    "[SYNC PUT BLOCKS TIMING]"
-                );
-            }
-        }
-
-        Ok(())
+        Ok(note_positions)
     }
 }
 
@@ -1859,6 +1907,61 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "orchard")]
+    #[test]
+    fn aligned_subtree_preserves_witnesses_and_checks_the_stored_root() {
+        use orchard::tree::MerkleHashOrchard as Node;
+
+        type TestTree = ShardTree<MemoryShardStore<Node, BlockHeight>, 13, 11>;
+        let leaf = |i: u32| {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&i.to_le_bytes());
+            Node::from_bytes(&bytes).unwrap()
+        };
+        let before = BlockHeight::from_u32(100);
+        let marked = Position::from(1023);
+        let mut initial = Frontier::<Node, 13>::empty();
+        assert!(initial.append_batch(&(0..1023).map(leaf).collect::<Vec<_>>()));
+        let mut expected = initial.clone();
+        expected.append(leaf(1023));
+        let at_note = expected.root();
+        for i in 1024..4097 {
+            expected.append(leaf(i));
+        }
+
+        let apply = |tree: &mut TestTree| {
+            let leaves = (1023..4097)
+                .map(|i| {
+                    let retention = Retention::Checkpoint {
+                        id: before + (i - 1022),
+                        marking: if i == 1023 { Marking::Marked } else { Marking::None },
+                    };
+                    Some((leaf(i), retention))
+                })
+                .collect();
+            let heights = BTreeMap::from([(before + 1, 1024), (before + 3074, 4097)]);
+            let scanned = build_scanned_tree(leaves, marked, 11, heights);
+            apply_scanned_tree(tree, &initial, before, &BTreeSet::new(), scanned)
+        };
+        let mut tree = TestTree::new(MemoryShardStore::empty(), 10);
+        apply(&mut tree).unwrap();
+        let witness = tree.witness_at_checkpoint_id(marked, &(before + 3074)).unwrap().unwrap();
+        assert_eq!(witness.root(leaf(1023)), expected.root());
+        tree.truncate_to_checkpoint(&(before + 1)).unwrap();
+        let witness = tree.witness_at_checkpoint_id(marked, &(before + 1)).unwrap().unwrap();
+        assert_eq!(witness.root(leaf(1023)), at_note);
+
+        let mut conflicting = TestTree::new(MemoryShardStore::empty(), 10);
+        conflicting.insert(Address::from_parts(11.into(), 0), leaf(0)).unwrap();
+        assert!(apply(&mut conflicting).is_err());
+
+        // The next shard is incomplete, so a parent hash alone cannot reveal
+        // the conflict with its stored left child.
+        let mut partial = TestTree::new(MemoryShardStore::empty(), 10);
+        partial.insert(Address::from_parts(10.into(), 2), leaf(0)).unwrap();
+        assert!(apply(&mut partial).is_err());
+    }
+
     #[test]
     fn scanned_checkpoint_window_preserves_notes_and_sparse_anchors() {
         use zcash_client_backend::{
@@ -1964,6 +2067,17 @@ mod tests {
                 assert!(db.ironwood_tree.store().get_checkpoint(&height).unwrap().is_some());
             }
         }
+        let mut snapshot = Vec::new();
+        db.encode(&mut snapshot).unwrap();
+        let mut restored = MemoryWalletDb::decode_new(snapshot.as_slice(), network, 100).unwrap();
+        assert_eq!(restored.truncate_to_height(birthday + 3).unwrap(), birthday + 3);
+        assert!(
+            restored.sapling_tree
+                .witness_at_checkpoint_id(note_position, &(birthday + 3))
+                .unwrap()
+                .is_some()
+        );
+
         assert_eq!(db.truncate_to_height(birthday + 3).unwrap(), birthday + 3);
         assert!(db.get_block_hash(birthday + 4).unwrap().is_none());
         assert!(

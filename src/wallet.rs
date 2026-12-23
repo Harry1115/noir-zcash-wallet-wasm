@@ -76,7 +76,9 @@ use zcash_protocol::memo::MemoBytes;
 use zcash_protocol::value::Zatoshis;
 use zip32::fingerprint::SeedFingerprint;
 
-use zcash_client_backend::data_api::chain::{BlockCache, ChainState, ScanInputs, ScannedBatch, error::Error as ChainError, scan_blocks_from_inputs};
+use zcash_client_backend::data_api::chain::{
+    BlockCache, ChainState, ScanInputs, ScannedBatch, error::Error as ChainError, scan_blocks_from_inputs, scan_downloaded_blocks,
+};
 use zcash_client_memory::{MemBlockCache, MemoryWalletDb, TransparentHistoryRequestKind};
 
 // Measure in the caller so instrumentation does not wrap the sync futures in another future.
@@ -116,6 +118,8 @@ mod confirmations_tests;
 #[cfg(test)]
 mod fee_tests;
 const BATCH_SIZE: u32 = 10000;
+const MAX_HISTORY_BATCH_SIZE: u32 = 40_000;
+const HISTORY_BYTES_PER_WORKER: usize = 3 * 1024 * 1024;
 
 /// How many blocks a re-scan of a caller-chosen range reads in one pass.
 const RESCAN_CHUNK_BLOCKS: u32 = 500;
@@ -1259,10 +1263,18 @@ struct LightwalletdFallback<T> {
     clients: Vec<CompactTxStreamerClient<T>>,
     nu8_rpc_groups: Vec<Vec<usize>>,
     preferred: AtomicUsize,
-    #[cfg(feature = "bonsai")]
-    bonsai_preferred: AtomicUsize,
     transparent_history: Vec<TransparentHistoryEndpoint>,
     transparent_history_preferred: std::sync::Mutex<Option<(usize, Instant)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VerifiedEndpoint(usize);
+
+enum EndpointCheck<C> {
+    Ready(C),
+    #[cfg(feature = "bonsai")]
+    Defer(C),
+    Skip,
 }
 
 #[cfg(feature = "bonsai")]
@@ -1474,6 +1486,10 @@ where
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
     pub async fn send_authorized_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
+        self.send_authorized_transactions_from(txids, None).await
+    }
+
+    pub(crate) async fn send_authorized_transactions_from(&self, txids: &NonEmpty<TxId>, first: Option<VerifiedEndpoint>) -> Result<TransferResult, Error> {
         let (transactions, first_submissions, revision) = {
             let mut db = self.db.write().await;
             let transactions = Self::load_stored_transfer_transactions(&db, txids)?;
@@ -1492,7 +1508,7 @@ where
             }
             (transactions, first_submissions, db.chain_state_revision())
         };
-        let result = self.submit_loaded_transfer_transactions(transactions).await;
+        let result = self.submit_loaded_transfer_transactions(transactions, first).await;
         if !first_submissions.is_empty() {
             let mut db = self.db.write().await;
             if db.chain_state_revision() == revision {
@@ -1541,8 +1557,6 @@ where
                 clients: clients.into_iter().map(CompactTxStreamerClient::new).collect(),
                 nu8_rpc_groups,
                 preferred: AtomicUsize::new(0),
-                #[cfg(feature = "bonsai")]
-                bonsai_preferred: AtomicUsize::new(0),
                 transparent_history_preferred: Default::default(),
             })
         });
@@ -1577,15 +1591,17 @@ where
         CdnFallbackBlockSource::new(self.network, self.compact_block_cdn.clone(), options)
     }
 
-    fn lightwalletd_candidates(&self, preferred: usize) -> impl Iterator<Item = (usize, CompactTxStreamerClient<T>)> {
+    fn lightwalletd_candidates(&self, first: usize, preferred: usize) -> impl Iterator<Item = (usize, CompactTxStreamerClient<T>)> {
         let backups = self.lightwalletd_fallback.as_ref().map_or(&[][..], |fallback| fallback.clients.as_slice());
-        std::iter::once(preferred)
-            .chain((0..=backups.len()).filter(move |&index| index != preferred))
+        std::iter::once(first)
+            .chain((preferred != first).then_some(preferred))
+            .chain((0..=backups.len()).filter(move |&index| index != preferred && index != first))
             .map(move |index| (index, if index == 0 { self.client.clone() } else { backups[index - 1].clone() }))
     }
 
     async fn with_lightwalletd<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>) -> Result<R, Error> {
         self.with_lightwalletd_interruptible(
+            None,
             request,
             #[cfg(target_arch = "wasm32")]
             None,
@@ -1595,40 +1611,83 @@ where
 
     async fn with_lightwalletd_interruptible<R>(
         &self,
+        first: Option<VerifiedEndpoint>,
         mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<R, Error>,
         #[cfg(target_arch = "wasm32")] signal: Option<&web_sys::AbortSignal>,
     ) -> Result<R, Error> {
-        let Some(fallback) = &self.lightwalletd_fallback else {
-            return request(self.client.clone(), 0, false).await;
-        };
-        let preferred = fallback.preferred.load(Ordering::Relaxed);
-        let mut last_error = None;
-        for (index, client) in self.lightwalletd_candidates(preferred) {
-            let retry = index != preferred;
-            if retry && index != 0 {
-                let info = await_sync_stage(
-                    self.check_lightwalletd_network(client.clone()),
-                    #[cfg(target_arch = "wasm32")]
-                    signal,
-                )
-                .await;
-                match info {
-                    Ok(Some(())) => {}
-                    Ok(None) => return Err(tonic::Status::cancelled("Synchronization interrupted").into()),
-                    Err(_) => continue,
-                }
-            }
-            match log_lightwalletd_failure(request(client, index, retry)).await {
-                Err(Error::Grpc(status)) if lightwalletd_can_retry(&status) => last_error = Some(status),
-                result => {
-                    if retry && result.is_ok() {
-                        let _ = fallback.preferred.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
+        self.with_lightwalletd_candidates(
+            first,
+            async |client, index, retry| {
+                if retry && index != 0 {
+                    match await_sync_stage(
+                        self.check_lightwalletd_network(client),
+                        #[cfg(target_arch = "wasm32")]
+                        signal,
+                    )
+                    .await
+                    {
+                        Ok(Some(())) => {}
+                        Ok(None) => return Err(tonic::Status::cancelled("Synchronization interrupted").into()),
+                        Err(_) => return Ok(EndpointCheck::Skip),
                     }
-                    return result;
+                }
+                Ok(EndpointCheck::Ready(()))
+            },
+            lightwalletd_can_retry,
+            async |client, index, retry, ()| request(client, index, retry).await,
+        )
+        .await?
+        .map(|(value, _)| value)
+        .ok_or_else(|| tonic::Status::unavailable("No matching Lightwalletd endpoint").into())
+    }
+
+    // A read may need a verified checkpoint from the same endpoint. Never reuse
+    // that context when a transport error moves the request to another server.
+    async fn with_lightwalletd_candidates<R, C>(
+        &self,
+        first: Option<VerifiedEndpoint>,
+        mut check: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool) -> Result<EndpointCheck<C>, Error>,
+        can_retry: fn(&tonic::Status) -> bool,
+        mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, usize, bool, C) -> Result<R, Error>,
+    ) -> Result<Option<(R, VerifiedEndpoint)>, Error> {
+        let preference = self.lightwalletd_fallback.as_ref().map(|fallback| &fallback.preferred);
+        let preferred = preference.map_or(0, |index| index.load(Ordering::Relaxed));
+        let first = first.map_or(preferred, |endpoint| endpoint.0);
+        let mut candidates = self.lightwalletd_candidates(first, preferred);
+        let mut deferred = std::collections::VecDeque::new();
+        let mut last_error = None;
+        loop {
+            let (index, client, context) = if let Some((index, client)) = candidates.next() {
+                match check(client.clone(), index, index != first).await? {
+                    EndpointCheck::Ready(context) => (index, client, context),
+                    #[cfg(feature = "bonsai")]
+                    EndpointCheck::Defer(context) => {
+                        deferred.push_back((index, client, context));
+                        continue;
+                    }
+                    EndpointCheck::Skip => continue,
+                }
+            } else if let Some(candidate) = deferred.pop_front() {
+                candidate
+            } else {
+                return match last_error {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                };
+            };
+            match log_lightwalletd_failure(request(client, index, index != first, context)).await {
+                Err(Error::Grpc(status)) if can_retry(&status) => last_error = Some(Error::Grpc(status)),
+                Err(error) => return Err(error),
+                Ok(value) => {
+                    if index != first
+                        && let Some(preference) = preference
+                    {
+                        let _ = preference.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
+                    }
+                    return Ok(Some((value, VerifiedEndpoint(index))));
                 }
             }
         }
-        Err(last_error.expect("the preferred Lightwalletd was attempted").into())
     }
 
     async fn lightwalletd_info(&self, mut client: CompactTxStreamerClient<T>) -> Result<service::LightdInfo, Error> {
@@ -1744,7 +1803,9 @@ where
     pub(crate) async fn bonsai_receive_height(&self, receiver_index: u32) -> Result<BlockHeight, Error> {
         // Only the default receiver is independent of prior receiver usage.
         if receiver_index == 0 {
-            self.with_bonsai_anchor(BonsaiAnchor::FirstReceiver, false, async |_, height| Ok(height.into())).await
+            self.with_bonsai_anchor(BonsaiAnchor::FirstReceiver, false, async |_, height| Ok(height.into()))
+                .await
+                .map(|(height, _)| height)
         } else {
             self.bonsai_status().await.height()
         }
@@ -1752,7 +1813,7 @@ where
 
     #[cfg(feature = "bonsai")]
     pub(crate) async fn with_bonsai_read<R>(&self, request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>) -> Result<R, Error> {
-        self.with_bonsai_scanned_read(false, request).await
+        self.with_bonsai_scanned_read(false, request).await.map(|(result, _)| result)
     }
 
     #[cfg(feature = "bonsai")]
@@ -1760,7 +1821,7 @@ where
         &self,
         ironwood: bool,
         request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
-    ) -> Result<R, Error> {
+    ) -> Result<(R, VerifiedEndpoint), Error> {
         let tip = self.db.read().await.chain_height().ok().flatten().ok_or(Error::BonsaiActivationUnknown)?;
         self.with_bonsai_anchor(BonsaiAnchor::Scanned(tip), ironwood, request).await
     }
@@ -1771,29 +1832,26 @@ where
         anchor: BonsaiAnchor,
         ironwood: bool,
         mut request: impl AsyncFnMut(CompactTxStreamerClient<T>, u32) -> Result<R, Error>,
-    ) -> Result<R, Error> {
+    ) -> Result<(R, VerifiedEndpoint), Error> {
         let activation = nu8_activation_height(self.network);
         if let BonsaiAnchor::Scanned(tip) = anchor
             && activation.is_some_and(|height| tip < height)
         {
             return Err(Error::BonsaiInactive);
         }
-        let preference = self.lightwalletd_fallback.as_ref().map(|fallback| &fallback.bonsai_preferred);
-        let preferred = preference.map_or(0, |index| index.load(Ordering::Relaxed));
         let mut failure = Error::BonsaiActivationUnknown;
-        let mut candidates = self.lightwalletd_candidates(preferred);
-        let mut lagging = std::collections::VecDeque::new();
-        loop {
-            let (index, client, height) = if let Some((index, client)) = candidates.next() {
-                let height = match self.check_bonsai_anchor(anchor, client.clone()).await {
+        self.with_lightwalletd_candidates(
+            None,
+            async |client, _, _| {
+                let height = match self.check_bonsai_anchor(anchor, client).await {
                     BonsaiStatus::Ready(height) => height,
                     BonsaiStatus::Inactive => return Err(Error::BonsaiInactive),
-                    BonsaiStatus::Unknown => continue,
+                    BonsaiStatus::Unknown => return Ok(EndpointCheck::Skip),
                     BonsaiStatus::PqUnavailable => {
                         if matches!(failure, Error::BonsaiActivationUnknown) {
                             failure = Error::BonsaiPqUnavailable;
                         }
-                        continue;
+                        return Ok(EndpointCheck::Skip);
                     }
                 };
                 if ironwood
@@ -1801,31 +1859,18 @@ where
                     && height < tip
                 {
                     if height + 1 == tip {
-                        lagging.push_back((index, client, height));
-                    } else if matches!(failure, Error::BonsaiActivationUnknown | Error::BonsaiPqUnavailable) {
-                        failure = Error::IronwoodAnchorUnavailable;
+                        return Ok(EndpointCheck::Defer(height));
                     }
-                    continue;
+                    failure = Error::IronwoodAnchorUnavailable;
+                    return Ok(EndpointCheck::Skip);
                 }
-                (index, client, height)
-            } else if let Some(candidate) = lagging.pop_front() {
-                candidate
-            } else {
-                return Err(failure);
-            };
-            match request(client, height.into()).await {
-                Err(Error::Grpc(status)) if bonsai_read_can_retry(&status) => failure = Error::Grpc(status),
-                result => {
-                    if result.is_ok()
-                        && index != preferred
-                        && let Some(preference) = preference
-                    {
-                        let _ = preference.compare_exchange(preferred, index, Ordering::Relaxed, Ordering::Relaxed);
-                    }
-                    return result;
-                }
-            }
-        }
+                Ok(EndpointCheck::Ready(height))
+            },
+            bonsai_read_can_retry,
+            async |client, _, _, height| request(client, height.into()).await,
+        )
+        .await?
+        .ok_or(failure)
     }
 
     #[cfg(feature = "bonsai")]
@@ -2077,7 +2122,7 @@ where
 
     async fn prepare_historical_batch(
         &self,
-        batch_size: u32,
+        batch_size: Option<u32>,
         optimized: bool,
         journal: bool,
         timings: Option<&mut [f64; 4]>,
@@ -2125,6 +2170,11 @@ where
             return Ok(None);
         };
         let available_end = suggested.block_range().end.min(coverage_end);
+        // Indexed payload size tracks trial decryption work more closely than height.
+        // Keep caller-specified ranges and verification scans on their original limits.
+        let target_bytes =
+            (batch_size.is_none() && suggested.priority() != ScanPriority::Verify).then(|| rayon::current_num_threads().min(8) * HISTORY_BYTES_PER_WORKER);
+        let batch_size = batch_size.unwrap_or(if target_bytes.is_some() { MAX_HISTORY_BATCH_SIZE } else { BATCH_SIZE });
         let range = start..start + (available_end - start).min(batch_size);
         if range.is_empty() {
             return Ok(None);
@@ -2134,12 +2184,13 @@ where
             let roots_started = Instant::now();
             source.load_roots().await.map_err(historical_data_error)?;
             let fetch_started = Instant::now();
-            let prefetch = prefetch.filter(|prefetch| suggested.priority() != ScanPriority::Verify && prefetch.matches(&range, predecessor_hash));
-            let (tree, blocks, initial_frontier) = source.download(range.clone(), prefetch).await.map_err(historical_data_error)?;
+            let prefetch = prefetch.filter(|prefetch| suggested.priority() != ScanPriority::Verify && prefetch.matches(&range, target_bytes, predecessor_hash));
+            let (tree, blocks, initial_frontier) = source.download(range, target_bytes, prefetch).await.map_err(historical_data_error)?;
+            let range = start..start + blocks.len() as u32;
             let next_prefetch = if range.end < available_end && suggested.priority() != ScanPriority::Verify {
                 let next_end = range.end + (available_end - range.end).min(batch_size);
                 let last_hash = blocks.last().expect("download validated a non-empty range").hash();
-                source.start_prefetch(range.end..next_end, last_hash).await
+                source.start_prefetch(range.end..next_end, target_bytes, last_hash).await
             } else {
                 None
             };
@@ -2168,12 +2219,17 @@ where
             };
             let journal_started = Instant::now();
             let journal_data = journal.then(|| encode_sync_journal(&range, &tree, &blocks, Some(&roots))).transpose()?;
-            let count = blocks.len();
             let scan_started = Instant::now();
-            let cache = MemBlockCache::new();
-            cache.insert(blocks).await.unwrap_or_else(|never| match never {});
-            let scanned = scan_blocks_from_inputs::<_, _, _, <W as WalletRead>::Error>(&self.network, &cache, &inputs, &state, count)
-                .map_err(|error| Error::Sync(error.to_string()))?;
+            #[cfg(all(target_arch = "wasm32", feature = "wasm-parallel"))]
+            let mut next_prefetch = next_prefetch;
+            let scanned = scan_downloaded_blocks::<_, _, <W as WalletRead>::Error>(&self.network, blocks, &inputs, &state, async {
+                #[cfg(all(target_arch = "wasm32", feature = "wasm-parallel"))]
+                if let Some(prefetch) = &mut next_prefetch {
+                    prefetch.progress_during_scan().await;
+                }
+            })
+            .await
+            .map_err(|error| Error::Sync(error.to_string()))?;
             if scanned.scanned_range() != range {
                 return Err(Error::Sync("Historical scan did not complete its full range".into()));
             }
@@ -2222,11 +2278,11 @@ where
                 enhance: Duration::ZERO,
             };
             let batch = journal_data.map_or(PreparedSyncBatch::Scanned { rewound: false }, PreparedSyncBatch::Journal);
-            Ok(Some((batch, timing, next_prefetch)))
+            Ok(Some((batch, timing, next_prefetch, range)))
         }
         .await;
         match result {
-            Ok(Some((batch, timing, next_prefetch))) => {
+            Ok(Some((batch, timing, next_prefetch, range))) => {
                 session.refresh_after_history = true;
                 session.prefetch = next_prefetch;
                 if let Some(t) = timings {
@@ -3078,7 +3134,7 @@ where
             let roots = source
                 .roots(&*self.sync_db_read("read_rescan_roots").await, tip)
                 .map_err(historical_data_error)?;
-            let (tree, blocks, _) = source.download(start..end, None).await.map_err(historical_data_error)?;
+            let (tree, blocks, _) = source.download(start..end, None, None).await.map_err(historical_data_error)?;
             let state = tree.to_chain_state()?;
             source.set_predecessor(
                 FrontierUpdate::new(&tree, &blocks)
@@ -3506,8 +3562,17 @@ where
         };
         let mut refresh = refresh;
         if let Some((_, history)) = self.history_config() {
+            // Interruptible batches can use the history byte budget while scanning both key scopes.
+            let adaptive_history = optimized;
+            #[cfg(target_arch = "wasm32")]
+            let adaptive_history = adaptive_history || interruption.is_some();
+            let history_batch_size = if adaptive_history {
+                batch_size
+            } else {
+                Some(batch_size.unwrap_or(BATCH_SIZE))
+            };
             let historical = await_sync_stage(
-                self.prepare_historical_batch(batch_size.unwrap_or(BATCH_SIZE), optimized, mode == SyncMode::Journal, timings.as_deref_mut()),
+                self.prepare_historical_batch(history_batch_size, optimized, mode == SyncMode::Journal, timings.as_deref_mut()),
                 #[cfg(target_arch = "wasm32")]
                 interruption.as_ref().map(|context| context.signal),
             )
@@ -3523,6 +3588,7 @@ where
         }
         let result = self
             .with_lightwalletd_interruptible(
+                None,
                 async |client, _endpoint, switched| {
                     let result = self
                         .prepare_sync_batch_on(
@@ -4313,7 +4379,7 @@ where
         Ok(NonEmpty::from_vec(transactions).expect("txids is non-empty"))
     }
 
-    async fn submit_raw_transaction(&self, transaction: TransactionToSubmit, policy: Option<BroadcastPolicy>) -> SendResult {
+    async fn submit_raw_transaction(&self, transaction: TransactionToSubmit, first: Option<VerifiedEndpoint>, policy: Option<BroadcastPolicy>) -> SendResult {
         let TransactionToSubmit {
             raw,
             requires_zero_indexer,
@@ -4330,11 +4396,11 @@ where
                     let mut client = self.zero_indexer_clients[index].clone();
                     async move { classify_send_response(client.send_transaction(raw).await?.into_inner(), has_pq_inputs) }
                 },
-                |raw| self.submit_to_lightwalletd(raw, has_pq_inputs, policy),
+                |raw| self.submit_to_lightwalletd(raw, has_pq_inputs, first, policy),
             )
             .await
         } else {
-            self.submit_to_lightwalletd(raw, has_pq_inputs, policy).await
+            self.submit_to_lightwalletd(raw, has_pq_inputs, first, policy).await
         }
     }
 
@@ -4349,13 +4415,20 @@ where
         Ok(response)
     }
 
-    async fn submit_to_lightwalletd(&self, raw: service::RawTransaction, has_pq_inputs: bool, policy: Option<BroadcastPolicy>) -> SendResult {
+    async fn submit_to_lightwalletd(
+        &self,
+        raw: service::RawTransaction,
+        has_pq_inputs: bool,
+        first: Option<VerifiedEndpoint>,
+        policy: Option<BroadcastPolicy>,
+    ) -> SendResult {
         if let Some(policy) = policy {
             let fallback = self.lightwalletd_fallback.as_ref();
             let preferred = fallback.map_or(0, |fallback| fallback.preferred.load(Ordering::Relaxed));
+            let first = first.map_or(preferred, |endpoint| endpoint.0);
             let groups = fallback.map_or(&[][..], |fallback| fallback.nu8_rpc_groups.as_slice());
             let mut seen = BTreeSet::new();
-            let (distinct, remaining): (Vec<_>, Vec<_>) = self.lightwalletd_candidates(preferred).partition(|(index, _)| {
+            let (distinct, remaining): (Vec<_>, Vec<_>) = self.lightwalletd_candidates(first, preferred).partition(|(index, _)| {
                 groups
                     .iter()
                     .position(|group| group.contains(index))
@@ -4376,12 +4449,17 @@ where
         }
         let mut uncertain = None;
         let result = self
-            .with_lightwalletd(async |client, _, _| {
-                Self::send_to_lightwalletd(client, raw.clone(), has_pq_inputs).await.map_err(|status| {
-                    uncertain = Some(status.clone());
-                    Error::Grpc(status)
-                })
-            })
+            .with_lightwalletd_interruptible(
+                first,
+                async |client, _, _| {
+                    Self::send_to_lightwalletd(client, raw.clone(), has_pq_inputs).await.map_err(|status| {
+                        uncertain = Some(status.clone());
+                        Error::Grpc(status)
+                    })
+                },
+                #[cfg(target_arch = "wasm32")]
+                None,
+            )
             .await;
         match (result, uncertain) {
             (Ok(response), _) if response.error_code == 0 => Ok(response),
@@ -4390,14 +4468,14 @@ where
         }
     }
 
-    async fn submit_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>) -> Result<TransferResult, Error> {
+    async fn submit_stored_transfer_transactions(&self, txids: &NonEmpty<TxId>, first: Option<VerifiedEndpoint>) -> Result<TransferResult, Error> {
         let transactions = Self::load_stored_transfer_transactions(&*self.db.read().await, txids)?;
-        Ok(self.submit_loaded_transfer_transactions(transactions).await)
+        Ok(self.submit_loaded_transfer_transactions(transactions, first).await)
     }
 
-    async fn submit_loaded_transfer_transactions(&self, transactions: NonEmpty<TransactionToSubmit>) -> TransferResult {
+    async fn submit_loaded_transfer_transactions(&self, transactions: NonEmpty<TransactionToSubmit>, first: Option<VerifiedEndpoint>) -> TransferResult {
         let policy = *self.broadcast_policy.lock().unwrap();
-        submit_transfer_transactions_with(transactions, |transaction| self.submit_raw_transaction(transaction, policy)).await
+        submit_transfer_transactions_with(transactions, |transaction| self.submit_raw_transaction(transaction, first, policy)).await
     }
 
     #[allow(clippy::too_many_arguments)]
