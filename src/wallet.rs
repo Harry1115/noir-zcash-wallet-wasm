@@ -1799,6 +1799,11 @@ where
         }
     }
 
+    #[cfg(all(feature = "bonsai", target_arch = "wasm32"))]
+    pub(crate) async fn bonsai_receive_ready_interruptible(&self, signal: &web_sys::AbortSignal) -> Result<Option<bool>, Error> {
+        sync_download::wait_for(signal, async { Ok(self.bonsai_receive_height(0).await.is_ok()) }).await
+    }
+
     #[cfg(feature = "bonsai")]
     pub(crate) async fn bonsai_receive_height(&self, receiver_index: u32) -> Result<BlockHeight, Error> {
         // Only the default receiver is independent of prior receiver usage.
