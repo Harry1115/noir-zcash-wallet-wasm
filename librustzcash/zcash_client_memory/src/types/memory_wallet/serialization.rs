@@ -519,8 +519,8 @@ impl<P: Parameters> MemoryWalletDb<P> {
                 .map(|proto_nullifier| {
                     let block_height = proto_nullifier.block_height.into();
                     let tx_index = proto_nullifier.tx_index;
-                    let nullifier = read_optional!(proto_nullifier, nullifier)?.try_into()?;
-                    Ok((nullifier, (block_height, tx_index)))
+                    let nullifier = crate::Nullifier::try_from(read_optional!(proto_nullifier, nullifier)?)?;
+                    Ok((nullifier.into(), (block_height, tx_index)))
                 })
                 .collect::<Result<_>>()?,
         );
