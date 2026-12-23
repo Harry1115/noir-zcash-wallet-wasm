@@ -40,6 +40,13 @@ fn conflict(_: impl Sized) -> VotingApiError {
     VotingApiError::new(VotingErrorCode::RecoveryConflict)
 }
 
+fn pir_connection_error(error: zcash_voting::VotingError) -> VotingApiError {
+    VotingApiError::new(match error {
+        zcash_voting::VotingError::InvalidInput { .. } => VotingErrorCode::PirSnapshotMismatch,
+        _ => VotingErrorCode::PirUnavailable,
+    })
+}
+
 fn delegation_rejection_code(body: &[u8]) -> VotingErrorCode {
     #[derive(serde::Deserialize)]
     struct Rejection<'a> {
@@ -1082,14 +1089,20 @@ impl VotingSessionInner {
     where
         F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
     {
+        let round = self.discover_public_round_with(id, fetch, now).await?;
+        self.validate_saved_identity(&round)?;
+        Ok(round)
+    }
+    async fn discover_public_round_with<F>(&self, id: &str, fetch: F, now: impl Fn() -> Result<u64, VotingApiError>) -> Result<TrustedRound, VotingApiError>
+    where
+        F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
+    {
         let id = config::normalize_round_id(id)?;
         if !self.trusted_rounds.borrow().contains_key(&id) {
             let (discovery, rounds) = fetch.await?;
             self.replace_discovery(discovery, rounds);
         }
-        let round = self.cached_round_at(&id, now()?)?;
-        self.validate_saved_identity(&round)?;
-        Ok(round)
+        self.cached_round_at(&id, now()?)
     }
     pub(crate) async fn round_proposals_with<F>(
         &self,
@@ -1101,7 +1114,7 @@ impl VotingSessionInner {
         F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
     {
         let _guard = self.mutation_guard()?;
-        Ok(self.ensure_trusted_round_with(id, fetch, now).await?.proposals)
+        Ok(self.discover_public_round_with(id, fetch, now).await?.proposals)
     }
     pub(crate) async fn check_eligibility_at(&self, id: &str, now: impl Fn() -> Result<u64, VotingApiError>) -> Result<VotingEligibility, VotingApiError> {
         let _guard = self.mutation_guard()?;
@@ -1310,24 +1323,19 @@ impl VotingSessionInner {
     pub(crate) async fn prepare_round(&self, id: &str) -> Result<PreparedVotingRound, VotingApiError> {
         use prost::Message;
         use zcash_voting::proof_executor::ProofExecutor;
-        let mismatch = |_| VotingApiError::new(VotingErrorCode::PirSnapshotMismatch);
         self.prepare_round_with(
             id,
             |round| async move {
                 // This read is public, and releases its client before any wallet access.
+                let height = u32::try_from(round.params.snapshot_height).map_err(|_| VotingApiError::new(VotingErrorCode::SnapshotValidationFailed))?;
                 let tree = self
                     .wallet
-                    .client
-                    .clone()
-                    .get_tree_state(zcash_client_backend::proto::service::BlockId {
-                        height: round.params.snapshot_height,
-                        hash: vec![],
-                    })
+                    .voting_tree_state(height.into())
                     .await
-                    .map_err(|_| VotingApiError::new(VotingErrorCode::PirSnapshotMismatch))?
-                    .into_inner()
+                    .map_err(|_| VotingApiError::new(VotingErrorCode::SnapshotFetchFailed))?
                     .encode_to_vec();
-                zcash_voting::precompute::validate_snapshot_tree_state(&round.params, round.network.network(), &tree).map_err(mismatch)?;
+                zcash_voting::precompute::validate_snapshot_tree_state(&round.params, round.network.network(), &tree)
+                    .map_err(|_| VotingApiError::new(VotingErrorCode::SnapshotValidationFailed))?;
                 let mut client = zcash_voting::pir::OrderedSnapshotPir::connect(
                     round.pir_layout,
                     round.pir_urls.clone(),
@@ -1337,7 +1345,7 @@ impl VotingSessionInner {
                     round.params.snapshot_height,
                 )
                 .await
-                .map_err(mismatch)?;
+                .map_err(pir_connection_error)?;
                 self.cached_round_at(&round.summary.round_id, now_secs()?)?;
                 let eligibility = config::check_eligibility(&self.wallet, self.account_id, &round).await?;
                 self.cached_round_at(&round.summary.round_id, now_secs()?)?;
@@ -1408,12 +1416,21 @@ impl VotingSessionInner {
                 for (index, notes) in bundles.iter().enumerate() {
                     self.cached_round_at(&round.summary.round_id, now_secs()?)?;
                     let client = &mut client;
+                    let unavailable = &Cell::new(false);
                     self.db
                         .precompute_delegation_pir_async(&round.summary.round_id, index as u32, notes, round.network.network(), |nullifiers| async move {
-                            client.fetch_proofs(&nullifiers).await
+                            client.fetch_proofs(&nullifiers).await.inspect_err(|error| {
+                                unavailable.set(matches!(error, zcash_voting::VotingError::Internal { .. }));
+                            })
                         })
                         .await
-                        .map_err(mismatch)?;
+                        .map_err(|_| {
+                            VotingApiError::new(if unavailable.get() {
+                                VotingErrorCode::PirUnavailable
+                            } else {
+                                VotingErrorCode::PirQueryFailed
+                            })
+                        })?;
                 }
                 self.db
                     .advance_round_phase(&round.summary.round_id, zcash_voting::storage::RoundPhase::HotkeyGenerated)
@@ -2346,6 +2363,15 @@ mod tests {
         assert_eq!(builds.get(), 1);
     }
 
+    #[test]
+    fn pir_connection_errors_do_not_expose_transport_details_or_conflate_identity_with_exhaustion() {
+        let exhausted = pir_connection_error(zcash_voting::VotingError::Internal { message: "private".into() });
+        let invalid = pir_connection_error(zcash_voting::VotingError::InvalidInput { message: "private".into() });
+        assert_eq!(exhausted.code, VotingErrorCode::PirUnavailable);
+        assert_eq!(invalid.code, VotingErrorCode::PirSnapshotMismatch);
+        assert!(!exhausted.message.contains("private") && !invalid.message.contains("private"));
+    }
+
     #[tokio::test]
     async fn prepare_round_rejects_before_work_and_releases_the_gate() {
         let (session, _) = session().await;
@@ -2876,6 +2902,8 @@ mod tests {
                     VotingDiscovery {
                         accepted: vec![],
                         rejected: vec![],
+                        history: vec![],
+                        display: vec![],
                         config_fingerprint: "new".into(),
                     },
                     BTreeMap::new(),
@@ -2903,6 +2931,8 @@ mod tests {
         session.trusted_rounds.borrow_mut().clear();
         let rejected = VotingDiscovery {
             accepted: vec![],
+            history: vec![],
+            display: vec![],
             rejected: vec![super::super::types::RejectedRound {
                 round_id: ID.into(),
                 code: VotingErrorCode::RoundUnauthenticated,
@@ -2961,6 +2991,11 @@ mod tests {
     async fn authorization_requires_identity_for_existing_cached_round() {
         let (session, round) = session().await;
         session.db.init_round(zcash_voting::Network::Testnet, &round.params, None).unwrap();
+        assert_eq!(
+            session.round_proposals_with(ID, async { panic!("cached") }, || Ok(1500)).await.unwrap(),
+            round.proposals
+        );
+        assert_eq!(session.round_status_at(ID, 1500).unwrap_err().code, VotingErrorCode::RecoveryConflict);
         let err = session
             .ensure_trusted_round_with(ID, async { panic!("cached round fetched") }, || Ok(1500))
             .await
@@ -3164,7 +3199,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn restored_identity_requires_discovery_and_exact_envelope_match() {
+    async fn restored_identity_survives_catalog_changes_but_not_round_or_service_changes() {
         let (session, round) = session().await;
         let envelope = VotingSessionEnvelope {
             version: 1,
@@ -3177,7 +3212,16 @@ mod tests {
         let restored = open(session.wallet.clone(), session.account_id, Some(&session.export_state().unwrap())).unwrap();
         assert!(restored.cached_round_at(ID, 1500).is_err());
         assert!(restored.validate_saved_identity(&round).is_ok());
-        let mut changed = round.clone();
+        let mut updated = round.clone();
+        updated.config_fingerprint = "ab".repeat(32);
+        updated.config_summary.authenticated_round_set_fingerprint = "cd".repeat(32);
+        restored.trusted_rounds.borrow_mut().insert(ID.into(), updated.clone());
+        restored.ensure_trusted_round_with(ID, async { panic!("cached") }, || Ok(1500)).await.unwrap();
+        restored.round_status_at(ID, 1500).unwrap();
+        let mut changed = updated.clone();
+        changed.config_summary.trusted_key_fingerprint = "ee".repeat(32);
+        assert_eq!(restored.validate_saved_identity(&changed).unwrap_err().code, VotingErrorCode::RecoveryConflict);
+        let mut changed = updated;
         changed.proposals[0].title.push('!');
         assert_eq!(restored.validate_saved_identity(&changed).unwrap_err().code, VotingErrorCode::RecoveryConflict);
         assert_eq!(session.db.round_session_json(ID).unwrap(), Some(serde_json::to_string(&envelope).unwrap()));
