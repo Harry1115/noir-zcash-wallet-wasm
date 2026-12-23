@@ -377,7 +377,14 @@ impl TrustedRound {
     }
 
     pub(crate) fn compare_identity(&self, saved: &AuthenticatedRoundIdentity) -> Result<(), VotingApiError> {
-        if &self.identity() == saved {
+        let mut current = self.identity();
+        // Discovery already authenticated this round. Other rounds can change both catalog hashes.
+        current.config_fingerprint.clone_from(&saved.config_fingerprint);
+        current
+            .config_summary
+            .authenticated_round_set_fingerprint
+            .clone_from(&saved.config_summary.authenticated_round_set_fingerprint);
+        if &current == saved {
             Ok(())
         } else {
             Err(VotingApiError::new(VotingErrorCode::RecoveryConflict))

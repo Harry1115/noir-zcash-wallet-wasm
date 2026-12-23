@@ -1089,14 +1089,20 @@ impl VotingSessionInner {
     where
         F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
     {
+        let round = self.discover_public_round_with(id, fetch, now).await?;
+        self.validate_saved_identity(&round)?;
+        Ok(round)
+    }
+    async fn discover_public_round_with<F>(&self, id: &str, fetch: F, now: impl Fn() -> Result<u64, VotingApiError>) -> Result<TrustedRound, VotingApiError>
+    where
+        F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
+    {
         let id = config::normalize_round_id(id)?;
         if !self.trusted_rounds.borrow().contains_key(&id) {
             let (discovery, rounds) = fetch.await?;
             self.replace_discovery(discovery, rounds);
         }
-        let round = self.cached_round_at(&id, now()?)?;
-        self.validate_saved_identity(&round)?;
-        Ok(round)
+        self.cached_round_at(&id, now()?)
     }
     pub(crate) async fn round_proposals_with<F>(
         &self,
@@ -1108,7 +1114,7 @@ impl VotingSessionInner {
         F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
     {
         let _guard = self.mutation_guard()?;
-        Ok(self.ensure_trusted_round_with(id, fetch, now).await?.proposals)
+        Ok(self.discover_public_round_with(id, fetch, now).await?.proposals)
     }
     pub(crate) async fn check_eligibility_at(&self, id: &str, now: impl Fn() -> Result<u64, VotingApiError>) -> Result<VotingEligibility, VotingApiError> {
         let _guard = self.mutation_guard()?;
@@ -2985,6 +2991,11 @@ mod tests {
     async fn authorization_requires_identity_for_existing_cached_round() {
         let (session, round) = session().await;
         session.db.init_round(zcash_voting::Network::Testnet, &round.params, None).unwrap();
+        assert_eq!(
+            session.round_proposals_with(ID, async { panic!("cached") }, || Ok(1500)).await.unwrap(),
+            round.proposals
+        );
+        assert_eq!(session.round_status_at(ID, 1500).unwrap_err().code, VotingErrorCode::RecoveryConflict);
         let err = session
             .ensure_trusted_round_with(ID, async { panic!("cached round fetched") }, || Ok(1500))
             .await
@@ -3188,7 +3199,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn restored_identity_requires_discovery_and_exact_envelope_match() {
+    async fn restored_identity_survives_catalog_changes_but_not_round_or_service_changes() {
         let (session, round) = session().await;
         let envelope = VotingSessionEnvelope {
             version: 1,
@@ -3201,7 +3212,16 @@ mod tests {
         let restored = open(session.wallet.clone(), session.account_id, Some(&session.export_state().unwrap())).unwrap();
         assert!(restored.cached_round_at(ID, 1500).is_err());
         assert!(restored.validate_saved_identity(&round).is_ok());
-        let mut changed = round.clone();
+        let mut updated = round.clone();
+        updated.config_fingerprint = "ab".repeat(32);
+        updated.config_summary.authenticated_round_set_fingerprint = "cd".repeat(32);
+        restored.trusted_rounds.borrow_mut().insert(ID.into(), updated.clone());
+        restored.ensure_trusted_round_with(ID, async { panic!("cached") }, || Ok(1500)).await.unwrap();
+        restored.round_status_at(ID, 1500).unwrap();
+        let mut changed = updated.clone();
+        changed.config_summary.trusted_key_fingerprint = "ee".repeat(32);
+        assert_eq!(restored.validate_saved_identity(&changed).unwrap_err().code, VotingErrorCode::RecoveryConflict);
+        let mut changed = updated;
         changed.proposals[0].title.push('!');
         assert_eq!(restored.validate_saved_identity(&changed).unwrap_err().code, VotingErrorCode::RecoveryConflict);
         assert_eq!(session.db.round_session_json(ID).unwrap(), Some(serde_json::to_string(&envelope).unwrap()));
