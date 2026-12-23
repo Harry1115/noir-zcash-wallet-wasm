@@ -130,6 +130,7 @@ impl VotingSessionInner {
         id: &str,
         usk: zcash_keys::keys::UnifiedSpendingKey,
         fingerprint: zip32::fingerprint::SeedFingerprint,
+        mut retry_rejected: bool,
         transport: &impl zcash_voting::platform::HttpTransport,
         authenticate: impl Fn() -> A,
         mut build: impl FnMut(TrustedRound, u32) -> B,
@@ -168,6 +169,10 @@ impl VotingSessionInner {
                 _ => unreachable!(),
             };
             let mut attempt = self.db.delegation_submission(&id, bundle).map_err(conflict)?;
+            let retry = std::mem::take(&mut retry_rejected);
+            if retry && !attempt.as_ref().is_some_and(|attempt| attempt.outcome == DelegationOutcome::Rejected) {
+                return Err(conflict(()));
+            }
             if attempt.is_none() {
                 if matches!(step, NextStep::AdvanceDelegation { .. } | NextStep::AdvanceImportedDelegation { .. }) {
                     return Err(conflict(()));
@@ -180,16 +185,20 @@ impl VotingSessionInner {
             }
             let attempt = attempt.ok_or_else(|| conflict(()))?;
             let canonical = attempt.canonical;
-            if attempt.outcome == DelegationOutcome::Rejected {
+            if attempt.outcome == DelegationOutcome::Rejected && !retry {
                 checkpoint().await.map_err(|_| VotingApiError::new(VotingErrorCode::SubmissionUnknown))?;
                 return Err(VotingApiError::new(VotingErrorCode::SubmissionRejected));
             }
-            if attempt.outcome == DelegationOutcome::Prepared {
+            if attempt.outcome == DelegationOutcome::Prepared || retry {
                 checkpoint().await?;
                 let round = authenticate().await?;
                 self.validate_delegation_round(&id, &round, now()?)?;
                 let base = round.vote_server_urls.first().ok_or_else(|| conflict(()))?;
-                self.db.mark_delegation_dispatching(&id, bundle).map_err(conflict)?;
+                if retry {
+                    self.db.retry_rejected_delegation(&id, bundle, canonical.tx_hash()).map_err(conflict)?;
+                } else {
+                    self.db.mark_delegation_dispatching(&id, bundle).map_err(conflict)?;
+                }
                 // From this checkpoint onward cancellation can only recover by lookup.
                 checkpoint().await.map_err(|_| VotingApiError::new(VotingErrorCode::SubmissionUnknown))?;
                 self.validate_delegation_round(&id, &round, now()?)?;
@@ -263,11 +272,13 @@ impl VotingSessionInner {
         id: &str,
         usk: zcash_keys::keys::UnifiedSpendingKey,
         fingerprint: zip32::fingerprint::SeedFingerprint,
+        retry_rejected: bool,
     ) -> Result<VotingActionResult, VotingApiError> {
         self.submit_delegation_with(
             id,
             usk.clone(),
             fingerprint,
+            retry_rejected,
             &self.transport,
             || self.ensure_trusted_round(id),
             |round, bundle| self.build_delegation(round, bundle, usk.clone(), fingerprint),
@@ -1673,6 +1684,7 @@ mod tests {
                     ID,
                     usk.clone(),
                     fingerprint,
+                    false,
                     &chain,
                     || std::future::ready(Ok(round.clone())),
                     |_, bundle| {
@@ -1724,6 +1736,7 @@ mod tests {
                     ID,
                     usk.clone(),
                     fingerprint,
+                    false,
                     &chain,
                     || std::future::ready(Ok(round.clone())),
                     |_, bundle| {
@@ -1984,6 +1997,7 @@ mod tests {
                         ID,
                         usk.clone(),
                         fingerprint,
+                        false,
                         &transport,
                         || {
                             authentication.set(authentication.get() + 1);
@@ -2058,6 +2072,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2090,7 +2105,7 @@ mod tests {
             let chain = ChainRejection(serde_json::to_vec(&response).unwrap());
             let attempt = open(session.wallet.clone(), session.account_id, Some(&prepared_bytes)).unwrap();
             let result = attempt
-                .submit_delegation_with(ID, usk.clone(), fingerprint, &chain, authenticate, build, || async { Ok(()) }, || Ok(1500))
+                .submit_delegation_with(ID, usk.clone(), fingerprint, false, &chain, authenticate, build, || async { Ok(()) }, || Ok(1500))
                 .await
                 .unwrap_err();
             assert_eq!(result.code, expected);
@@ -2123,7 +2138,7 @@ mod tests {
         };
         assert_eq!(
             rejected
-                .submit_delegation_with(ID, usk.clone(), fingerprint, &RejectedTransport, authenticate, build, fail_result, || Ok(1500))
+                .submit_delegation_with(ID, usk.clone(), fingerprint, false, &RejectedTransport, authenticate, build, fail_result, || Ok(1500))
                 .await
                 .unwrap_err()
                 .code,
@@ -2131,7 +2146,7 @@ mod tests {
         );
         assert_eq!(
             rejected
-                .submit_delegation_with(ID, usk.clone(), fingerprint, &RejectedTransport, authenticate, build, fail_result, || Ok(1500))
+                .submit_delegation_with(ID, usk.clone(), fingerprint, false, &RejectedTransport, authenticate, build, fail_result, || Ok(1500))
                 .await
                 .unwrap_err()
                 .code,
@@ -2139,6 +2154,24 @@ mod tests {
         );
         // The retry first acknowledges the rejected outcome before planning again.
         assert_eq!(checkpoints.get(), 5);
+        let restored = open(session.wallet.clone(), session.account_id, Some(&rejected.export_state().unwrap())).unwrap();
+        let retry = || {
+            restored.submit_delegation_with(ID, usk.clone(), fingerprint, true, &transport, authenticate, build, || async { Ok(()) }, || Ok(1500))
+        };
+        assert_eq!(retry().await.unwrap_err().code, VotingErrorCode::SubmissionUnknown);
+        assert_eq!(retry().await.unwrap_err().code, VotingErrorCode::RecoveryConflict);
+        rejected.db.set_ballot_intent(ID, 1, zcash_voting::session::Decision::Choice(0), 2).unwrap();
+        let blocked = rejected
+            .submit_delegation_with(ID, usk.clone(), fingerprint, true, &transport, authenticate, build, || async { Ok(()) }, || Ok(1500))
+            .await
+            .unwrap_err();
+        assert_eq!(blocked.code, VotingErrorCode::RecoveryConflict);
+        assert_eq!(rejected.db.ballot_intents(ID).unwrap().len(), 1);
+        let requests = std::mem::take(&mut *transport.0.lock().unwrap());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].body, canonical.json_bytes());
+        assert_eq!(builds.get(), 1);
         struct PendingPost(Mutex<Vec<String>>);
         impl HttpTransport for PendingPost {
             fn execute(&self, request: OwnedHttpRequest) -> TransportFuture {
@@ -2162,6 +2195,7 @@ mod tests {
             ID,
             usk.clone(),
             fingerprint,
+            false,
             &pending_post,
             authenticate,
             build,
@@ -2178,6 +2212,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &pending_post,
                 authenticate,
                 build,
@@ -2198,7 +2233,7 @@ mod tests {
                 Ok(())
             };
             let mut operation =
-                Box::pin(cancelled.submit_delegation_with(ID, usk.clone(), fingerprint, &transport, authenticate, build, checkpoint, || Ok(1500)));
+                Box::pin(cancelled.submit_delegation_with(ID, usk.clone(), fingerprint, false, &transport, authenticate, build, checkpoint, || Ok(1500)));
             assert!(poll!(operation.as_mut()).is_pending());
             assert!(cancelled.mutation_guard().is_err());
             drop(operation);
@@ -2210,6 +2245,7 @@ mod tests {
                         ID,
                         usk.clone(),
                         fingerprint,
+                        false,
                         &transport,
                         || async { panic!("pending persistence must precede authentication") },
                         |_, _| async { panic!("pending persistence must precede proving") },
@@ -2229,6 +2265,7 @@ mod tests {
                         ID,
                         usk.clone(),
                         fingerprint,
+                        false,
                         &transport,
                         authenticate,
                         build,
@@ -2249,6 +2286,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2270,6 +2308,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2288,6 +2327,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2304,6 +2344,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2348,6 +2389,7 @@ mod tests {
                     ID,
                     usk.clone(),
                     fingerprint,
+                    false,
                     &chain,
                     authenticate,
                     build,
@@ -2642,6 +2684,7 @@ mod tests {
                     ID,
                     testnet_usk,
                     fingerprint,
+                    false,
                     &NoNetwork,
                     || {
                         authentications.set(authentications.get() + 1);

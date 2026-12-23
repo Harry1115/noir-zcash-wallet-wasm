@@ -132,6 +132,7 @@ impl WebVotingSession {
         round_id: String,
         usk: super::keys::UnifiedSpendingKey,
         seed_fingerprint: super::keys::SeedFingerprint,
+        retry_rejected: Option<bool>,
     ) -> Result<JsValue, JsValue> {
         let (usk, network, index, key_fingerprint) = usk.into_voting_parts();
         let fingerprint: zip32::fingerprint::SeedFingerprint = seed_fingerprint.into();
@@ -142,7 +143,7 @@ impl WebVotingSession {
         if u32::from(index) != account.account_index || key_fingerprint != Some(fingerprint) {
             return Err(VotingApiError::new(VotingErrorCode::RecoveryConflict).into());
         }
-        value(&self.inner.submit_delegation(&round_id, usk, fingerprint).await?)
+        value(&self.inner.submit_delegation(&round_id, usk, fingerprint, retry_rejected.unwrap_or(false)).await?)
     }
 
     #[wasm_bindgen(js_name = submitBallot)]
