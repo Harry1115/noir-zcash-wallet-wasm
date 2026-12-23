@@ -365,7 +365,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn round_list_failover_is_ordered_bounded_and_filters_history() {
+    async fn round_list_failover_keeps_active_rounds_when_history_overlaps() {
         let mut doc: Value = serde_json::from_slice(DYNAMIC).unwrap();
         doc["vote_servers"]
             .as_array_mut()

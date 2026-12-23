@@ -200,13 +200,8 @@ async fn mainnet_prepare_delegation_ballot_confirmation_and_reload_stay_bound() 
             .all(|request| fixture_url(&fixture.round.vote_server_urls, &request.url))
     );
     let helper_requests = transport.helper_requests.lock().unwrap();
-    let deliveries = helper_requests.iter().filter(|request| request.url.ends_with("/shares")).count();
-    let confirmations = helper_requests.iter().filter(|request| request.url.contains("/share-status/")).count();
-    eprintln!(
-        "Partial ballot: {} proof input, {deliveries} share posts, {confirmations} share confirmations",
-        proof_inputs.get()
-    );
-    assert!(deliveries > 0 && confirmations > 0);
+    assert!(helper_requests.iter().any(|request| request.url.ends_with("/shares")));
+    assert!(helper_requests.iter().any(|request| request.url.contains("/share-status/")));
     assert!(helper_requests.iter().all(|request| fixture_url(&fixture.round.vote_server_urls, &request.url)));
 
     let exported = durable.lock().unwrap().clone();
