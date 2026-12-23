@@ -17,6 +17,35 @@ use zcash_client_backend::{
 };
 use zcash_protocol::consensus::BlockHeight;
 
+// Convert repeated protobuf messages in small batches, then build each sorted
+// index in bulk. Keep only typed entries between batches, including across
+// non-contiguous occurrences of the same protobuf field.
+#[derive(Default)]
+struct SnapshotHistory {
+    blocks: Vec<(BlockHeight, MemoryWalletBlock)>,
+    nullifiers: Vec<(crate::NullifierKey, (BlockHeight, u32))>,
+    tx_locator: Vec<((BlockHeight, u32), TxId)>,
+}
+
+impl SnapshotHistory {
+    fn drain(&mut self, snapshot: &mut proto::MemoryWallet) -> Result<()> {
+        for block in snapshot.blocks.drain(..) {
+            self.blocks.push((block.height.into(), block.try_into()?));
+        }
+        for record in snapshot.nullifiers.drain(..) {
+            let nf = crate::Nullifier::try_from(read_optional!(record, nullifier)?)?;
+            self.nullifiers
+                .push((nf.into(), (record.block_height.into(), record.tx_index)));
+        }
+        for record in snapshot.tx_locator.drain(..) {
+            let tx_id = read_optional!(record, tx_id)?.try_into()?;
+            self.tx_locator
+                .push(((record.block_height.into(), record.tx_index), tx_id));
+        }
+        Ok(())
+    }
+}
+
 impl<P: Parameters> MemoryWalletDb<P> {
     /// Returns the encoded protobuf size of this memory wallet db.
     ///
@@ -55,16 +84,7 @@ impl<P: Parameters> MemoryWalletDb<P> {
             );
         }
 
-        for (nullifier, (height, tx_index)) in &self.nullifiers.0 {
-            len += message::encoded_len(
-                7,
-                &proto::NullifierRecord {
-                    block_height: (*height).into(),
-                    tx_index: *tx_index,
-                    nullifier: Some((*nullifier).into()),
-                },
-            );
-        }
+        self.for_each_nullifier(|record| len += message::encoded_len(7, record));
 
         for (id, note) in &self.sent_notes.0 {
             len += message::encoded_len(
@@ -76,16 +96,7 @@ impl<P: Parameters> MemoryWalletDb<P> {
             );
         }
 
-        for ((height, tx_index), txid) in &self.tx_locator.0 {
-            len += message::encoded_len(
-                9,
-                &proto::TxLocatorRecord {
-                    block_height: (*height).into(),
-                    tx_index: *tx_index,
-                    tx_id: Some((*txid).into()),
-                },
-            );
-        }
+        self.for_each_tx_locator(|record| len += message::encoded_len(9, record));
 
         for r in self.scan_queue.iter() {
             len += message::encoded_len(10, &proto::ScanQueueRecord::from(*r));
@@ -211,17 +222,7 @@ impl<P: Parameters> MemoryWalletDb<P> {
             );
         }
 
-        for (nullifier, (height, tx_index)) in &self.nullifiers.0 {
-            message::encode(
-                7,
-                &proto::NullifierRecord {
-                    block_height: (*height).into(),
-                    tx_index: *tx_index,
-                    nullifier: Some((*nullifier).into()),
-                },
-                buf,
-            );
-        }
+        self.for_each_nullifier(|record| message::encode(7, record, buf));
 
         for (id, note) in &self.sent_notes.0 {
             message::encode(
@@ -234,17 +235,7 @@ impl<P: Parameters> MemoryWalletDb<P> {
             );
         }
 
-        for ((height, tx_index), txid) in &self.tx_locator.0 {
-            message::encode(
-                9,
-                &proto::TxLocatorRecord {
-                    block_height: (*height).into(),
-                    tx_index: *tx_index,
-                    tx_id: Some((*txid).into()),
-                },
-                buf,
-            );
-        }
+        self.for_each_tx_locator(|record| message::encode(9, record, buf));
 
         for r in self.scan_queue.iter() {
             message::encode(10, &proto::ScanQueueRecord::from(*r), buf);
@@ -368,6 +359,29 @@ impl<P: Parameters> MemoryWalletDb<P> {
         Ok(())
     }
 
+    // Reuse the nested byte buffers across records for both sizing and encoding.
+    fn for_each_nullifier(&self, mut visit: impl FnMut(&proto::NullifierRecord)) {
+        let mut record = proto::NullifierRecord::default();
+        for (key, (height, index)) in &self.nullifiers.0 {
+            record.block_height = (*height).into();
+            record.tx_index = *index;
+            key.write_proto(record.nullifier.get_or_insert_default());
+            visit(&record);
+        }
+    }
+
+    fn for_each_tx_locator(&self, mut visit: impl FnMut(&proto::TxLocatorRecord)) {
+        let mut record = proto::TxLocatorRecord::default();
+        for ((height, index), txid) in &self.tx_locator.0 {
+            record.block_height = (*height).into();
+            record.tx_index = *index;
+            let hash = &mut record.tx_id.get_or_insert_default().hash;
+            hash.clear();
+            hash.extend_from_slice(txid.as_ref());
+            visit(&record);
+        }
+    }
+
     fn proto_accounts(&self) -> proto::Accounts {
         proto::Accounts {
             accounts: self
@@ -423,10 +437,23 @@ impl<P: Parameters> MemoryWalletDb<P> {
         Ok(())
     }
 
-    /// Create a mew memory wallet db from a protobuf encoded byte buffer with version awareness
-    pub fn decode_new<B: Buf>(buf: B, params: P, max_checkpoints: usize) -> Result<Self> {
-        let proto_wallet = proto::MemoryWallet::decode(buf)?;
-        Self::new_from_proto(proto_wallet, params, max_checkpoints)
+    /// Decode a wallet without retaining the full protobuf history.
+    pub fn decode_new<B: Buf>(mut buf: B, params: P, max_checkpoints: usize) -> Result<Self> {
+        const HISTORY_BATCH: usize = 4096;
+        let mut history = SnapshotHistory::default();
+        let mut snapshot = proto::MemoryWallet::default();
+        let ctx = encoding::DecodeContext::default();
+        while buf.has_remaining() {
+            let (tag, wire_type) = encoding::decode_key(&mut buf)?;
+            snapshot.merge_field(tag, wire_type, &mut buf, ctx.clone())?;
+            if snapshot.version == 1
+                && snapshot.blocks.len() + snapshot.nullifiers.len() + snapshot.tx_locator.len()
+                    >= HISTORY_BATCH
+            {
+                history.drain(&mut snapshot)?;
+            }
+        }
+        Self::finish_restore(snapshot, history, params, max_checkpoints)
     }
 
     /// Build a memory wallet db from protobuf type with version awareness
@@ -435,22 +462,28 @@ impl<P: Parameters> MemoryWalletDb<P> {
         params: P,
         max_checkpoints: usize,
     ) -> Result<Self> {
-        match proto_wallet.version {
-            1 => Self::new_from_proto_v1(proto_wallet, params, max_checkpoints),
-            _ => Err(Error::UnsupportedProtoVersion(1, proto_wallet.version)),
-        }
+        Self::finish_restore(
+            proto_wallet,
+            SnapshotHistory::default(),
+            params,
+            max_checkpoints,
+        )
     }
 
-    fn new_from_proto_v1(
-        proto_wallet: proto::MemoryWallet,
+    fn finish_restore(
+        mut proto_wallet: proto::MemoryWallet,
+        mut history: SnapshotHistory,
         params: P,
         max_checkpoints: usize,
     ) -> Result<Self> {
         if proto_wallet.version != 1 {
             return Err(Error::UnsupportedProtoVersion(1, proto_wallet.version));
         }
-
-        let mut wallet = MemoryWalletDb::new(params, max_checkpoints);
+        history.drain(&mut proto_wallet)?;
+        let mut wallet = Self::new(params, max_checkpoints);
+        wallet.blocks = history.blocks.into_iter().collect();
+        wallet.nullifiers = NullifierMap(history.nullifiers.into_iter().collect());
+        wallet.tx_locator = TxLocatorMap(history.tx_locator.into_iter().collect());
 
         wallet.accounts = {
             let proto_accounts = read_optional!(proto_wallet, accounts)?;
@@ -468,17 +501,6 @@ impl<P: Parameters> MemoryWalletDb<P> {
                 nonce: proto_accounts.account_nonce,
             })
         }?;
-
-        wallet.blocks = proto_wallet
-            .blocks
-            .into_iter()
-            .map(|proto_block| {
-                Ok((
-                    proto_block.height.into(),
-                    MemoryWalletBlock::try_from(proto_block)?,
-                ))
-            })
-            .collect::<Result<_>>()?;
 
         wallet.tx_table = TransactionTable(
             proto_wallet
@@ -512,19 +534,6 @@ impl<P: Parameters> MemoryWalletDb<P> {
                 .collect::<Result<_>>()?,
         );
 
-        wallet.nullifiers = NullifierMap(
-            proto_wallet
-                .nullifiers
-                .into_iter()
-                .map(|proto_nullifier| {
-                    let block_height = proto_nullifier.block_height.into();
-                    let tx_index = proto_nullifier.tx_index;
-                    let nullifier = read_optional!(proto_nullifier, nullifier)?.try_into()?;
-                    Ok((nullifier, (block_height, tx_index)))
-                })
-                .collect::<Result<_>>()?,
-        );
-
         wallet.sent_notes = SentNoteTable(
             proto_wallet
                 .sent_notes
@@ -533,19 +542,6 @@ impl<P: Parameters> MemoryWalletDb<P> {
                     let sent_note_id = read_optional!(proto_sent_note, sent_note_id)?;
                     let sent_note = read_optional!(proto_sent_note, sent_note)?;
                     Ok((sent_note_id.try_into()?, SentNote::try_from(sent_note)?))
-                })
-                .collect::<Result<_>>()?,
-        );
-
-        wallet.tx_locator = TxLocatorMap(
-            proto_wallet
-                .tx_locator
-                .into_iter()
-                .map(|proto_locator| {
-                    let block_height = proto_locator.block_height.into();
-                    let tx_index = proto_locator.tx_index;
-                    let tx_id = read_optional!(proto_locator, tx_id)?.try_into()?;
-                    Ok(((block_height, tx_index), tx_id))
                 })
                 .collect::<Result<_>>()?,
         );

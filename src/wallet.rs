@@ -934,34 +934,46 @@ where
     T::ResponseBody: Body<Data = Bytes> + Send + 'static,
     <T::ResponseBody as Body>::Error: Into<StdError> + Send,
 {
+    use futures_util::FutureExt;
     use zcash_client_backend::proto::service::BlockId;
 
-    let tree_state = time_sync_stage!("regular", "tree_state", fetch_tree_state(&mut client, network, range.start - 1, timeout).await)?;
-    let chain_state = tree_state
-        .to_chain_state()
-        .map_err(|error| Error::Generic(format!("Failed to parse ChainState: {error}")))?;
-    let blocks = time_sync_stage!(
-        "regular",
-        "block_range",
-        block_source
-            .get_block_range(
-                &mut client,
-                service::BlockRange {
-                    start: Some(BlockId {
-                        height: range.start.into(),
-                        ..Default::default()
-                    }),
-                    end: Some(BlockId {
-                        height: (range.end - 1).into(),
-                        ..Default::default()
-                    }),
-                    pool_types: vec![],
-                },
-                Some(chain_state.block_hash()),
-            )
-            .await
-            .map_err(Error::from)
-    )?;
+    let mut tree_client = client.clone();
+    let (send_hash, hash) = tokio::sync::oneshot::channel();
+    let tree = async {
+        let height = range.start - 1;
+        let tree_state = time_sync_stage!("regular", "tree_state", fetch_tree_state(&mut tree_client, network, height, timeout).await)?;
+        if tree_state.height != u64::from(height) {
+            return Err(Error::Grpc(tonic::Status::unavailable("Unexpected tree state height")));
+        }
+        let chain_state = tree_state
+            .to_chain_state()
+            .map_err(|error| Error::Generic(format!("Failed to parse ChainState: {error}")))?;
+        let _ = send_hash.send(chain_state.block_hash());
+        Ok((tree_state, chain_state))
+    };
+    let request = service::BlockRange {
+        start: Some(BlockId {
+            height: range.start.into(),
+            ..Default::default()
+        }),
+        end: Some(BlockId {
+            height: (range.end - 1).into(),
+            ..Default::default()
+        }),
+        pool_types: vec![],
+    };
+    // Fetch immediately, but require the same anchor for every validation and retry.
+    let anchor = hash
+        .map(|result| result.map(Some).map_err(|_| tonic::Status::cancelled("Tree state request cancelled")))
+        .shared();
+    let download = async {
+        time_sync_stage!(
+            "regular",
+            "block_range",
+            block_source.fetch_range(&mut client, request, anchor).await.map_err(Error::from)
+        )
+    };
+    let ((tree_state, chain_state), blocks) = futures_util::try_join!(tree, download)?;
     Ok(SyncBatchDownload {
         tree_state,
         chain_state,
@@ -4650,6 +4662,51 @@ mod tests {
         transparent_tx.write(&mut transparent_bytes).unwrap();
         let parsed_transparent = super::Transaction::read(transparent_bytes.as_slice(), zcash_protocol::consensus::BranchId::Nu5).unwrap();
         assert!(!super::requires_zero_indexer(&parsed_transparent));
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_spends_across_interleaved_history_records() {
+        use prost::Message;
+        use zcash_client_memory::proto::memwallet as proto;
+
+        let network = Network::MainNetwork;
+        let mut snapshot = proto::MemoryWallet::from(&super::MemoryWalletDb::new(network, 100));
+        for index in 0..4200u32 {
+            let mut hash = vec![0; 32];
+            hash[..4].copy_from_slice(&index.to_le_bytes());
+            snapshot.nullifiers.push(proto::NullifierRecord {
+                nullifier: Some(proto::Nullifier {
+                    protocol: proto::ShieldedProtocol::Orchard.into(),
+                    nullifier: hash.clone(),
+                }),
+                block_height: 3_000_000,
+                tx_index: index,
+            });
+            snapshot.tx_locator.push(proto::TxLocatorRecord {
+                tx_id: Some(proto::TxId { hash }),
+                block_height: 3_000_000,
+                tx_index: index,
+            });
+        }
+
+        let canonical = snapshot.encode_to_vec();
+        let mut tail = proto::MemoryWallet {
+            nullifiers: snapshot.nullifiers.split_off(3000),
+            tx_locator: snapshot.tx_locator.split_off(3000),
+            ..Default::default()
+        };
+        let mut bytes = snapshot.encode_to_vec();
+        tail.encode(&mut bytes).unwrap();
+        let db = super::MemoryWalletDb::decode_new(bytes.as_slice(), network, 100).unwrap();
+        let mut exported = Vec::new();
+        db.encode_chunked(|chunk| exported.extend_from_slice(chunk)).unwrap();
+        assert_eq!(db.encoded_len().unwrap(), canonical.len());
+        assert!(exported == canonical);
+
+        tail.tx_locator.last_mut().unwrap().tx_id = None;
+        let mut damaged = snapshot.encode_to_vec();
+        tail.encode(&mut damaged).unwrap();
+        assert!(super::MemoryWalletDb::decode_new(damaged.as_slice(), network, 100).is_err());
     }
 
     #[test]

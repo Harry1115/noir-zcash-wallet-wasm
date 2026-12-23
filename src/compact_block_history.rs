@@ -1,5 +1,8 @@
 use super::*;
-use futures_util::future::{AbortHandle, Abortable, MaybeDone, maybe_done};
+use futures_util::{
+    TryStreamExt as _,
+    future::{AbortHandle, Abortable, MaybeDone, maybe_done},
+};
 use incrementalmerkletree::{
     Address, Hashable, Level, Position, Source,
     frontier::{CommitmentTree, Frontier},
@@ -158,11 +161,13 @@ impl HistoricalSource {
             let mut roots = [vec![], vec![], vec![]];
             let manifest = self.source.manifest.as_ref().expect("manifest was loaded");
             let directories = manifest.subtree_roots.as_ref().expect("history manifest has root directories");
-            for (directory, roots) in directories.iter().zip(&mut roots) {
+            let source = &*self;
+            let concurrency = source.source.config.as_ref().unwrap().max_concurrent_chunk_requests;
+            let downloads = directories.iter().zip(&mut roots).map(|(directory, roots)| async move {
                 let Some(directory) = directory else {
-                    continue;
+                    return Ok(());
                 };
-                let bytes = self.object(directory, MAX_ROOT_DIRECTORY_BYTES).await?;
+                let bytes = source.object(directory, MAX_ROOT_DIRECTORY_BYTES).await?;
                 let pages: Vec<RootPage> = serde_json::from_slice(&bytes).map_err(|error| invalid(error.to_string()))?;
                 if pages.is_empty() || pages.len() > MAX_SUBTREE_ROOTS / ROOTS_PER_PAGE {
                     return Err(invalid("invalid subtree root directory length"));
@@ -176,7 +181,7 @@ impl HistoricalSource {
                     {
                         return Err(invalid("invalid subtree root page range"));
                     }
-                    let bytes = self.object(&page.object, MAX_ROOTS_BYTES).await?;
+                    let bytes = source.object(&page.object, MAX_ROOTS_BYTES).await?;
                     let list = RootList::decode(bytes.as_slice()).map_err(|error| invalid(error.to_string()))?;
                     if list.roots.len() != page.count as usize {
                         return Err(invalid("history subtree root count mismatch"));
@@ -194,7 +199,9 @@ impl HistoricalSource {
                         roots.push(root);
                     }
                 }
-            }
+                Ok(())
+            });
+            stream::iter(downloads).buffer_unordered(concurrency).try_collect::<()>().await?;
             self.roots = Some(roots);
         }
         Ok(())

@@ -188,7 +188,7 @@ export interface ConfirmationsPolicy {
 export interface CompactBlockCdnOptions {
     /** Dataset root. WASM appends /{network}/shielded-default/manifest.json. */
     baseUrl: string;
-    /** Per-request timeout. Defaults to 30000. */
+    /** Timeout for response headers and body, applied separately. Defaults to 10000 ms. */
     requestTimeoutMs?: number;
     /** Maximum decompressed chunk size. Defaults to 128 MiB. */
     maxChunkBytes?: number;
