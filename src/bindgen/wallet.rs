@@ -1366,6 +1366,11 @@ impl WebWallet {
         self.inner.bonsai_receive_height(0).await.is_ok()
     }
 
+    #[cfg(all(feature = "bonsai", target_arch = "wasm32"))]
+    pub async fn bonsai_receive_ready_interruptible(&self, signal: &web_sys::AbortSignal) -> Result<Option<bool>, Error> {
+        self.inner.bonsai_receive_ready_interruptible(signal).await
+    }
+
     /// Derive and record a Bonsai receiver for a software account on an activated NU8 network.
     /// Index zero can be verified against RPC checkpoints while historical scanning is in progress.
     #[cfg(feature = "bonsai")]
