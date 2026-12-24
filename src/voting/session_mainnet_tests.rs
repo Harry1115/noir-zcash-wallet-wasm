@@ -146,6 +146,7 @@ async fn mainnet_prepare_delegation_ballot_confirmation_and_reload_stay_bound() 
             ID,
             usk,
             fingerprint,
+            false,
             &chain,
             || std::future::ready(Ok(round.clone())),
             |_, _| std::future::ready(Ok(canonical.clone())),
