@@ -375,6 +375,33 @@ impl VotingDb {
         }
         tx.commit().map_err(|_| invalid())
     }
+    /// Begin an explicit retry of the same rejected registration before any ballot work.
+    /// The caller must checkpoint the dispatch before sending the journaled request.
+    #[cfg(feature = "browser")]
+    pub fn retry_rejected_delegation(
+        &self,
+        round: &str,
+        bundle: u32,
+        hash: &str,
+    ) -> Result<(), VotingError> {
+        if !self.ballot_intents(round)?.is_empty() || !self.vote_phases(round)?.is_empty() {
+            return Err(invalid());
+        }
+        let changed = self
+            .conn()
+            .execute(
+                "UPDATE delegation_attempts SET outcome='dispatching'
+                 WHERE round_id=?1 AND wallet_id=?2 AND bundle_index=?3 AND tx_hash=?4
+                   AND outcome='rejected' AND confirmation_tx_hash IS NULL
+                   AND confirmation_van_position IS NULL",
+                params![round, self.wallet_id(), bundle, hash],
+            )
+            .map_err(|_| invalid())?;
+        if changed != 1 {
+            return Err(invalid());
+        }
+        Ok(())
+    }
     pub fn record_delegation_outcome(
         &self,
         round: &str,

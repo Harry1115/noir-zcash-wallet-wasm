@@ -95,7 +95,17 @@ async fn legacy_delegation_hash_without_a_journal_is_polled_without_reposting() 
 async fn mainnet_prepare_delegation_ballot_confirmation_and_reload_stay_bound() {
     use crate::voting::network::VotingNetwork;
 
-    let (session, round) = BallotFixture::session_and_round(VotingNetwork::Mainnet, false).await;
+    let (session, mut round) = BallotFixture::session_and_round(VotingNetwork::Mainnet, false).await;
+    let mut decisions = vec![BallotDecision::Choice { proposal_id: 1, option: 0 }];
+    for proposal_id in 2..=32 {
+        round.proposals.push(Proposal {
+            proposal_id,
+            ..round.proposals[0].clone()
+        });
+        decisions.push(BallotDecision::Skip { proposal_id });
+    }
+    round.summary.proposal_count = round.proposals.len() as u32;
+    session.trusted_rounds.borrow_mut().insert(ID.into(), round.clone());
     let durable = Arc::new(Mutex::new(Vec::new()));
     let generated = RefCell::new(None);
     let prepared = session
@@ -136,6 +146,7 @@ async fn mainnet_prepare_delegation_ballot_confirmation_and_reload_stay_bound() 
             ID,
             usk,
             fingerprint,
+            false,
             &chain,
             || std::future::ready(Ok(round.clone())),
             |_, _| std::future::ready(Ok(canonical.clone())),
@@ -156,14 +167,19 @@ async fn mainnet_prepare_delegation_ballot_confirmation_and_reload_stay_bound() 
     let fixture = BallotFixture::from_confirmed_delegation(session, round, false);
     let mut transport = fixture.transport(durable.clone(), Stop::None);
     transport.confirm_helpers = true;
+    let proof_inputs = Cell::new(0);
     let result = fixture
         .session
         .submit_ballot_with(
             ID,
-            Some(vec![BallotDecision::Choice { proposal_id: 1, option: 0 }]),
+            Some(decisions),
             &transport,
             || std::future::ready(Ok(fixture.round.clone())),
-            |_, _, _| std::future::ready(Ok(BallotFixture::store(&fixture.session.db, &fixture.recoveries))),
+            |_, _, drafts| {
+                proof_inputs.set(proof_inputs.get() + drafts.len());
+                assert_eq!(drafts[0].proposal_id, 1);
+                std::future::ready(Ok(BallotFixture::store(&fixture.session.db, &fixture.recoveries)))
+            },
             || async {
                 *durable.lock().unwrap() = fixture.session.export_state().unwrap();
                 Ok(())
@@ -172,7 +188,10 @@ async fn mainnet_prepare_delegation_ballot_confirmation_and_reload_stay_bound() 
         )
         .await
         .unwrap();
-    assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+    assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
+    assert_eq!(proof_inputs.get(), 1);
+    assert_eq!(fixture.session.round_status_at(ID, 1500).unwrap().total_votes, 1);
+    fixture.finish_tracking(&fixture.session, &transport, &durable).await;
     assert!(
         transport
             .requests
@@ -182,7 +201,8 @@ async fn mainnet_prepare_delegation_ballot_confirmation_and_reload_stay_bound() 
             .all(|request| fixture_url(&fixture.round.vote_server_urls, &request.url))
     );
     let helper_requests = transport.helper_requests.lock().unwrap();
-    assert!(!helper_requests.is_empty());
+    assert!(helper_requests.iter().any(|request| request.url.ends_with("/shares")));
+    assert!(helper_requests.iter().any(|request| request.url.contains("/share-status/")));
     assert!(helper_requests.iter().all(|request| fixture_url(&fixture.round.vote_server_urls, &request.url)));
 
     let exported = durable.lock().unwrap().clone();
@@ -226,7 +246,8 @@ async fn mainnet_atomic_batch_confirmation_and_reload_use_the_stored_network() {
         )
         .await
         .unwrap();
-    assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+    assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
+    fixture.finish_tracking(&fixture.session, &transport, &durable).await;
     assert_eq!(
         fixture.reopen(&durable.lock().unwrap()).round_status_at(ID, 1500).unwrap().confirmed_helpers,
         32
@@ -310,7 +331,8 @@ async fn mainnet_unknown_vote_post_resumes_by_polling_without_reposting() {
         )
         .await
         .unwrap();
-    assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+    assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
+    fixture.finish_tracking(&reopened, &resumed, &durable).await;
     let requests = resumed.requests.lock().unwrap();
     assert_eq!(requests[0].method, "GET");
     assert!(

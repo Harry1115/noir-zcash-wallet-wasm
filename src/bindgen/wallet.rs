@@ -188,7 +188,7 @@ export interface ConfirmationsPolicy {
 export interface CompactBlockCdnOptions {
     /** Dataset root. WASM appends /{network}/shielded-default/manifest.json. */
     baseUrl: string;
-    /** Per-request timeout. Defaults to 30000. */
+    /** Timeout for response headers and body, applied separately. Defaults to 10000 ms. */
     requestTimeoutMs?: number;
     /** Maximum decompressed chunk size. Defaults to 128 MiB. */
     maxChunkBytes?: number;
@@ -472,7 +472,7 @@ impl WebWallet {
         let payment_recipient = spend::PaymentRecipient::parse(self.inner.network, recipient, expiry_delta_blocks)?;
         let receiver = read_utxos::parse_receiver(self.inner.network, source)?;
         let ironwood = matches!(payment_recipient.destination, spend::Destination::Ironwood(_));
-        let (height, block_hash, coins, amounts, ironwood_anchor) = self
+        let ((height, block_hash, coins, amounts, ironwood_anchor), endpoint) = self
             .inner
             .with_bonsai_scanned_read(ironwood, async |mut client, height| {
                 let block_hash = self.bonsai_block_hash(&mut client, height).await?;
@@ -498,6 +498,7 @@ impl WebWallet {
             .await?;
         let quote = spend::TransferQuote::new(account_id, source, recipient, amount, &coins, &amounts, expiry_delta_blocks);
         Ok(spend::PreparedTransfer {
+            endpoint,
             recipient: payment_recipient,
             amounts,
             quote,
@@ -1135,6 +1136,8 @@ impl WebWallet {
     }
 
     #[cfg(target_arch = "wasm32")]
+    /// Omit the batch size for byte-based batching on historical CDN ranges.
+    /// An explicit block limit, verification scans and lightwalletd keep their usual sizing.
     pub async fn prepare_sync_batch_interruptible(
         &self,
         batch_size: Option<u32>,
@@ -1361,6 +1364,11 @@ impl WebWallet {
     #[cfg(feature = "bonsai")]
     pub async fn bonsai_receive_ready(&self) -> bool {
         self.inner.bonsai_receive_height(0).await.is_ok()
+    }
+
+    #[cfg(all(feature = "bonsai", target_arch = "wasm32"))]
+    pub async fn bonsai_receive_ready_interruptible(&self, signal: &web_sys::AbortSignal) -> Result<Option<bool>, Error> {
+        self.inner.bonsai_receive_ready_interruptible(signal).await
     }
 
     /// Derive and record a Bonsai receiver for a software account on an activated NU8 network.
@@ -1632,7 +1640,10 @@ impl WebWallet {
                 &[],
             )])?;
         }
-        let result = self.inner.send_authorized_transactions(&NonEmpty::new(payment.tx.txid())).await?;
+        let result = self
+            .inner
+            .send_authorized_transactions_from(&NonEmpty::new(payment.tx.txid()), Some(refreshed.endpoint))
+            .await?;
         Ok(serde_wasm_bindgen::to_value(&result)?)
     }
 

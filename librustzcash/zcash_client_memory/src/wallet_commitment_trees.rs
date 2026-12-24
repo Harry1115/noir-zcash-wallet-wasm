@@ -52,6 +52,46 @@ impl<H: HashSer, const SHARD_HEIGHT: u8> HashSer for ShiftedRoot<H, SHARD_HEIGHT
 pub(crate) struct ValidatedSubtreeRoots<H> {
     cap: PrunableTree<H>,
     known_roots: BTreeMap<u64, H>,
+    levels: Option<Arc<[Vec<H>]>>,
+}
+
+// A dense prefix of complete shard roots can independently account for every
+// stored cap claim below its tip. Keep the levels only while all inputs match.
+fn dense_root_levels<H: Hashable + Clone>(
+    roots: &BTreeMap<u64, H>,
+    shard_height: u8,
+) -> Option<Arc<[Vec<H>]>> {
+    if roots.last_key_value()?.0.checked_add(1)? != roots.len() as u64 {
+        return None;
+    }
+    let mut levels = vec![roots.values().cloned().collect::<Vec<_>>()];
+    while let Some(nodes) = levels.last().filter(|level| level.len() > 1) {
+        let level = Level::from(shard_height + levels.len() as u8 - 1);
+        levels.push(H::combine_pairs(
+            level,
+            nodes.chunks_exact(2).map(|pair| (&pair[0], &pair[1])),
+        ));
+    }
+    Some(levels.into())
+}
+
+fn cap_covered<H: Hashable + Clone + Eq>(
+    node: &PrunableTree<H>,
+    address: Address,
+    levels: &[Vec<H>],
+) -> bool {
+    if let Some(value) = node.node_value() {
+        let level = usize::from(u8::from(address.level()));
+        if levels.get(level).and_then(|nodes| nodes.get(address.index() as usize)) != Some(value) {
+            return false;
+        }
+    }
+    match &**node {
+        shardtree::Node::Parent { left, right, .. } => address.children().is_some_and(|(l, r)| {
+            cap_covered(left, l, levels) && cap_covered(right, r, levels)
+        }),
+        _ => true,
+    }
 }
 
 fn cap_validation_inputs<H, const DEPTH: u8, const SHARD_HEIGHT: u8>(
@@ -85,6 +125,7 @@ where
     Ok(ValidatedSubtreeRoots {
         cap: tree.store().get_cap().map_err(ShardTreeError::Storage)?,
         known_roots,
+        levels: None,
     })
 }
 
@@ -174,11 +215,19 @@ where
     }
     // Compare all inputs to the cap check. Forward scanning and rewinds can change
     // either the cap or the roots independently of the slice supplied by the caller.
-    let inputs = cap_validation_inputs(tree, start_index, roots)?;
-    let cached = validated_roots.as_deref() == Some(&inputs);
+    let mut inputs = cap_validation_inputs(tree, start_index, roots)?;
+    let previous = validated_roots.as_deref().filter(|old| old.known_roots == inputs.known_roots);
+    let cached = previous.is_some_and(|old| old.cap == inputs.cap);
     let validation_started = Instant::now();
     if !cached {
-        validate_cap_roots::<H, DEPTH, SHARD_HEIGHT>(&inputs)?;
+        if let Some(old) = previous {
+            inputs.levels = old.levels.clone()
+                .or_else(|| dense_root_levels(&inputs.known_roots, SHARD_HEIGHT));
+        }
+        let address = Address::from_parts((DEPTH - SHARD_HEIGHT).into(), 0);
+        if !inputs.levels.as_deref().is_some_and(|levels| cap_covered(&inputs.cap, address, levels)) {
+            validate_cap_roots::<H, DEPTH, SHARD_HEIGHT>(&inputs)?;
+        }
     }
 
     let insert_started = Instant::now();
@@ -487,6 +536,7 @@ pub(crate) mod serialization {
         proto_tree: proto::ShardTree,
         max_checkpoints: usize,
         shard_root_level: Level,
+        tree_size_at: impl Fn(BlockHeight) -> Option<u32>,
     ) -> Result<ShardTree<MemoryShardStore<H, BlockHeight>, DEPTH, SHARD_HEIGHT>, Error> {
         let mut tree = ShardTree::new(MemoryShardStore::empty(), max_checkpoints);
 
@@ -502,10 +552,14 @@ pub(crate) mod serialization {
         }
 
         for proto_checkpoint in proto_tree.checkpoints {
-            tree.store_mut().add_checkpoint(
-                BlockHeight::from(proto_checkpoint.checkpoint_id),
-                Checkpoint::at_position(proto_checkpoint.position.into()),
-            )?;
+            let height = BlockHeight::from(proto_checkpoint.checkpoint_id);
+            // Snapshots encode both an empty tree and its first leaf at position zero.
+            let checkpoint = if proto_checkpoint.position == 0 && tree_size_at(height) == Some(0) {
+                Checkpoint::tree_empty()
+            } else {
+                Checkpoint::at_position(proto_checkpoint.position.into())
+            };
+            tree.store_mut().add_checkpoint(height, checkpoint)?;
         }
 
         Ok(tree)

@@ -30,7 +30,6 @@ pub(crate) struct VotingSessionInner {
     pub(crate) persistence: Persistence,
     pub(crate) submission_progress: super::progress::SubmissionProgress,
     pub(crate) trusted_rounds: RefCell<BTreeMap<String, TrustedRound>>,
-    pub(crate) selected_round_id: RefCell<Option<String>>,
     pub(crate) mutation_active: Rc<Cell<bool>>,
     pub(crate) vote_tree_sync: zcash_voting::tree_sync::VoteTreeSync,
     eligibility: RefCell<BTreeMap<String, VotingEligibility>>,
@@ -39,6 +38,28 @@ pub(crate) struct VotingSessionInner {
 
 fn conflict(_: impl Sized) -> VotingApiError {
     VotingApiError::new(VotingErrorCode::RecoveryConflict)
+}
+
+fn pir_connection_error(error: zcash_voting::VotingError) -> VotingApiError {
+    VotingApiError::new(match error {
+        zcash_voting::VotingError::InvalidInput { .. } => VotingErrorCode::PirSnapshotMismatch,
+        _ => VotingErrorCode::PirUnavailable,
+    })
+}
+
+fn delegation_rejection_code(body: &[u8]) -> VotingErrorCode {
+    #[derive(serde::Deserialize)]
+    struct Rejection<'a> {
+        log: &'a str,
+    }
+    if let Ok(Rejection { log }) = serde_json::from_slice(body)
+        && let Some(nullifier) = log.strip_prefix("nullifier already spent: ")
+        && nullifier.len() == 64
+        && nullifier.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return VotingErrorCode::VotingPowerAlreadyUsed;
+    }
+    VotingErrorCode::SubmissionRejected
 }
 
 fn browser_step_kind(db: &VotingDb, round_id: &str, step: &NextStep) -> Result<&'static str, VotingApiError> {
@@ -84,17 +105,13 @@ pub(crate) fn now_secs() -> Result<u64, VotingApiError> {
 
 impl VotingSessionInner {
     fn validate_delegation_round(&self, id: &str, round: &TrustedRound, now: u64) -> Result<(), VotingApiError> {
-        if round.summary.round_id != id
-            || !self.db.has_round(id).map_err(conflict)?
-            || self.selected_round_id.borrow().as_ref().is_some_and(|selected| selected != id)
-        {
+        if round.summary.round_id != id || !self.db.has_round(id).map_err(conflict)? {
             return Err(conflict(()));
         }
         if now >= round.summary.ends_at.parse::<u64>().map_err(conflict)? {
             return Err(VotingApiError::new(VotingErrorCode::RoundExpired));
         }
         self.validate_saved_identity(round)?;
-        *self.selected_round_id.borrow_mut() = Some(id.into());
         Ok(())
     }
     fn delegation_progress(&self, id: &str, now: u64) -> Result<VotingActionResult, VotingApiError> {
@@ -113,6 +130,7 @@ impl VotingSessionInner {
         id: &str,
         usk: zcash_keys::keys::UnifiedSpendingKey,
         fingerprint: zip32::fingerprint::SeedFingerprint,
+        mut retry_rejected: bool,
         transport: &impl zcash_voting::platform::HttpTransport,
         authenticate: impl Fn() -> A,
         mut build: impl FnMut(TrustedRound, u32) -> B,
@@ -151,6 +169,10 @@ impl VotingSessionInner {
                 _ => unreachable!(),
             };
             let mut attempt = self.db.delegation_submission(&id, bundle).map_err(conflict)?;
+            let retry = std::mem::take(&mut retry_rejected);
+            if retry && !attempt.as_ref().is_some_and(|attempt| attempt.outcome == DelegationOutcome::Rejected) {
+                return Err(conflict(()));
+            }
             if attempt.is_none() {
                 if matches!(step, NextStep::AdvanceDelegation { .. } | NextStep::AdvanceImportedDelegation { .. }) {
                     return Err(conflict(()));
@@ -163,24 +185,35 @@ impl VotingSessionInner {
             }
             let attempt = attempt.ok_or_else(|| conflict(()))?;
             let canonical = attempt.canonical;
-            if attempt.outcome == DelegationOutcome::Rejected {
+            if attempt.outcome == DelegationOutcome::Rejected && !retry {
                 checkpoint().await.map_err(|_| VotingApiError::new(VotingErrorCode::SubmissionUnknown))?;
                 return Err(VotingApiError::new(VotingErrorCode::SubmissionRejected));
             }
-            if attempt.outcome == DelegationOutcome::Prepared {
+            if attempt.outcome == DelegationOutcome::Prepared || retry {
                 checkpoint().await?;
                 let round = authenticate().await?;
                 self.validate_delegation_round(&id, &round, now()?)?;
                 let base = round.vote_server_urls.first().ok_or_else(|| conflict(()))?;
-                self.db.mark_delegation_dispatching(&id, bundle).map_err(conflict)?;
+                if retry {
+                    self.db.retry_rejected_delegation(&id, bundle, canonical.tx_hash()).map_err(conflict)?;
+                } else {
+                    self.db.mark_delegation_dispatching(&id, bundle).map_err(conflict)?;
+                }
                 // From this checkpoint onward cancellation can only recover by lookup.
                 checkpoint().await.map_err(|_| VotingApiError::new(VotingErrorCode::SubmissionUnknown))?;
                 self.validate_delegation_round(&id, &round, now()?)?;
                 // The request and its future are deliberately created after checkpoint resolution.
-                let outcome = self.submission_progress
+                let mut rejection = VotingErrorCode::SubmissionRejected;
+                let outcome = self
+                    .submission_progress
                     .measure("broadcast", transport.execute(delegation_request(base, &canonical)))
                     .await
-                    .and_then(|r| parse_delegation_result(r, &canonical));
+                    .and_then(|response| {
+                        if response.status == 422 {
+                            rejection = delegation_rejection_code(&response.body);
+                        }
+                        parse_delegation_result(response, &canonical)
+                    });
                 let recorded = match outcome {
                     Ok(outcome) => outcome,
                     Err(zcash_voting::platform::TransportError::Definite) => DelegationOutcome::Rejected,
@@ -194,9 +227,7 @@ impl VotingSessionInner {
                     DelegationOutcome::Ambiguous => {
                         return Err(VotingApiError::new(VotingErrorCode::SubmissionUnknown));
                     }
-                    DelegationOutcome::Rejected => {
-                        return Err(VotingApiError::new(VotingErrorCode::SubmissionRejected));
-                    }
+                    DelegationOutcome::Rejected => return Err(VotingApiError::new(rejection)),
                     _ => continue,
                 }
             }
@@ -241,11 +272,13 @@ impl VotingSessionInner {
         id: &str,
         usk: zcash_keys::keys::UnifiedSpendingKey,
         fingerprint: zip32::fingerprint::SeedFingerprint,
+        retry_rejected: bool,
     ) -> Result<VotingActionResult, VotingApiError> {
         self.submit_delegation_with(
             id,
             usk.clone(),
             fingerprint,
+            retry_rejected,
             &self.transport,
             || self.ensure_trusted_round(id),
             |round, bundle| self.build_delegation(round, bundle, usk.clone(), fingerprint),
@@ -428,7 +461,6 @@ impl VotingSessionInner {
             },
         };
         let mut visited_helpers = std::collections::BTreeSet::new();
-        let mut tracked_helpers = false;
         let timer = super::timer::HelperTimer::default();
         loop {
             self.validate_submission_state(id)?;
@@ -439,7 +471,7 @@ impl VotingSessionInner {
             let Some(step) = plan
                 .next_steps
                 .iter()
-                .find(|step| match step {
+                .filter(|step| match step {
                     NextStep::SubmitShares {
                         bundle_index,
                         proposal_id,
@@ -461,6 +493,7 @@ impl VotingSessionInner {
                     )),
                     _ => true,
                 })
+                .min_by_key(|step| matches!(step, NextStep::ConfirmShare { .. }))
                 .cloned()
             else {
                 return self.delegation_progress(id, now()?);
@@ -566,7 +599,10 @@ impl VotingSessionInner {
                     visited_helpers.insert((browser_step_kind(&self.db, id, &step)?, bundle_index, proposal_id, share_index));
                     if matches!(step, NextStep::SubmitShares { .. }) {
                         let committed = zcash_voting::vote::CommittedVote::recover(&self.db, id, bundle_index, proposal_id).map_err(conflict)?;
-                        let preflight = client.preflight_fleet(&fleet).await.map_err(conflict)?;
+                        let preflight = self.submission_progress
+                            .measure("deliver-shares", client.preflight_fleet(&fleet))
+                            .await
+                            .map_err(conflict)?;
                         self.validate_delegation_round(id, &round, now()?)?;
                         committed
                             .prepare_share_delivery(
@@ -604,50 +640,50 @@ impl VotingSessionInner {
                             return self.delegation_progress(id, now()?);
                         }
                     } else {
-                        if !tracked_helpers {
-                            let report = track_pending_shares_local(
-                                &self.db,
-                                &ShareTrackingParams {
-                                    round_id: id,
-                                    configured_server_urls: &fleet,
-                                    now_seconds: now()?,
-                                    vote_end_time_seconds: Some(vote_end),
-                                    policy: zcash_voting::share_policy::ShareTimingPolicy::default(),
-                                },
-                                &client,
-                                &|| false,
-                            )
-                            .await
-                            .map_err(helper_error)?;
-                            tracked_helpers = true;
-                            if !report.unrecoverable.is_empty() {
-                                return Err(conflict(()));
-                            }
-                        }
-                        confirm_pending_share_local(
-                            &self.db,
-                            &ShareConfirmationParams {
+                        if let Some(key) = plan.immediate_share_key.filter(|_| !plan.immediate_share_confirmed && !plan.blocking_share_work) {
+                            let params = ShareConfirmationParams {
                                 round_id: id,
                                 share: ShareKey {
-                                    bundle_index,
-                                    proposal_id,
-                                    share_index,
+                                    bundle_index: key.bundle_index,
+                                    proposal_id: key.proposal_id,
+                                    share_index: key.share_index,
                                 },
                                 configured_server_urls: &fleet,
                                 now_seconds: now()?,
+                            };
+                            let confirmation = self.submission_progress
+                                .measure("confirm-immediate", confirm_pending_share_local(&self.db, &params, &client, &|| false))
+                                .await
+                                .map_err(helper_error)?;
+                            if confirmation.confirmed {
+                                return self.delegation_progress(id, now()?);
+                            }
+                        }
+                        let report = track_pending_shares_local(
+                            &self.db,
+                            &ShareTrackingParams {
+                                round_id: id,
+                                configured_server_urls: &fleet,
+                                now_seconds: now()?,
+                                vote_end_time_seconds: Some(vote_end),
+                                policy: zcash_voting::share_policy::ShareTimingPolicy::default(),
                             },
                             &client,
                             &|| false,
                         )
                         .await
                         .map_err(helper_error)?;
+                        if !report.unrecoverable.is_empty() {
+                            return Err(conflict(()));
+                        }
+                        return self.delegation_progress(id, now()?);
                     }
                 }
                 NextStep::CastVote { bundle_index, .. } => {
                     let before_share = plan
                         .next_steps
                         .iter()
-                        .take_while(|step| !matches!(step, NextStep::SubmitShares { .. } | NextStep::ConfirmShare { .. }));
+                        .take_while(|step| !matches!(step, NextStep::SubmitShares { .. }));
                     let drafts = before_share
                         .filter_map(|step| match step {
                             NextStep::CastVote {
@@ -960,30 +996,20 @@ impl VotingSessionInner {
             #[cfg(target_arch = "wasm32")]
             transport: super::transport::BrowserFetchTransport,
             trusted_rounds: RefCell::new(BTreeMap::new()),
-            selected_round_id: RefCell::new(None),
             mutation_active: Rc::new(Cell::new(false)),
             vote_tree_sync: zcash_voting::tree_sync::VoteTreeSync::new(),
             eligibility: RefCell::new(BTreeMap::new()),
         };
-        let mut pending = None;
         for round in session.db.list_rounds().map_err(conflict)? {
             let id = config::normalize_round_id(&round.round_id).map_err(conflict)?;
             if id != round.round_id {
                 return Err(conflict(()));
             }
-            // Without a complete caller roster we cannot prove terminality.
-            let terminal = if let Some(saved) = session.saved_identity(&id)? {
+            if let Some(saved) = session.saved_identity(&id)? {
                 let roster = saved.proposals.iter().map(|p| p.proposal_id).collect::<Vec<_>>();
-                let plan = resume_plan(&session.db, &id, &roster).map_err(conflict)?;
-                !roster.is_empty() && plan.all_decided && !plan.pending_recovery
-            } else {
-                false
-            };
-            if !terminal && pending.replace(id).is_some() {
-                return Err(conflict(()));
+                resume_plan(&session.db, &id, &roster).map_err(conflict)?;
             }
         }
-        *session.selected_round_id.borrow_mut() = pending;
         Ok(session)
     }
     pub(crate) fn storage_key(&self) -> String {
@@ -1074,14 +1100,20 @@ impl VotingSessionInner {
     where
         F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
     {
+        let round = self.discover_public_round_with(id, fetch, now).await?;
+        self.validate_saved_identity(&round)?;
+        Ok(round)
+    }
+    async fn discover_public_round_with<F>(&self, id: &str, fetch: F, now: impl Fn() -> Result<u64, VotingApiError>) -> Result<TrustedRound, VotingApiError>
+    where
+        F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
+    {
         let id = config::normalize_round_id(id)?;
         if !self.trusted_rounds.borrow().contains_key(&id) {
             let (discovery, rounds) = fetch.await?;
             self.replace_discovery(discovery, rounds);
         }
-        let round = self.cached_round_at(&id, now()?)?;
-        self.validate_saved_identity(&round)?;
-        Ok(round)
+        self.cached_round_at(&id, now()?)
     }
     pub(crate) async fn round_proposals_with<F>(
         &self,
@@ -1093,7 +1125,7 @@ impl VotingSessionInner {
         F: Future<Output = Result<(VotingDiscovery, BTreeMap<String, TrustedRound>), VotingApiError>>,
     {
         let _guard = self.mutation_guard()?;
-        Ok(self.ensure_trusted_round_with(id, fetch, now).await?.proposals)
+        Ok(self.discover_public_round_with(id, fetch, now).await?.proposals)
     }
     pub(crate) async fn check_eligibility_at(&self, id: &str, now: impl Fn() -> Result<u64, VotingApiError>) -> Result<VotingEligibility, VotingApiError> {
         let _guard = self.mutation_guard()?;
@@ -1115,6 +1147,8 @@ impl VotingSessionInner {
             total_votes: 0,
             confirmed_helpers: 0,
             required_helpers: 0,
+            foreground_complete: false,
+            tracking_pending: false,
             next_action: "discover_rounds".into(),
         };
         let cached = self.trusted_rounds.borrow().get(&id).cloned();
@@ -1135,6 +1169,20 @@ impl VotingSessionInner {
             let roster = identity.proposals.iter().map(|p| p.proposal_id).collect::<Vec<_>>();
             let plan = resume_plan(&self.db, &id, &roster).map_err(conflict)?;
             status.completed_bundles = plan.delegation_statuses.iter().filter(|d| d.phase == DelegationPhase::Confirmed).count() as u32;
+            let mut delegation_rejected = false;
+            for bundle in &plan.delegation_statuses {
+                if bundle.phase == DelegationPhase::SubmissionRejected
+                    || (bundle.phase == DelegationPhase::Submitted
+                        && self
+                            .db
+                            .delegation_submission(&id, bundle.bundle_index)
+                            .map_err(conflict)?
+                            .is_some_and(|attempt| attempt.outcome == zcash_voting::delegation_submission::DelegationOutcome::Rejected))
+                {
+                    delegation_rejected = true;
+                    break;
+                }
+            }
             let votes = self.db.vote_phases(&id).map_err(conflict)?;
             status.confirmed_votes = votes
                 .iter()
@@ -1165,7 +1213,14 @@ impl VotingSessionInner {
                 browser_round_action(plan.primary_action)?
             }
             .into();
-            status.phase = if !roster.is_empty() && plan.all_decided && !plan.pending_recovery {
+            status.foreground_complete = all_expected_votes_confirmed(status.confirmed_votes, status.total_votes)
+                && plan.all_decided
+                && plan.completed_for_display
+                && !plan.blocking_recovery
+                && !plan.has_remaining_vote_or_share_work
+                && (plan.immediate_share_key.is_none() || plan.immediate_share_confirmed);
+            status.tracking_pending = plan.has_unconfirmed_shares;
+            status.phase = if !roster.is_empty() && plan.all_decided && !plan.pending_recovery && (status.total_votes == 0 || status.foreground_complete) {
                 VotingRoundPhase::SharesConfirmed
             } else if status.total_bundles == 0 {
                 status.next_action = if cached.is_some() { "prepare_round" } else { "discover_rounds" }.into();
@@ -1185,7 +1240,11 @@ impl VotingSessionInner {
             } else {
                 VotingRoundPhase::RoundPrepared
             };
-            if matches!(status.phase, VotingRoundPhase::RoundPrepared | VotingRoundPhase::DelegationPending)
+            if delegation_rejected {
+                status.phase = VotingRoundPhase::RoundRejected;
+                status.next_action = "delegation_rejected".into();
+                status.foreground_complete = false;
+            } else if matches!(status.phase, VotingRoundPhase::RoundPrepared | VotingRoundPhase::DelegationPending)
                 && zcash_voting::session::delegation_resume_steps(&self.db, &id, &roster)
                     .map_err(conflict)?
                     .iter()
@@ -1226,7 +1285,7 @@ impl VotingSessionInner {
             status.phase = VotingRoundPhase::Expired;
             status.next_action = "none".into();
         }
-        if status.phase == VotingRoundPhase::SharesConfirmed && self.persistence.has_pending_checkpoint() {
+        if (status.foreground_complete || status.phase == VotingRoundPhase::SharesConfirmed) && self.persistence.has_pending_checkpoint() {
             return Err(VotingApiError::new(VotingErrorCode::PersistenceFailed));
         }
         Ok(status)
@@ -1264,11 +1323,6 @@ impl VotingSessionInner {
             self.validate_saved_identity(&round)?;
         }
         let id = round.summary.round_id.clone();
-        if self.selected_round_id.borrow().as_ref().is_some_and(|selected| selected != &id) {
-            return Err(conflict(()));
-        }
-        *self.selected_round_id.borrow_mut() = Some(id.clone());
-        let _selection = PreparingRound { session: self, id: id.clone() };
         let prepared = prepare(round.clone()).await?;
         self.cached_round_at(&id, now()?)?;
         self.validate_saved_identity(&round)?;
@@ -1280,24 +1334,19 @@ impl VotingSessionInner {
     pub(crate) async fn prepare_round(&self, id: &str) -> Result<PreparedVotingRound, VotingApiError> {
         use prost::Message;
         use zcash_voting::proof_executor::ProofExecutor;
-        let mismatch = |_| VotingApiError::new(VotingErrorCode::PirSnapshotMismatch);
         self.prepare_round_with(
             id,
             |round| async move {
                 // This read is public, and releases its client before any wallet access.
+                let height = u32::try_from(round.params.snapshot_height).map_err(|_| VotingApiError::new(VotingErrorCode::SnapshotValidationFailed))?;
                 let tree = self
                     .wallet
-                    .client
-                    .clone()
-                    .get_tree_state(zcash_client_backend::proto::service::BlockId {
-                        height: round.params.snapshot_height,
-                        hash: vec![],
-                    })
+                    .voting_tree_state(height.into())
                     .await
-                    .map_err(|_| VotingApiError::new(VotingErrorCode::PirSnapshotMismatch))?
-                    .into_inner()
+                    .map_err(|_| VotingApiError::new(VotingErrorCode::SnapshotFetchFailed))?
                     .encode_to_vec();
-                zcash_voting::precompute::validate_snapshot_tree_state(&round.params, round.network.network(), &tree).map_err(mismatch)?;
+                zcash_voting::precompute::validate_snapshot_tree_state(&round.params, round.network.network(), &tree)
+                    .map_err(|_| VotingApiError::new(VotingErrorCode::SnapshotValidationFailed))?;
                 let mut client = zcash_voting::pir::OrderedSnapshotPir::connect(
                     round.pir_layout,
                     round.pir_urls.clone(),
@@ -1307,7 +1356,7 @@ impl VotingSessionInner {
                     round.params.snapshot_height,
                 )
                 .await
-                .map_err(mismatch)?;
+                .map_err(pir_connection_error)?;
                 self.cached_round_at(&round.summary.round_id, now_secs()?)?;
                 let eligibility = config::check_eligibility(&self.wallet, self.account_id, &round).await?;
                 self.cached_round_at(&round.summary.round_id, now_secs()?)?;
@@ -1378,12 +1427,21 @@ impl VotingSessionInner {
                 for (index, notes) in bundles.iter().enumerate() {
                     self.cached_round_at(&round.summary.round_id, now_secs()?)?;
                     let client = &mut client;
+                    let unavailable = &Cell::new(false);
                     self.db
                         .precompute_delegation_pir_async(&round.summary.round_id, index as u32, notes, round.network.network(), |nullifiers| async move {
-                            client.fetch_proofs(&nullifiers).await
+                            client.fetch_proofs(&nullifiers).await.inspect_err(|error| {
+                                unavailable.set(matches!(error, zcash_voting::VotingError::Internal { .. }));
+                            })
                         })
                         .await
-                        .map_err(mismatch)?;
+                        .map_err(|_| {
+                            VotingApiError::new(if unavailable.get() {
+                                VotingErrorCode::PirUnavailable
+                            } else {
+                                VotingErrorCode::PirQueryFailed
+                            })
+                        })?;
                 }
                 self.db
                     .advance_round_phase(&round.summary.round_id, zcash_voting::storage::RoundPhase::HotkeyGenerated)
@@ -1403,19 +1461,6 @@ impl VotingSessionInner {
     }
 }
 
-struct PreparingRound<'a> {
-    session: &'a VotingSessionInner,
-    id: String,
-}
-impl Drop for PreparingRound<'_> {
-    fn drop(&mut self) {
-        // A partial durable round is explicit recovery state, including on cancellation.
-        if matches!(self.session.db.has_round(&self.id), Ok(false)) {
-            *self.session.selected_round_id.borrow_mut() = None;
-        }
-    }
-}
-
 struct ClearedRound<'a> {
     session: &'a VotingSessionInner,
     id: String,
@@ -1424,9 +1469,6 @@ impl Drop for ClearedRound<'_> {
     fn drop(&mut self) {
         self.session.trusted_rounds.borrow_mut().remove(&self.id);
         self.session.eligibility.borrow_mut().remove(&self.id);
-        if self.session.selected_round_id.borrow().as_ref() == Some(&self.id) {
-            *self.session.selected_round_id.borrow_mut() = None;
-        }
     }
 }
 
@@ -1642,6 +1684,7 @@ mod tests {
                     ID,
                     usk.clone(),
                     fingerprint,
+                    false,
                     &chain,
                     || std::future::ready(Ok(round.clone())),
                     |_, bundle| {
@@ -1693,6 +1736,7 @@ mod tests {
                     ID,
                     usk.clone(),
                     fingerprint,
+                    false,
                     &chain,
                     || std::future::ready(Ok(round.clone())),
                     |_, bundle| {
@@ -1953,6 +1997,7 @@ mod tests {
                         ID,
                         usk.clone(),
                         fingerprint,
+                        false,
                         &transport,
                         || {
                             authentication.set(authentication.get() + 1);
@@ -2027,6 +2072,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2038,6 +2084,42 @@ mod tests {
         assert_eq!(error.code, VotingErrorCode::PersistenceFailed);
         assert!(transport.0.lock().unwrap().is_empty());
         let prepared_bytes = session.export_state().unwrap();
+        struct ChainRejection(Vec<u8>);
+        impl HttpTransport for ChainRejection {
+            fn execute(&self, request: OwnedHttpRequest) -> TransportFuture {
+                assert_eq!(request.method, "POST");
+                Box::pin(std::future::ready(Ok(OwnedHttpResponse {
+                    status: 422,
+                    content_type: None,
+                    body: self.0.clone(),
+                })))
+            }
+        }
+        let spent = format!("nullifier already spent: {}", "ab".repeat(32));
+        for (hash, log, expected) in [
+            (canonical.tx_hash(), spent.as_str(), VotingErrorCode::VotingPowerAlreadyUsed),
+            (canonical.tx_hash(), "other rejection", VotingErrorCode::SubmissionRejected),
+            ("invalid", spent.as_str(), VotingErrorCode::SubmissionUnknown),
+        ] {
+            let response = serde_json::json!({ "tx_hash": hash, "code": 1, "log": log });
+            let chain = ChainRejection(serde_json::to_vec(&response).unwrap());
+            let attempt = open(session.wallet.clone(), session.account_id, Some(&prepared_bytes)).unwrap();
+            let result = attempt
+                .submit_delegation_with(ID, usk.clone(), fingerprint, false, &chain, authenticate, build, || async { Ok(()) }, || Ok(1500))
+                .await
+                .unwrap_err();
+            assert_eq!(result.code, expected);
+            assert!(!result.message.contains(&spent));
+            let restored = open(session.wallet.clone(), session.account_id, Some(&attempt.export_state().unwrap())).unwrap();
+            let status = restored.round_status_at(ID, 1500).unwrap();
+            assert!(!status.foreground_complete);
+            if expected == VotingErrorCode::SubmissionUnknown {
+                assert_eq!(status.phase, VotingRoundPhase::DelegationPending);
+            } else {
+                assert_eq!(status.phase, VotingRoundPhase::RoundRejected);
+                assert_eq!(status.next_action, "delegation_rejected");
+            }
+        }
         struct RejectedTransport;
         impl HttpTransport for RejectedTransport {
             fn execute(&self, _: OwnedHttpRequest) -> TransportFuture {
@@ -2056,7 +2138,7 @@ mod tests {
         };
         assert_eq!(
             rejected
-                .submit_delegation_with(ID, usk.clone(), fingerprint, &RejectedTransport, authenticate, build, fail_result, || Ok(1500))
+                .submit_delegation_with(ID, usk.clone(), fingerprint, false, &RejectedTransport, authenticate, build, fail_result, || Ok(1500))
                 .await
                 .unwrap_err()
                 .code,
@@ -2064,7 +2146,7 @@ mod tests {
         );
         assert_eq!(
             rejected
-                .submit_delegation_with(ID, usk.clone(), fingerprint, &RejectedTransport, authenticate, build, fail_result, || Ok(1500))
+                .submit_delegation_with(ID, usk.clone(), fingerprint, false, &RejectedTransport, authenticate, build, fail_result, || Ok(1500))
                 .await
                 .unwrap_err()
                 .code,
@@ -2072,6 +2154,24 @@ mod tests {
         );
         // The retry first acknowledges the rejected outcome before planning again.
         assert_eq!(checkpoints.get(), 5);
+        let restored = open(session.wallet.clone(), session.account_id, Some(&rejected.export_state().unwrap())).unwrap();
+        let retry = || {
+            restored.submit_delegation_with(ID, usk.clone(), fingerprint, true, &transport, authenticate, build, || async { Ok(()) }, || Ok(1500))
+        };
+        assert_eq!(retry().await.unwrap_err().code, VotingErrorCode::SubmissionUnknown);
+        assert_eq!(retry().await.unwrap_err().code, VotingErrorCode::RecoveryConflict);
+        rejected.db.set_ballot_intent(ID, 1, zcash_voting::session::Decision::Choice(0), 2).unwrap();
+        let blocked = rejected
+            .submit_delegation_with(ID, usk.clone(), fingerprint, true, &transport, authenticate, build, || async { Ok(()) }, || Ok(1500))
+            .await
+            .unwrap_err();
+        assert_eq!(blocked.code, VotingErrorCode::RecoveryConflict);
+        assert_eq!(rejected.db.ballot_intents(ID).unwrap().len(), 1);
+        let requests = std::mem::take(&mut *transport.0.lock().unwrap());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].body, canonical.json_bytes());
+        assert_eq!(builds.get(), 1);
         struct PendingPost(Mutex<Vec<String>>);
         impl HttpTransport for PendingPost {
             fn execute(&self, request: OwnedHttpRequest) -> TransportFuture {
@@ -2095,6 +2195,7 @@ mod tests {
             ID,
             usk.clone(),
             fingerprint,
+            false,
             &pending_post,
             authenticate,
             build,
@@ -2111,6 +2212,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &pending_post,
                 authenticate,
                 build,
@@ -2131,7 +2233,7 @@ mod tests {
                 Ok(())
             };
             let mut operation =
-                Box::pin(cancelled.submit_delegation_with(ID, usk.clone(), fingerprint, &transport, authenticate, build, checkpoint, || Ok(1500)));
+                Box::pin(cancelled.submit_delegation_with(ID, usk.clone(), fingerprint, false, &transport, authenticate, build, checkpoint, || Ok(1500)));
             assert!(poll!(operation.as_mut()).is_pending());
             assert!(cancelled.mutation_guard().is_err());
             drop(operation);
@@ -2143,6 +2245,7 @@ mod tests {
                         ID,
                         usk.clone(),
                         fingerprint,
+                        false,
                         &transport,
                         || async { panic!("pending persistence must precede authentication") },
                         |_, _| async { panic!("pending persistence must precede proving") },
@@ -2162,6 +2265,7 @@ mod tests {
                         ID,
                         usk.clone(),
                         fingerprint,
+                        false,
                         &transport,
                         authenticate,
                         build,
@@ -2182,6 +2286,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2203,6 +2308,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2221,6 +2327,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2237,6 +2344,7 @@ mod tests {
                 ID,
                 usk.clone(),
                 fingerprint,
+                false,
                 &transport,
                 authenticate,
                 build,
@@ -2281,6 +2389,7 @@ mod tests {
                     ID,
                     usk.clone(),
                     fingerprint,
+                    false,
                     &chain,
                     authenticate,
                     build,
@@ -2296,8 +2405,17 @@ mod tests {
         assert_eq!(builds.get(), 1);
     }
 
+    #[test]
+    fn pir_connection_errors_do_not_expose_transport_details_or_conflate_identity_with_exhaustion() {
+        let exhausted = pir_connection_error(zcash_voting::VotingError::Internal { message: "private".into() });
+        let invalid = pir_connection_error(zcash_voting::VotingError::InvalidInput { message: "private".into() });
+        assert_eq!(exhausted.code, VotingErrorCode::PirUnavailable);
+        assert_eq!(invalid.code, VotingErrorCode::PirSnapshotMismatch);
+        assert!(!exhausted.message.contains("private") && !invalid.message.contains("private"));
+    }
+
     #[tokio::test]
-    async fn prepare_round_rejects_before_work_and_clears_predurable_selection() {
+    async fn prepare_round_rejects_before_work_and_releases_the_gate() {
         let (session, _) = session().await;
         let calls = Cell::new(0);
         let work = |_| {
@@ -2311,27 +2429,20 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, VotingErrorCode::RoundUnauthenticated);
         assert_eq!(calls.get(), 0);
-        *session.selected_round_id.borrow_mut() = Some("02".repeat(32));
-        assert_eq!(
-            session.prepare_round_with(ID, work, checkpoint, || Ok(1500)).await.unwrap_err().code,
-            VotingErrorCode::RecoveryConflict
-        );
-        assert_eq!(calls.get(), 0);
-        *session.selected_round_id.borrow_mut() = None;
         assert!(session.prepare_round_with(ID, work, checkpoint, || Ok(1500)).await.is_err());
         assert_eq!(calls.get(), 1);
-        assert!(session.selected_round_id.borrow().is_none());
+        assert!(!session.db.has_round(ID).unwrap());
         assert!(!session.mutation_active.get());
     }
 
     #[tokio::test]
-    async fn prepare_round_cancellation_releases_gate_and_preserves_only_durable_selection() {
+    async fn prepare_round_cancellation_releases_gate_and_preserves_durable_state() {
         let (session, round) = session().await;
         let mut preparing = Box::pin(session.prepare_round_with(ID, |_| pending(), || std::future::ready(Ok(())), || Ok(1500)));
         assert!(poll!(preparing.as_mut()).is_pending());
         assert_eq!(session.mutation_guard().err().unwrap().code, VotingErrorCode::OperationInProgress);
         drop(preparing);
-        assert!(session.selected_round_id.borrow().is_none());
+        assert!(!session.db.has_round(ID).unwrap());
         let envelope = serde_json::to_string(&VotingSessionEnvelope {
             version: 1,
             authenticated_round: round.identity(),
@@ -2349,7 +2460,7 @@ mod tests {
         ));
         assert!(poll!(preparing.as_mut()).is_pending());
         drop(preparing);
-        assert_eq!(*session.selected_round_id.borrow(), Some(ID.into()));
+        assert!(session.db.has_round(ID).unwrap());
         assert!(session.mutation_guard().is_ok());
         assert_eq!(session.round_status_at(ID, 1500).unwrap().next_action, "prepare_round");
     }
@@ -2422,7 +2533,6 @@ mod tests {
         assert_eq!(builds.get(), 1);
         assert!(!session.persistence.has_pending_checkpoint());
         let hotkey = session.db.ensure_voting_hotkey(ID).unwrap();
-        assert_eq!(*session.selected_round_id.borrow(), Some(ID.into()));
         session
             .prepare_round_with(ID, prepare, || std::future::ready(Ok(())), || Ok(1500))
             .await
@@ -2574,6 +2684,7 @@ mod tests {
                     ID,
                     testnet_usk,
                     fingerprint,
+                    false,
                     &NoNetwork,
                     || {
                         authentications.set(authentications.get() + 1);
@@ -2777,15 +2888,22 @@ mod tests {
         assert_eq!(open(mismatched, account, None).err().unwrap().code, VotingErrorCode::NetworkMismatch);
     }
     #[tokio::test]
-    async fn restored_selection_requires_exactly_one_nonterminal_round() {
+    async fn restored_pending_rounds_keep_independent_hotkeys_and_decisions() {
         let (session, round) = session().await;
         session.db.init_round(zcash_voting::Network::Testnet, &round.params, None).unwrap();
         let restore = || open(session.wallet.clone(), session.account_id, Some(&session.export_state().unwrap()));
-        assert_eq!(*restore().unwrap().selected_round_id.borrow(), Some(ID.into()));
+        let first = session.db.ensure_voting_hotkey(ID).unwrap();
         let mut other = round.params.clone();
         other.vote_round_id = "01".repeat(32);
         session.db.init_round(zcash_voting::Network::Testnet, &other, None).unwrap();
-        assert_eq!(restore().err().unwrap().code, VotingErrorCode::RecoveryConflict);
+        let second = session.db.ensure_voting_hotkey(&other.vote_round_id).unwrap();
+        assert_ne!(first.stored_secret(), second.stored_secret());
+        session.db.set_ballot_intent(ID, 1, zcash_voting::session::Decision::Choice(0), 2).unwrap();
+        let restored = restore().unwrap();
+        assert_eq!(restored.db.ensure_voting_hotkey(ID).unwrap().stored_secret(), first.stored_secret());
+        assert_eq!(restored.db.ensure_voting_hotkey(&other.vote_round_id).unwrap().stored_secret(), second.stored_secret());
+        assert_eq!(restored.db.ballot_intents(ID).unwrap().len(), 1);
+        assert!(restored.db.ballot_intents(&other.vote_round_id).unwrap().is_empty());
     }
     #[tokio::test]
     async fn cached_status_is_available_during_mutation_and_ids_fail_closed() {
@@ -2827,6 +2945,8 @@ mod tests {
                     VotingDiscovery {
                         accepted: vec![],
                         rejected: vec![],
+                        history: vec![],
+                        display: vec![],
                         config_fingerprint: "new".into(),
                     },
                     BTreeMap::new(),
@@ -2854,6 +2974,8 @@ mod tests {
         session.trusted_rounds.borrow_mut().clear();
         let rejected = VotingDiscovery {
             accepted: vec![],
+            history: vec![],
+            display: vec![],
             rejected: vec![super::super::types::RejectedRound {
                 round_id: ID.into(),
                 code: VotingErrorCode::RoundUnauthenticated,
@@ -2912,6 +3034,11 @@ mod tests {
     async fn authorization_requires_identity_for_existing_cached_round() {
         let (session, round) = session().await;
         session.db.init_round(zcash_voting::Network::Testnet, &round.params, None).unwrap();
+        assert_eq!(
+            session.round_proposals_with(ID, async { panic!("cached") }, || Ok(1500)).await.unwrap(),
+            round.proposals
+        );
+        assert_eq!(session.round_status_at(ID, 1500).unwrap_err().code, VotingErrorCode::RecoveryConflict);
         let err = session
             .ensure_trusted_round_with(ID, async { panic!("cached round fetched") }, || Ok(1500))
             .await
@@ -3047,7 +3174,6 @@ mod tests {
             .unwrap();
         let restored = open(session.wallet.clone(), session.account_id, Some(&session.export_state().unwrap())).unwrap();
         assert!(restored.trusted_rounds.borrow().is_empty());
-        assert_eq!(*restored.selected_round_id.borrow(), Some(ID.into()));
         for now in [1500, 2000, 2001] {
             let status = restored.round_status_at(ID, now).unwrap();
             assert_ne!(status.phase, VotingRoundPhase::SharesConfirmed);
@@ -3082,7 +3208,7 @@ mod tests {
         other.vote_round_id = "01".repeat(32);
         session.db.init_round(zcash_voting::Network::Testnet, &other, None).unwrap();
         let restored = open(session.wallet.clone(), session.account_id, Some(&session.export_state().unwrap())).unwrap();
-        assert_eq!(*restored.selected_round_id.borrow(), Some(other.vote_round_id));
+        assert!(restored.db.has_round(&other.vote_round_id).unwrap());
         assert_eq!(restored.round_status_at(ID, 1500).unwrap().phase, VotingRoundPhase::SharesConfirmed);
     }
     #[tokio::test]
@@ -3116,7 +3242,7 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn restored_identity_requires_discovery_and_exact_envelope_match() {
+    async fn restored_identity_survives_catalog_changes_but_not_round_or_service_changes() {
         let (session, round) = session().await;
         let envelope = VotingSessionEnvelope {
             version: 1,
@@ -3129,7 +3255,16 @@ mod tests {
         let restored = open(session.wallet.clone(), session.account_id, Some(&session.export_state().unwrap())).unwrap();
         assert!(restored.cached_round_at(ID, 1500).is_err());
         assert!(restored.validate_saved_identity(&round).is_ok());
-        let mut changed = round.clone();
+        let mut updated = round.clone();
+        updated.config_fingerprint = "ab".repeat(32);
+        updated.config_summary.authenticated_round_set_fingerprint = "cd".repeat(32);
+        restored.trusted_rounds.borrow_mut().insert(ID.into(), updated.clone());
+        restored.ensure_trusted_round_with(ID, async { panic!("cached") }, || Ok(1500)).await.unwrap();
+        restored.round_status_at(ID, 1500).unwrap();
+        let mut changed = updated.clone();
+        changed.config_summary.trusted_key_fingerprint = "ee".repeat(32);
+        assert_eq!(restored.validate_saved_identity(&changed).unwrap_err().code, VotingErrorCode::RecoveryConflict);
+        let mut changed = updated;
         changed.proposals[0].title.push('!');
         assert_eq!(restored.validate_saved_identity(&changed).unwrap_err().code, VotingErrorCode::RecoveryConflict);
         assert_eq!(session.db.round_session_json(ID).unwrap(), Some(serde_json::to_string(&envelope).unwrap()));
@@ -3140,7 +3275,6 @@ mod tests {
         let (session, round) = session().await;
         session.db.init_round(zcash_voting::Network::Testnet, &round.params, None).unwrap();
         session.db.set_ballot_intent(ID, 1, zcash_voting::session::Decision::Skipped, 2).unwrap();
-        *session.selected_round_id.borrow_mut() = Some(ID.into());
         let result = session
             .clear_round_with(ID, || async { Err(VotingApiError::new(VotingErrorCode::PersistenceFailed)) })
             .await;
@@ -3148,7 +3282,6 @@ mod tests {
         assert!(!session.db.has_round(ID).unwrap());
         assert!(session.db.ballot_intents(ID).unwrap().is_empty());
         assert!(session.trusted_rounds.borrow().is_empty());
-        assert!(session.selected_round_id.borrow().is_none());
         session.clear_round_with(ID, || async { Ok(()) }).await.unwrap();
         assert!(
             open(session.wallet.clone(), session.account_id, Some(&session.export_state().unwrap()))

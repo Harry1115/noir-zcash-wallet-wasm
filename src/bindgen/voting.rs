@@ -11,19 +11,21 @@ use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(typescript_custom_section)]
 const VOTING_TYPES: &str = r#"
-export type VotingErrorCode = "CONFIG_FETCH_FAILED" | "CONFIG_UNTRUSTED" | "ROUND_UNAUTHENTICATED" | "ROUND_EXPIRED" | "NETWORK_MISMATCH" | "WALLET_NOT_SYNCED" | "NOT_ELIGIBLE" | "PIR_SNAPSHOT_MISMATCH" | "PROOF_FAILED" | "PERSISTENCE_FAILED" | "SUBMISSION_REJECTED" | "SUBMISSION_UNKNOWN" | "OPERATION_IN_PROGRESS" | "RECOVERY_CONFLICT";
+export type VotingErrorCode = "CONFIG_FETCH_FAILED" | "CONFIG_UNTRUSTED" | "ROUND_UNAUTHENTICATED" | "ROUND_EXPIRED" | "NETWORK_MISMATCH" | "WALLET_NOT_SYNCED" | "NOT_ELIGIBLE" | "SNAPSHOT_FETCH_FAILED" | "SNAPSHOT_VALIDATION_FAILED" | "PIR_UNAVAILABLE" | "PIR_SNAPSHOT_MISMATCH" | "PIR_QUERY_FAILED" | "PROOF_FAILED" | "PERSISTENCE_FAILED" | "SUBMISSION_REJECTED" | "VOTING_POWER_ALREADY_USED" | "SUBMISSION_UNKNOWN" | "OPERATION_IN_PROGRESS" | "RECOVERY_CONFLICT";
 export interface VotingApiError extends Error { name: VotingErrorCode; }
 export type VotingRoundPhase = "uninitialized" | "config_authenticated" | "eligible" | "round_prepared" | "delegation_pending" | "delegation_confirmed" | "vote_pending" | "vote_confirmed" | "shares_confirmed" | "not_eligible" | "round_rejected" | "expired";
 export interface VotingRoundSummary { roundId: string; name: string; snapshotHeight: number; startsAt: string; endsAt: string; proposalCount: number; }
 export interface VotingRejectedRound { roundId: string; code: VotingErrorCode; message: string; }
 export interface VotingProposal { proposalId: number; title: string; options: string[]; }
-export interface VotingDiscovery { accepted: VotingRoundSummary[]; rejected: VotingRejectedRound[]; configFingerprint: string; }
+export interface VotingHistoryRound { roundId: string; name: string; description: string; endsAt: string; proposalCount: number; status: "tallying" | "closed"; }
+export interface VotingRoundDisplay { roundId: string; description: string; proposalDescriptions: { proposalId: number; description: string }[]; }
+export interface VotingDiscovery { accepted: VotingRoundSummary[]; rejected: VotingRejectedRound[]; history: VotingHistoryRound[]; display: VotingRoundDisplay[]; configFingerprint: string; }
 export type VotingEligibilityReason = "INSUFFICIENT_SNAPSHOT_VALUE" | "INSUFFICIENT_VOTING_POWER";
 export interface VotingEligibility { roundId: string; eligible: boolean; snapshotVotingValueZats: string; minimumRequiredZats: string; reasonCode: VotingEligibilityReason | null; selectedValueZats: string; votingPower: string; selectedNoteCount: number; bundleCount: number; trimmedValueZats: string; }
 export interface PreparedVotingRound { roundId: string; bundleCount: number; selectedNoteCount: number; votingPower: string; state: VotingRoundPhase; }
 export type BallotDecision = { kind: "choice"; proposalId: number; option: number } | { kind: "skip"; proposalId: number };
 export interface VotingActionResult { roundId: string; phase: VotingRoundPhase; completedBundles: number; totalBundles: number; nextAction: string; }
-export interface VotingRoundStatus extends VotingActionResult { confirmedVotes: number; totalVotes: number; confirmedHelpers: number; requiredHelpers: number; }
+export interface VotingRoundStatus extends VotingActionResult { confirmedVotes: number; totalVotes: number; confirmedHelpers: number; requiredHelpers: number; foregroundComplete: boolean; trackingPending: boolean; }
 export type VotingCheckpoint = (bytes: Uint8Array, revision: bigint) => Promise<void>;
 "#;
 
@@ -130,6 +132,7 @@ impl WebVotingSession {
         round_id: String,
         usk: super::keys::UnifiedSpendingKey,
         seed_fingerprint: super::keys::SeedFingerprint,
+        retry_rejected: Option<bool>,
     ) -> Result<JsValue, JsValue> {
         let (usk, network, index, key_fingerprint) = usk.into_voting_parts();
         let fingerprint: zip32::fingerprint::SeedFingerprint = seed_fingerprint.into();
@@ -140,7 +143,7 @@ impl WebVotingSession {
         if u32::from(index) != account.account_index || key_fingerprint != Some(fingerprint) {
             return Err(VotingApiError::new(VotingErrorCode::RecoveryConflict).into());
         }
-        value(&self.inner.submit_delegation(&round_id, usk, fingerprint).await?)
+        value(&self.inner.submit_delegation(&round_id, usk, fingerprint, retry_rejected.unwrap_or(false)).await?)
     }
 
     #[wasm_bindgen(js_name = submitBallot)]

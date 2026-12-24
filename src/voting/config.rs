@@ -228,7 +228,7 @@ pub(crate) mod tests {
                 "https://example.com/static.json",
                 "https://a.example.com/dynamic.json",
                 "https://b.example.com/dynamic.json",
-                "https://vote.example.com/shielded-vote/v1/rounds/active"
+                "https://vote.example.com/shielded-vote/v1/rounds"
             ]
         );
         let bad = serde_json::to_vec(&bad).unwrap();
@@ -251,7 +251,7 @@ pub(crate) mod tests {
                 VotingErrorCode::RoundUnauthenticated,
             ),
             ("snapshot_height", serde_json::json!(u64::MAX), VotingErrorCode::RoundUnauthenticated),
-            ("status", serde_json::json!(2), VotingErrorCode::RoundUnauthenticated),
+            ("status", serde_json::json!("invalid"), VotingErrorCode::RoundUnauthenticated),
             ("vote_round_id", serde_json::json!("payload secret"), VotingErrorCode::RoundUnauthenticated),
         ] {
             let mut a = active();
@@ -343,7 +343,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn active_endpoint_failover_is_ordered_bounded_and_handles_empty_round() {
+    async fn history_is_authenticated_unique_and_never_authorizes_voting() {
+        let mut entry = active();
+        entry["description"] = serde_json::json!("Poll summary");
+        entry["proposals"][0]["description"] = serde_json::json!("First\nproposal");
+        let (live, _) = discover(vec![entry.clone()], 1500).await;
+        assert_eq!(live.display[0].proposal_descriptions[0].description, "First\nproposal");
+        for (code, expected) in [(2, HistoryStatus::Tallying), (3, HistoryStatus::Closed)] {
+            entry["status"] = serde_json::json!(code);
+            let (result, trusted) = discover(vec![entry.clone()], 2100).await;
+            assert!(trusted.is_empty() && result.accepted.is_empty() && result.display.is_empty());
+            assert_eq!(result.history[0].status, expected);
+            assert_eq!(result.history[0].description, "Poll summary");
+        }
+        assert!(discover(vec![entry.clone(), entry.clone()], 2100).await.0.history.is_empty());
+        for (key, value) in [("vote_round_id", "11".repeat(32)), ("network", "mainnet".into()), ("title", "".into())] {
+            let mut invalid = entry.clone();
+            invalid[key] = Value::String(value);
+            assert!(discover(vec![invalid], 2100).await.0.history.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn round_list_failover_keeps_active_rounds_when_history_overlaps() {
         let mut doc: Value = serde_json::from_slice(DYNAMIC).unwrap();
         doc["vote_servers"]
             .as_array_mut()
@@ -353,6 +375,7 @@ pub(crate) mod tests {
             Err(TransportError::Definite),
             ok(vec![0; API_LIMIT + 1]),
             ok(b"malformed".to_vec()),
+            ok(serde_json::to_vec(&serde_json::json!({"round":active()})).unwrap()),
             Ok(OwnedHttpResponse {
                 content_type: None,
                 status: 502,
@@ -363,16 +386,16 @@ pub(crate) mod tests {
                 ok(STATIC.to_vec()),
                 ok(serde_json::to_vec(&doc).unwrap()),
                 bad,
-                ok(serde_json::to_vec(&serde_json::json!({"round":active()})).unwrap()),
+                ok(envelope(vec![serde_json::json!({"status":3,"vote_round_id":ID}), active()])),
             ]);
             assert_eq!(discover_stage_with_source(&f, &source(), 1500).await.unwrap().0.accepted.len(), 1);
             assert_eq!(
                 f.urls.lock().unwrap().last().unwrap(),
-                "https://vote2.example.com/mount/shielded-vote/v1/rounds/active"
+                "https://vote2.example.com/mount/shielded-vote/v1/rounds"
             );
         }
         for response in [
-            ok(br#"{"round":null}"#.to_vec()),
+            ok(br#"{}"#.to_vec()),
             Ok(OwnedHttpResponse {
                 content_type: None,
                 status: 404,
@@ -400,7 +423,7 @@ pub(crate) mod tests {
         assert_eq!(resolved.skipped_round_ids, vec![ID]);
 
         for response in [
-            ok(br#"{"round":null}"#.to_vec()),
+            ok(br#"{}"#.to_vec()),
             ok(br#"{"rounds":[]}"#.to_vec()),
             Ok(OwnedHttpResponse {
                 content_type: None,
@@ -725,51 +748,87 @@ async fn discover_with_clock(
     let mut discovery = VotingDiscovery {
         accepted: vec![],
         rejected: vec![],
+        history: vec![],
+        display: vec![],
         config_fingerprint: resolved.dynamic_config_fingerprint.clone(),
     };
-    let mut active = None;
+    let mut entries = None;
     for endpoint in &resolved.vote_servers {
         let base = endpoint_base(&endpoint.url).map_err(|_| VotingApiError::new(VotingErrorCode::ConfigUntrusted))?;
-        let Ok((status, bytes)) = fetch(transport, format!("{base}/shielded-vote/v1/rounds/active"), API_LIMIT).await else {
+        let Ok((status, bytes)) = fetch(transport, format!("{base}/shielded-vote/v1/rounds"), API_LIMIT).await else {
             continue;
         };
         if status == 404 {
-            active = Some(vec![]);
-            break;
+            entries = Some(vec![]);
+            continue;
         }
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        if let Some(rounds) = value.get("rounds").and_then(Value::as_array) {
-            active = Some(rounds.clone());
+        if value.as_object().is_some_and(|object| object.is_empty()) {
+            entries = Some(vec![]);
             break;
         }
-        if let Some(round) = value.get("round") {
-            active = Some(if round.is_null() { vec![] } else { vec![round.clone()] });
+        if let Some(rounds) = value.get("rounds").and_then(Value::as_array) {
+            entries = Some(rounds.clone());
             break;
         }
     }
-    let active = active.ok_or_else(|| VotingApiError::new(VotingErrorCode::ConfigFetchFailed))?;
+    let entries = entries.ok_or_else(|| VotingApiError::new(VotingErrorCode::ConfigFetchFailed))?;
     let mut counts = BTreeMap::new();
-    for entry in &active {
+    let mut history_counts = BTreeMap::new();
+    for entry in &entries {
         if let Some(id) = entry.get("vote_round_id").and_then(Value::as_str).and_then(|id| normalize_round_id(id).ok()) {
-            *counts.entry(id).or_insert(0usize) += 1;
+            match uint(&entry["status"]) {
+                Ok(2 | 3) => *history_counts.entry(id).or_insert(0usize) += 1,
+                Ok(1) | Err(_) => *counts.entry(id).or_insert(0usize) += 1,
+                _ => {}
+            }
         }
     }
     let mut trusted = BTreeMap::new();
-    for entry in active {
+    for entry in entries {
         let id = entry
             .get("vote_round_id")
             .and_then(Value::as_str)
             .and_then(|id| normalize_round_id(id).ok())
             .unwrap_or_default();
-        if id.is_empty() || counts[&id] != 1 || !resolved.authenticated_rounds.iter().any(|round| round.round_id == id) {
+        let authenticated = resolved.authenticated_rounds.iter().any(|round| round.round_id == id);
+        if let Ok(status) = uint(&entry["status"])
+            && status != 1
+        {
+            if authenticated
+                && history_counts.get(&id) == Some(&1)
+                && !counts.contains_key(&id)
+                && let Ok(history) = history_round(network, &id, &entry, status, clock()?)
+            {
+                discovery.history.push(history);
+            }
+            continue;
+        }
+        if !authenticated || counts.get(&id) != Some(&1) {
             reject(&mut discovery, &id, VotingErrorCode::RoundUnauthenticated);
             continue;
         }
         // Sample after every awaited fetch, once for this round's validation.
         match trusted_round(&resolved, network, &id, &entry, clock()?) {
             Ok(round) => {
+                let proposal_descriptions = round
+                    .proposals
+                    .iter()
+                    .zip(entry["proposals"].as_array().into_iter().flatten())
+                    .filter_map(|(proposal, item)| {
+                        description(item).map(|description| ProposalDescription {
+                            proposal_id: proposal.proposal_id,
+                            description,
+                        })
+                    })
+                    .collect();
+                discovery.display.push(VotingRoundDisplay {
+                    round_id: id.clone(),
+                    description: description(&entry).unwrap_or_default(),
+                    proposal_descriptions,
+                });
                 discovery.accepted.push(round.summary.clone());
                 trusted.insert(id, round);
             }
@@ -833,13 +892,48 @@ fn root(value: &Value) -> Result<Vec<u8>, VotingApiError> {
     hex::decode(id).map_err(|_| unauthed())
 }
 
-fn trusted_round(config: &ResolvedVotingConfig, network: VotingNetwork, id: &str, entry: &Value, now: u64) -> Result<TrustedRound, VotingApiError> {
+fn description(entry: &Value) -> Option<String> {
+    let text = entry["description"].as_str()?.trim();
+    (!text.is_empty() && text.len() <= 16_384 && !text.chars().any(|ch| ch.is_control() && !ch.is_ascii_whitespace())).then(|| text.to_owned())
+}
+
+fn history_round(network: VotingNetwork, id: &str, entry: &Value, status: u64, now: u64) -> Result<VotingHistoryRound, VotingApiError> {
+    validate_network(network, entry)?;
+    let status = match status {
+        2 => HistoryStatus::Tallying,
+        3 => HistoryStatus::Closed,
+        _ => return Err(unauthed()),
+    };
+    let end = uint(&entry["vote_end_time"])?;
+    if end > now || uint(&entry["ceremony_phase_start"])? >= end {
+        return Err(unauthed());
+    }
+    let proposals = entry["proposals"]
+        .as_array()
+        .filter(|items| !items.is_empty() && items.len() <= zcash_voting::types::MAX_PROPOSAL_ID as usize)
+        .ok_or_else(unauthed)?;
+    Ok(VotingHistoryRound {
+        round_id: id.into(),
+        name: text_field(&entry["title"])?,
+        description: description(entry).unwrap_or_default(),
+        ends_at: end.to_string(),
+        proposal_count: proposals.len() as u32,
+        status,
+    })
+}
+
+fn validate_network(network: VotingNetwork, entry: &Value) -> Result<(), VotingApiError> {
     // The built-in trust context supplies the network when the service omits it.
     if let Some(service_network) = entry.get("network") {
         if !service_network.as_str().is_some_and(|name| network.accepts_service_network(name)) {
             return Err(VotingApiError::new(VotingErrorCode::NetworkMismatch));
         }
     }
+    Ok(())
+}
+
+fn trusted_round(config: &ResolvedVotingConfig, network: VotingNetwork, id: &str, entry: &Value, now: u64) -> Result<TrustedRound, VotingApiError> {
+    validate_network(network, entry)?;
     if uint(&entry["status"])? != 1 {
         return Err(unauthed());
     }
@@ -954,11 +1048,17 @@ impl VotingApiError {
             VotingErrorCode::RoundExpired => "Voting round has expired.",
             VotingErrorCode::NetworkMismatch => "Voting network does not match the selected wallet.",
             VotingErrorCode::WalletNotSynced => "Sync the wallet through the voting snapshot.",
+            VotingErrorCode::SnapshotFetchFailed => "Voting snapshot is unavailable.",
+            VotingErrorCode::SnapshotValidationFailed => "Voting snapshot validation failed.",
+            VotingErrorCode::PirUnavailable => "PIR endpoints are unavailable.",
+            VotingErrorCode::PirSnapshotMismatch => "PIR snapshot could not be verified.",
+            VotingErrorCode::PirQueryFailed => "PIR query failed.",
             VotingErrorCode::RecoveryConflict => "Saved voting configuration no longer matches.",
             VotingErrorCode::OperationInProgress => "Another voting operation is in progress.",
             VotingErrorCode::PersistenceFailed => "Voting state could not be saved. Export or retry saving this session.",
             VotingErrorCode::SubmissionUnknown => "Voting submission outcome is unknown. Resume from saved state.",
             VotingErrorCode::SubmissionRejected => "Voting submission was rejected.",
+            VotingErrorCode::VotingPowerAlreadyUsed => "Voting power already used in this round.",
             _ => "Voting inputs are unavailable.",
         };
         Self { code, message: message.into() }

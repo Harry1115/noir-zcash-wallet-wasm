@@ -455,7 +455,7 @@ where
             shardtree::store::memory::MemoryShardStore<sapling::Node, BlockHeight>,
             { SAPLING_SHARD_HEIGHT * 2 },
             SAPLING_SHARD_HEIGHT,
-        > = tree_from_protobuf(tree_proto, 100, 16.into()).unwrap();
+        > = tree_from_protobuf(tree_proto, 100, 16.into(), |_| None).unwrap();
 
         assert_eq!(
             self.sapling_tree.store().get_shard_roots(),

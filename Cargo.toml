@@ -8,12 +8,13 @@ license = "Apache-2.0"
 crate-type = ["cdylib", "rlib"]
 
 [package.metadata.wasm-pack.profile.release]
-wasm-opt = ["-O4", "-O4", "--enable-threads", "--enable-bulk-memory", "--enable-simd", "--enable-mutable-globals", "--enable-nontrapping-float-to-int"]
+# Allow wasm-opt to inline the integer multiplication helper used throughout scanning.
+wasm-opt = ["-O4", "-O4", "--flexible-inline-max-function-size=65", "--enable-threads", "--enable-bulk-memory", "--enable-simd", "--enable-mutable-globals", "--enable-nontrapping-float-to-int"]
 
 [features]
 default = ["wasm-parallel"]
 multicore = ["zcash_proofs/multicore", "zcash_primitives/multicore", "zcash_client_memory/multicore", "orchard/multicore"]
-wasm-parallel = ["wasm-bindgen-rayon", "multicore"]
+wasm-parallel = ["wasm-bindgen-rayon", "multicore", "dep:sinsemilla"]
 voting = ["dep:zcash_voting", "dep:futures-channel", "dep:base64", "dep:rand_core"]
 voting-test-fixtures = ["voting", "zcash_voting/test-fixtures"]
 bonsai-testnet = ["bonsai"]
@@ -43,6 +44,8 @@ serde-wasm-bindgen = "0.6.5"
 
 wasm-bindgen-futures = "0.4.43"
 wasm-bindgen-rayon = { version = "1.3", optional = true }
+# Enable tables only on the local public-batch implementation.
+sinsemilla = { path = "./crates/sinsemilla", features = ["merkle-table"], optional = true }
 rayon = { version = "1.8", features = ["web_spin_lock"] }
 
 tracing-web = { version = "0.1.3" }
@@ -131,6 +134,7 @@ strip = true
 [patch.crates-io]
 zcash_address = { path = "./librustzcash/components/zcash_address" }
 shardtree = { path = "./crates/shardtree" }
+sinsemilla = { path = "./crates/sinsemilla" }
 voting-crypto-deps = { path = "./zcash_voting/browser-deps/voting-crypto-deps" }
 pczt = { path = "./librustzcash/pczt" }
 zcash_client_backend = { path = "./librustzcash/zcash_client_backend" }

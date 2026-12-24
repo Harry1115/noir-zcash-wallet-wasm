@@ -155,6 +155,7 @@ impl BallotFixture {
         let drafts = round
             .proposals
             .iter()
+            .take(if batch { 2 } else { 1 })
             .map(|p| DraftVote {
                 proposal_id: p.proposal_id,
                 choice: 0,
@@ -215,6 +216,42 @@ impl BallotFixture {
         let session = VotingSessionInner::open(self.session.wallet.clone(), self.session.account_id, Some(bytes), Persistence::default()).unwrap();
         session.trusted_rounds.borrow_mut().insert(ID.into(), self.round.clone());
         session
+    }
+
+    async fn recover_shares<C: Future<Output = Result<(), VotingApiError>>>(
+        &self,
+        session: &VotingSessionInner,
+        transport: &impl HttpTransport,
+        checkpoint: impl Fn() -> C,
+    ) -> Result<VotingActionResult, VotingApiError> {
+        for now in [1500, 1950, 1980] {
+            let result = session.submit_ballot_with(
+                ID,
+                None,
+                transport,
+                || std::future::ready(Ok(self.round.clone())),
+                |_, _, _| async { panic!("helper resume regenerated a vote") },
+                &checkpoint,
+                || Ok(now),
+            ).await?;
+            if result.phase == VotingRoundPhase::SharesConfirmed {
+                return Ok(result);
+            }
+        }
+        panic!("share recovery did not reach final quorum")
+    }
+
+    async fn finish_tracking(&self, session: &VotingSessionInner, transport: &impl HttpTransport, durable: &Mutex<Vec<u8>>) {
+        let status = session.round_status_at(ID, 1500).unwrap();
+        assert!(status.foreground_complete && status.tracking_pending);
+        assert_eq!(status.confirmed_helpers, 1);
+        let result = self.recover_shares(session, transport, || async {
+            *durable.lock().unwrap() = session.export_state().unwrap();
+            Ok(())
+        }).await.unwrap();
+        assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+        let status = session.round_status_at(ID, 1980).unwrap();
+        assert!(status.foreground_complete && !status.tracking_pending);
     }
 
     fn transport(&self, durable: Arc<Mutex<Vec<u8>>>, stop: Stop) -> RecordingTransport {
@@ -433,7 +470,8 @@ async fn helper_recovery_completes_the_durable_ballot_lifecycle() {
             )
             .await
             .unwrap();
-        assert_eq!(result.phase, VotingRoundPhase::SharesConfirmed);
+        assert_eq!(result.phase, VotingRoundPhase::VoteConfirmed);
+        fixture.finish_tracking(session, &transport, &durable).await;
         assert_eq!(
             session.round_status_at(ID, 1500).unwrap().confirmed_helpers,
             (fixture.roster().len() * 16) as u32
