@@ -24,6 +24,34 @@ try {
   assert(exports.memory.buffer instanceof SharedArrayBuffer, 'WASM memory must be shared');
   if (initThreadPool) await initThreadPool(2);
   console.log('WASM initialized');
+  await test('Lightwalletd retries an unavailable gRPC-Web trailer on a verified fallback', async () => {
+    const primary = 'https://primary.example';
+    const backup = 'https://backup.example';
+    const wallet = new WebWallet('test', primary, undefined, undefined, undefined, undefined, { fallbackUrls: [backup] });
+    const original = window.fetch;
+    const frame = (flag, bytes) => new Uint8Array([flag, 0, 0, 0, bytes.length, ...bytes]);
+    const trailer = status => frame(0x80, new TextEncoder().encode(`grpc-status: ${status}\r\n`));
+    const headers = { 'content-type': 'application/grpc-web+proto' };
+    let verified = false;
+    window.fetch = async request => {
+      const url = new URL(request.url);
+      if (url.origin === primary && url.pathname.endsWith('/GetLatestBlock')) {
+        return new Response(trailer(14), { headers });
+      }
+      assert(url.origin === backup, 'unexpected Lightwalletd endpoint');
+      if (url.pathname.endsWith('/GetLightdInfo')) {
+        verified = true;
+        const chainName = frame(0, [0x22, 4, ...new TextEncoder().encode('test')]);
+        return new Response(new Blob([chainName, trailer(0)]), { headers });
+      }
+      assert(verified && url.pathname.endsWith('/GetLatestBlock'), 'unexpected fallback request');
+      const blockId = frame(0, [0x08, 42]);
+      return new Response(new Blob([blockId, trailer(0)]), { headers });
+    };
+    try {
+      assert(await wallet.get_latest_block() === 42n, 'missing fallback height');
+    } finally { window.fetch = original; wallet.free(); }
+  });
   if (!WebVotingSession) {
     await test('default wallet initializes Rayon and resolves an async read', async () => {
       const wallet = new WebWallet('test', 'https://example.invalid');
